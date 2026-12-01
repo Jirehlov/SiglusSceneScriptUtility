@@ -788,6 +788,8 @@ class IncAnalyzer:
         return 1
 
     def step2(self):
+        is_global = self.pf == C.FM_GLOBAL
+        allow_empty_property = is_global and C.ALLOW_EMPTY_GLOBAL_PROPERTY
         for idx, (txt, ln) in enumerate(zip(self.iad2["pt"], self.iad2["pl"])):
             ca = self.ca
             source_map = list(self.iad2["pm"][idx]) if self.sidecar else None
@@ -798,9 +800,13 @@ class IncAnalyzer:
             self.t = t
             i = 0
             line = ln
-            name, i, line, ok = self._ia_property_name(i, line)
-            if not ok:
-                return 0
+            empty_property = allow_empty_property and not txt
+            if empty_property:
+                name = "\0"
+            else:
+                name, i, line, ok = self._ia_property_name(i, line)
+                if not ok:
+                    return 0
             form, size, i, line, ok = self._ia_declare_property_form(i, line)
             if not ok:
                 return 0
@@ -816,6 +822,10 @@ class IncAnalyzer:
             self.iad["property_list"].append(
                 {"id": pid, "form": form, "size": size, "name": name}
             )
+            if is_global:
+                self.iad["inc_property_cnt"] += 1
+            if empty_property:
+                continue
             ft = self.iad["form_table"]
             ft.add(
                 self.pf,
@@ -829,8 +839,6 @@ class IncAnalyzer:
                     "origin": "inc",
                 },
             )
-            if self.pf == C.FM_GLOBAL:
-                self.iad["inc_property_cnt"] += 1
             if self.sidecar:
                 span = (
                     self.iad2.get("ps", [])[idx]

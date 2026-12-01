@@ -178,6 +178,7 @@ pub struct RuntimeCodes {
     pub logical_and_precedence: i32,
     pub unary_precedence: i32,
     pub allow_property_out_of_command: bool,
+    pub allow_empty_global_property: bool,
 }
 
 impl RuntimeCodes {
@@ -349,6 +350,7 @@ impl RuntimeCodes {
             logical_and_precedence: constants.logical_and_precedence,
             unary_precedence: constants.unary_precedence,
             allow_property_out_of_command: constants.allow_property_out_of_command,
+            allow_empty_global_property: constants.allow_empty_global_property,
         }))
     }
 }

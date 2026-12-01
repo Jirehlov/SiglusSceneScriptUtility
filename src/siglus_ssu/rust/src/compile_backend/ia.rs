@@ -1144,6 +1144,8 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
     }
 
     pub fn step2(&mut self, iad: &mut IaData, scratch: &IaScratch) -> Result<(), ()> {
+        let is_global = self.parent_form == iad.codes.forms.global.name.as_str();
+        let allow_empty_property = is_global && iad.codes.allow_empty_global_property;
         for (index, (raw, source_line)) in scratch
             .property_text
             .iter()
@@ -1157,7 +1159,12 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
                 .unwrap_or(&[]);
             let expanded = self.expand(raw, iad, source_map, source_line)?;
             self.text = expanded.text.chars().collect();
-            let (name, pos, line) = self.property_name(0, source_line)?;
+            let empty_property = allow_empty_property && raw.is_empty();
+            let (name, pos, line) = if empty_property {
+                ("\0".to_owned(), 0, source_line)
+            } else {
+                self.property_name(0, source_line)?
+            };
             let (form, size, _pos, line) = self.property_form(pos, line, iad)?;
             if iad.has_declared_name(&name) {
                 return self.err(line, format!("{name} is declared twice."));
@@ -1173,6 +1180,12 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
                 size,
                 name: name.clone(),
             }));
+            if is_global {
+                iad.inc_property_cnt += 1;
+            }
+            if empty_property {
+                continue;
+            }
             add_user_property_to_form_table(
                 &mut iad.form_table,
                 &self.parent_form,
@@ -1180,9 +1193,6 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
                 form,
                 create_elm_code(iad.codes.elm.owner_user_prop, 0, id),
             );
-            if self.parent_form == iad.codes.forms.global.name.as_str() {
-                iad.inc_property_cnt += 1;
-            }
             if self.sidecar {
                 let span = scratch
                     .property_spans

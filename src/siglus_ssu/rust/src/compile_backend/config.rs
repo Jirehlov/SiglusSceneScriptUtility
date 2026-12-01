@@ -81,6 +81,7 @@ pub struct CompileConstants {
     pub read_flag_command_codes: Vec<(i32, i32)>,
     pub selection_command_codes: Vec<(i32, i32)>,
     pub allow_property_out_of_command: bool,
+    pub allow_empty_global_property: bool,
     pub scene_string_xor_multiplier: u16,
 }
 
@@ -303,6 +304,7 @@ pub fn parse_compile_constants(constants: Bound<'_, PyAny>) -> PyResult<CompileC
             &constants_dict,
             "allow_property_out_of_command",
         )?,
+        allow_empty_global_property: extract_item(&constants_dict, "allow_empty_global_property")?,
         scene_string_xor_multiplier: u16::try_from(extract_item::<i64>(
             &constants_dict,
             "scene_string_xor_multiplier",

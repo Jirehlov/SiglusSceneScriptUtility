@@ -995,6 +995,14 @@ pub(crate) mod decompiler {
                 .properties
                 .get(&id)
                 .ok_or_else(|| Failure("missing global property definition".into()))?;
+            if rt.native_tables.allow_empty_global_property
+                && info.name.chars == [0]
+                && info.form == rt.native_tables.int
+                && info.size == 0
+            {
+                lines.push(source("#property"));
+                continue;
+            }
             let form = declaration_form_source(rt, info.form, (info.size > 0).then_some(info.size));
             let name = if info.name.chars.is_empty() {
                 source(&format!("$prop_{id}"))
@@ -2096,6 +2104,7 @@ impl Element {
 struct NativeTables {
     form_names: HashMap<i64, SourceText>,
     coded_forms: HashMap<i64, (SourceText, String)>,
+    allow_empty_global_property: bool,
     int_name: SourceText,
     int_list_name: SourceText,
     string_list_name: SourceText,
@@ -2225,6 +2234,10 @@ impl NativeTables {
             })
             .collect::<Result<HashMap<_, _>, Failure>>()?;
         Ok(Self {
+            allow_empty_global_property: matches!(
+                record_get(constants, "ALLOW_EMPTY_GLOBAL_PROPERTY")?,
+                V::Bool(true)
+            ),
             int_name: record_text(constants, "FM_INT")?,
             int_list_name: record_text(constants, "FM_INTLIST")?,
             string_list_name: record_text(constants, "FM_STRLIST")?,

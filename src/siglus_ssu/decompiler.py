@@ -702,6 +702,14 @@ def _support_inc_lines_from_hints(hints):
     for idx in range(hints["global_property_count"]):
         info = hints["global_properties"][idx]
         size = info["size"]
+        if (
+            C.ALLOW_EMPTY_GLOBAL_PROPERTY
+            and info["name"] == "\0"
+            and info["form"] == C._FORM_CODE[C.FM_INT]
+            and size == 0
+        ):
+            lines.append("#property")
+            continue
         form = _declaration_form_name(info["form"], size if size > 0 else None)
         name = info["name"] or f"$prop_{idx:d}"
         tail = (

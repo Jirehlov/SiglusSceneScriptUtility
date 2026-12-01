@@ -93,7 +93,7 @@ In-place translation, save edits, and EXE patches check whether the original cha
 | `-V`, `--version` | Show the installed version. |
 | `--legacy` | Use Python compilation while retaining native helpers. |
 | `--legacy-full` | Disable all Rust acceleration. |
-| `--const-profile N` | Select the game's profile (`0`–`10`, default `0`). Cannot be combined with `-c --tmp`. An explicit profile disables automatic retries in `test`; `test --decompile` requires one. |
+| `--const-profile N` | Select the game's profile (`0`–`11`, default `0`). Cannot be combined with `-c --tmp`. An explicit profile disables automatic retries in `test`; `test --decompile` requires one. |
 | `--string-xor-multiplier N` | Override the scene-string XOR multiplier. Accepts `0`–`0xFFFF` in decimal or hexadecimal. Profiles `3`, `5`, and `8` default to `0`; all others default to `0x7087`. See [Scene String XOR Multiplier](#scene-string-xor-multiplier). |
 
 Place global options before `--`, on either side of the mode. `--const-profile=N` and `--string-xor-multiplier=N` are also accepted.
@@ -117,6 +117,7 @@ Profile `2` is the comparison baseline: scene-string XOR multiplier `0x7087`, lo
 | `8` | `5` | Uses type codes `frameaction=1212` and `intlistref=11`; allows call-local `property` outside `command`; limits z-labels to `#z0`–`#z99`. Preserves integer-variable references for `global.wipe(key_skip=...)` and `global.mask_wipe(key_skip=...)`; other integer expressions remain values. | Rewrite trial. |
 | `9` | `2` | Element code `47` is the `global.world` property of type `worldlist`, replacing the `global.msgbtn` command. | Rewrite Harvest festa! |
 | `10` | `0` | Adds mobile UI, touch, network, store, and extension-resource interfaces, including `global.sheet`, `global.touch`, `global.connect`, `global.appstore`, `global.googleplay`, and `global.extend`. Changes `global.message_box` from `void` to `int` and adds named argument `title_str`. | FlixEngine (mobile SiglusEngine). |
+| `11` | `0` | Allows an empty global `#property` to reserve an `int` property slot named U+0000. | 星逢のプリズムギア. |
 
 Use the same profile when compiling, disassembling, decompiling, and comparing a title. For a PCK with embedded sources, `siglus-ssu test Scene.pck` reports the profile used for a successful rebuild.
 
@@ -930,7 +931,7 @@ siglus-ssu --const-profile N test --decompile [--serial] [--report-json FILE] <i
 | `--serial` | Disable parallel compilation during rebuilds. |
 | `--report-json FILE` | Write results and timings as JSON. Also accepts `--report-json=FILE`. The report cannot replace an input PCK or a file read for its key. |
 
-An explicit `--const-profile` makes one attempt with that profile and normal encoding detection, unless `--allow-invalid` is supplied. Without an explicit profile, embedded-source tests try profiles `0`–`10`, then retry with UTF-8 replacement if needed. An explicit string multiplier applies to all attempts.
+An explicit `--const-profile` makes one attempt with that profile and normal encoding detection, unless `--allow-invalid` is supplied. Without an explicit profile, embedded-source tests try profiles `0`–`11`, then retry with UTF-8 replacement if needed. An explicit string multiplier applies to all attempts.
 
 #### Results
 
@@ -1063,6 +1064,7 @@ Macro nesting is limited to 128. Text expansion stops after more than 10,000 con
 #### Property and command signatures
 
 - `#property` defaults to `int` and rejects `void`. Only `intlist` and `strlist` take a bracketed size. The size is an unsigned decimal spelling.
+- Only profile `11` accepts a global `#property` with an empty declaration body. The compiler records a single U+0000 character as the name of an `int` property. The decompiler emits an empty `#property` for that record.
 - `#command` defaults to return form `int`. Write only forms in its parameter list. Omit the parentheses for zero parameters.
 - An `int` default uses signed decimal notation, with an optional `+` or `-` directly before the digits. A `str` default uses a double-quoted literal. Starting with the first default, all parameters must have defaults. The compiler fills omitted `int` arguments. Pass `str` arguments explicitly even when the declaration supplies a default.
 

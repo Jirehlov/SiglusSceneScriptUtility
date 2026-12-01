@@ -93,7 +93,7 @@ siglus-ssu [-h] [-V|--version] [--legacy] [--legacy-full] [--const-profile N] [-
 | `-V`, `--version` | 显示已安装版本。 |
 | `--legacy` | 使用 Python 编译，保留原生辅助加速。 |
 | `--legacy-full` | 禁用全部 Rust 加速。 |
-| `--const-profile N` | 选择对应作品的 profile（`0`–`10`，默认 `0`）。不能与 `-c --tmp` 同用。显式指定后，`test` 不再自动重试其他设置；`test --decompile` 必须指定。 |
+| `--const-profile N` | 选择对应作品的 profile（`0`–`11`，默认 `0`）。不能与 `-c --tmp` 同用。显式指定后，`test` 不再自动重试其他设置；`test --decompile` 必须指定。 |
 | `--string-xor-multiplier N` | 覆盖场景字符串 XOR 乘数，接受 `0`–`0xFFFF` 的十进制或十六进制数值。Profile `3`、`5` 和 `8` 默认使用 `0`，其余默认使用 `0x7087`。详见[场景字符串 XOR 乘数](#场景字符串-xor-乘数)。 |
 
 全局选项可放在模式前后，且须位于 `--` 之前。也可写作 `--const-profile=N` 和 `--string-xor-multiplier=N`。
@@ -117,6 +117,7 @@ Profile `2` 为比较基准：场景字符串 XOR 乘数为 `0x7087`，局部 `p
 | `8` | `5` | 类型编号为 `frameaction=1212`、`intlistref=11`；允许在 `command` 外声明调用局部 `property`；z-label 限于 `#z0`–`#z99`。`global.wipe(key_skip=...)` 和 `global.mask_wipe(key_skip=...)` 保留整数变量引用，其他整数表达式按值传递。 | Rewrite 体验版。 |
 | `9` | `2` | 元素编号 `47` 对应 `worldlist` 类型的 `global.world` 属性，替代 `global.msgbtn` 命令。 | Rewrite Harvest festa! |
 | `10` | `0` | 新增移动端 UI、触摸、网络、商店和扩展资源接口，包括 `global.sheet`、`global.touch`、`global.connect`、`global.appstore`、`global.googleplay` 和 `global.extend`。`global.message_box` 从返回 `void` 改为返回 `int`，并新增命名参数 `title_str`。 | FlixEngine（移动端 SiglusEngine）。 |
+| `11` | `0` | 允许空的全局 `#property` 占用一个名为 U+0000 的 `int` 属性槽位。 | 星逢のプリズムギア。 |
 
 编译、反汇编、反编译和比较同一作品时，请使用同一个 profile。对于包含内嵌源码的 PCK，`siglus-ssu test Scene.pck` 会报告成功回编所用的 profile。
 
@@ -930,7 +931,7 @@ siglus-ssu --const-profile N test --decompile [--serial] [--report-json FILE] <i
 | `--serial` | 禁用回编阶段的并行编译。 |
 | `--report-json FILE` | 将结果和耗时写入 JSON。也可写作 `--report-json=FILE`。报告不能覆盖输入 PCK 或用于读取密钥的文件。 |
 
-显式 `--const-profile` 仅按该 profile 尝试一次，除 `--allow-invalid` 外均正常检测源码编码。未显式指定时，源码回编会先尝试 profile `0`–`10`，必要时再以 UTF-8 替换解码重试。显式字符串乘数用于全部尝试。
+显式 `--const-profile` 仅按该 profile 尝试一次，除 `--allow-invalid` 外均正常检测源码编码。未显式指定时，源码回编会先尝试 profile `0`–`11`，必要时再以 UTF-8 替换解码重试。显式字符串乘数用于全部尝试。
 
 #### 结果
 
@@ -1063,6 +1064,7 @@ inc-arg   ::= form-name ["(" default-literal ")"]
 #### 属性与命令签名
 
 - `#property` 默认为 `int`，不接受 `void`。方括号尺寸仅用于 `intlist` 和 `strlist`，填写无符号的十进制数字。
+- 只有 profile `11` 允许声明体为空的全局 `#property`。编译器会登记一个以单个 U+0000 字符为名的 `int` 属性。反编译器会把对应记录写成空 `#property`。
 - `#command` 的返回 form 默认为 `int`。参数表只写 form。零参数时省略圆括号。
 - `int` 默认值用十进制写法，可在数字前紧接 `+` 或 `-`。`str` 默认值用双引号字面量。从第一个带默认值的参数开始，后续参数都须有默认值。编译器会补齐省略的 `int` 实参。即使声明中写了 `str` 默认值，调用时也须显式传入字符串实参。
 

@@ -8,7 +8,7 @@ _LEGACY_FULL = False
 _SCENE_STRING_XOR_MULTIPLIER = None
 _SCENE_STRING_XOR_MULTIPLIER_EXPLICIT = False
 _INITIAL_CONST_PROFILE = None
-CONST_PROFILE_IDS = tuple(range(11))
+CONST_PROFILE_IDS = tuple(range(12))
 
 
 def _configure_output_streams() -> None:

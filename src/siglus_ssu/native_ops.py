@@ -160,6 +160,7 @@ def _native_compile_constants_config():
         ],
         "selection_command_codes": selection_command_codes,
         "allow_property_out_of_command": C.ALLOW_PROPERTY_OUT_OF_COMMAND,
+        "allow_empty_global_property": C.ALLOW_EMPTY_GLOBAL_PROPERTY,
         "scene_string_xor_multiplier": _runtime._SCENE_STRING_XOR_MULTIPLIER,
     }
 
@@ -170,6 +171,7 @@ def _disam_native_config_cached(_profile, scene_string_xor_multiplier):
 
     names = (
         *C.SCN_OP_NAMES,
+        "ALLOW_EMPTY_GLOBAL_PROPERTY",
         "ELM_ARRAY",
         "ELM_GLOBAL_MSG_BLOCK",
         "ELM_OWNER_CALL_PROP",
