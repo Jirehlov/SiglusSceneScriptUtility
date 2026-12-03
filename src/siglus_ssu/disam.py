@@ -1,3 +1,4 @@
+from array import array
 from functools import lru_cache
 import struct
 from . import const as C
@@ -14,6 +15,9 @@ from .common import (
     quote_ss_text,
     scn_expression_tables,
 )
+
+KOE_TRACE_SITE = struct.Struct("=Iq")
+KOE_NO_LINE = -(1 << 63)
 
 
 @lru_cache(maxsize=4)
@@ -48,6 +52,7 @@ def disassemble_scn_bytes(
     emit_text,
     trace_profile,
     parse_status,
+    koe_filter=(),
 ):
     pack_context = pack_context or {}
     inc_property_defs = pack_context.get("inc_property_defs")
@@ -84,7 +89,9 @@ def disassemble_scn_bytes(
     cd_sel_block_start = C.CD_SEL_BLOCK_START
     cd_sel_block_end = C.CD_SEL_BLOCK_END
     payload_trace = trace_profile == "payload"
-    koe_trace = trace_profile == "koe"
+    koe_trace = with_trace and trace_profile == "koe"
+    ignored, stack_ops = koe_filter or ((), b"")
+    ignored = frozenset(ignored)
     decompile_trace = with_trace and trace_profile == "decompile"
     detailed_trace = with_trace and (payload_trace or decompile_trace)
     stack_trace = with_trace and not koe_trace
@@ -199,13 +206,26 @@ def disassemble_scn_bytes(
         return (p, args)
 
     out = []
-    trace = [] if with_trace else None
+    trace = [] if with_trace and not koe_trace else None
+    offsets, opcodes, commands = array("I"), bytearray(), []
+    effects = bytearray()
+    pack_position = KOE_TRACE_SITE.pack
 
     def _trace(opname, ofs, **fields):
+        if koe_trace:
+            if op not in stack_ops:
+                effects.extend(
+                    pack_position(
+                        len(opcodes), cur_line if cur_line is not None else KOE_NO_LINE
+                    )
+                )
+            offsets.append(ofs)
+            opcodes.append(op)
+            return
         if trace is None:
             return
         one = {"op": opname}
-        if detailed_trace or koe_trace:
+        if detailed_trace:
             one["line"] = cur_line
         one.update(fields)
         if not payload_trace:
@@ -495,7 +515,7 @@ def disassemble_scn_bytes(
                     break
                 i += 4
             fields = {}
-            if render_text or detailed_trace or koe_trace:
+            if render_text or detailed_trace:
                 sid = (
                     stack[-1]["val"] if stack and stack[-1]["form"] == fm_str else None
                 )
@@ -504,7 +524,7 @@ def disassemble_scn_bytes(
                     if sid is not None and 0 <= sid < len(str_list)
                     else None
                 )
-                if detailed_trace or koe_trace:
+                if detailed_trace:
                     fields["text"] = text
             if op == cd_text and detailed_trace:
                 fields["read_flag"] = rf
@@ -574,18 +594,26 @@ def disassemble_scn_bytes(
                     break
                 i += 4
             cmd_fields = {}
-            if with_trace and (trace_profile is None or koe_trace):
+            if with_trace and trace_profile is None:
                 cmd_fields["_call_name"] = qname or None
-            if with_trace and koe_trace:
+            if koe_trace and qname not in ignored:
                 arg_values = _peek_arg_list(arg_forms, _arg_value)
-                cmd_fields["_arg_values"] = arg_values
-                cmd_fields["_named_values"] = {
-                    name: value
-                    for name, value in iter_named_command_args(
-                        info, arg_values, named_ids
+                commands.append(
+                    (
+                        ofs,
+                        qname or None,
+                        element_code,
+                        len(arg_forms) - len(named_ids),
+                        arg_values,
+                        {
+                            key: value
+                            for key, value in iter_named_command_args(
+                                info, arg_values, named_ids
+                            )
+                            if key
+                        },
                     )
-                    if name
-                }
+                )
             result = expr_state.apply_event(command_event, call_scope, command=command)
             cmd_expr = result.get("_expr")
             if render_text:
@@ -635,6 +663,8 @@ def disassemble_scn_bytes(
                 complete = False
     parse_status["complete"] = complete
     parse_status["command_ranges"] = command_ranges
+    if koe_trace:
+        return out, (offsets.tobytes(), bytes(opcodes), effects, commands)
     if trace is not None:
         return out, trace
     return out

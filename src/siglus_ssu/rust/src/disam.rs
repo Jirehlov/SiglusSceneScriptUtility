@@ -682,6 +682,7 @@ fn to_py(py: Python<'_>, value: &V) -> PyResult<Py<PyAny>> {
             V::None => py.None(),
             V::Bool(value) => value.into_pyobject(py)?.to_owned().unbind().into_any(),
             V::Int(value) => value.into_pyobject(py)?.unbind().into_any(),
+            V::Bytes(bytes) => PyBytes::new(py, &bytes).unbind().into_any(),
             V::Str(value) => {
                 if let Some(text) = value
                     .chars
@@ -1727,13 +1728,14 @@ pub fn disassemble_scn_bytes(
 ) -> PyResult<Py<PyDict>> {
     let mut input = OrderedMap::new();
     for (key, value) in parameters.iter() {
-        let converted = if key
+        let name = key
             .cast::<PyString>()
-            .is_ok_and(|key| matches!(key.to_str(), Ok("pack_context")))
-        {
-            config.pack_context(&value)?
-        } else {
-            from_py(&value)?
+            .ok()
+            .and_then(|key| key.to_str().ok());
+        let converted = match name {
+            Some("pack_context") => config.pack_context(&value)?,
+            Some("koe_filter") => config.context_field("koe_filter", &value)?,
+            _ => from_py(&value)?,
         };
         input
             .insert(from_py(&key)?, converted)
@@ -3950,69 +3952,86 @@ fn argument_values(tables: &NativeTables, args: &[Argument]) -> Result<V, Failur
         }
     }
 }
-fn trace_instruction(
-    rt: &Runtime,
-    event: &Instruction,
-    koe: bool,
-    command: Option<&CommandPlan>,
-    arg_values: Option<Vec<V>>,
-) -> R {
+fn koe_command(event: &Instruction, command: &CommandPlan, values: Vec<V>) -> R {
+    let info = command.info.as_ref();
+    let positional = event.args.len() as i64 - event.named.len() as i64;
+    let mut named = OrderedMap::new();
+    if let Ok(start) = usize::try_from(positional)
+        && let Some(specs) = info.and_then(|info| info.arguments.get(&-1))
+    {
+        for (index, id) in event.named.iter().rev().enumerate() {
+            if let Some(spec) = specs
+                .iter()
+                .rev()
+                .find(|spec| spec.id == *id)
+                .filter(|spec| !spec.name.chars.is_empty())
+            {
+                named.insert(V::Str(spec.name.clone()), values[start + index].clone())?;
+            }
+        }
+    }
+    Ok(V::list(vec![
+        V::Int(event.offset),
+        optional_text(
+            info.map(|info| info.qualified.clone())
+                .filter(|name| !name.chars.is_empty()),
+        ),
+        optional_int(event.element_code),
+        V::Int(positional),
+        V::list(values),
+        if named.entries.is_empty() {
+            V::None
+        } else {
+            V::Dict(Arc::new(named))
+        },
+    ]))
+}
+fn trace_instruction(rt: &Runtime, event: &Instruction, command: Option<&CommandPlan>) -> R {
     let opcode = match event.op {
         Opcode::Unknown(code) => source(&format!("OP_{code:02X}")),
         op => source(op.name()),
     };
     let mut fields = vec![("op", V::Str(opcode)), ("ofs", V::Int(event.offset))];
-    if koe {
-        fields.push(("line", optional_int(event.line)));
-        match event.op {
-            Opcode::Text | Opcode::Name => fields.push(("text", optional_text(event.name.clone()))),
-            Opcode::Goto | Opcode::GotoTrue | Opcode::GotoFalse => {
-                fields.push(("target_ofs", optional_int(event.target)));
-            }
-            _ => (),
-        }
-    } else {
-        match event.op {
-            Opcode::Push => fields.extend([
-                ("form", optional_int(event.form)),
-                ("value", optional_int(event.value)),
-            ]),
-            Opcode::Pop | Opcode::Copy => fields.push(("form", optional_int(event.form))),
-            Opcode::DecProp => fields.extend([
-                ("form", optional_int(event.form)),
-                (
-                    "name",
-                    V::Str(event.name.clone().unwrap_or_else(empty_source)),
-                ),
-            ]),
-            Opcode::Gosub | Opcode::GosubStr | Opcode::Return => fields.push((
+    match event.op {
+        Opcode::Push => fields.extend([
+            ("form", optional_int(event.form)),
+            ("value", optional_int(event.value)),
+        ]),
+        Opcode::Pop | Opcode::Copy => fields.push(("form", optional_int(event.form))),
+        Opcode::DecProp => fields.extend([
+            ("form", optional_int(event.form)),
+            (
+                "name",
+                V::Str(event.name.clone().unwrap_or_else(empty_source)),
+            ),
+        ]),
+        Opcode::Gosub | Opcode::GosubStr | Opcode::Return => fields.push((
+            "arg_layout",
+            argument_values(&rt.native_tables, &event.args)?,
+        )),
+        Opcode::Assign => fields.push(("right_form", optional_int(event.right_form))),
+        Opcode::Operate1 => fields.extend([
+            ("form", optional_int(event.form)),
+            ("opr", optional_int(event.operator)),
+        ]),
+        Opcode::Operate2 => fields.extend([
+            ("left_form", optional_int(event.form)),
+            ("right_form", optional_int(event.right_form)),
+            ("opr", optional_int(event.operator)),
+        ]),
+        Opcode::Command => fields.extend([
+            (
                 "arg_layout",
                 argument_values(&rt.native_tables, &event.args)?,
-            )),
-            Opcode::Assign => fields.push(("right_form", optional_int(event.right_form))),
-            Opcode::Operate1 => fields.extend([
-                ("form", optional_int(event.form)),
-                ("opr", optional_int(event.operator)),
-            ]),
-            Opcode::Operate2 => fields.extend([
-                ("left_form", optional_int(event.form)),
-                ("right_form", optional_int(event.right_form)),
-                ("opr", optional_int(event.operator)),
-            ]),
-            Opcode::Command => fields.extend([
-                (
-                    "arg_layout",
-                    argument_values(&rt.native_tables, &event.args)?,
-                ),
-                (
-                    "named_ids",
-                    V::list(event.named.iter().copied().map(V::Int).collect()),
-                ),
-                ("ret_form", V::Int(event.ret)),
-                ("arg_list_id", V::Int(event.arg_id)),
-            ]),
-            _ => (),
-        }
+            ),
+            (
+                "named_ids",
+                V::list(event.named.iter().copied().map(V::Int).collect()),
+            ),
+            ("ret_form", V::Int(event.ret)),
+            ("arg_list_id", V::Int(event.arg_id)),
+        ]),
+        _ => (),
     }
     if event.op == Opcode::Command {
         let info = command.and_then(|command| command.info.as_ref());
@@ -4023,27 +4042,6 @@ fn trace_instruction(
                     .filter(|name| !name.chars.is_empty()),
             ),
         ));
-        if let Some(values) = arg_values {
-            let mut named = OrderedMap::new();
-            if let Some(start) = values.len().checked_sub(event.named.len())
-                && let Some(specs) = info.and_then(|info| info.arguments.get(&-1))
-            {
-                for (index, id) in event.named.iter().rev().enumerate() {
-                    if let Some(spec) = specs
-                        .iter()
-                        .rev()
-                        .find(|spec| spec.id == *id)
-                        .filter(|spec| !spec.name.chars.is_empty())
-                    {
-                        named.insert(V::Str(spec.name.clone()), values[start + index].clone())?;
-                    }
-                }
-            }
-            fields.extend([
-                ("_arg_values", V::list(values)),
-                ("_named_values", V::Dict(Arc::new(named))),
-            ]);
-        }
     }
     fast_record(rt, fields)
 }
@@ -4395,6 +4393,18 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
             .is_some_and(|value| value.eq_str("payload")),
         koe: profile.as_ref().is_some_and(|value| value.eq_str("koe")),
     };
+    let koe_filter =
+        native_optional_values(&record_get(parameters, "koe_filter").unwrap_or(V::None))?;
+    let koe_ignore = native_optional_values(koe_filter.first().unwrap_or(&V::None))?
+        .iter()
+        .map(source_text)
+        .collect::<Result<std::collections::HashSet<_>, _>>()?;
+    let mut koe_stack = [false; 256];
+    if let Some(V::Bytes(opcodes)) = koe_filter.get(1) {
+        for &code in opcodes.iter() {
+            koe_stack[code as usize] = true;
+        }
+    }
     let mut ranges = OrderedMap::new();
     let scope = Rc::new(RefCell::new(CallScope {
         ranges: vec![],
@@ -4498,9 +4508,12 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
     let mut scene_annotations = vec![];
     let mut scene_events = vec![];
     let mut trace = vec![];
+    let mut koe_offsets = Vec::new();
+    let mut koe_opcodes = Vec::new();
+    let mut koe_effects = Vec::new();
     let mut payload_events = vec![];
     let mut rendered = String::with_capacity(if emit_text { scn.len() } else { 0 });
-    let capture_text = emit_text || with_trace && (decompile || mode.payload || mode.koe);
+    let capture_text = emit_text || with_trace && (decompile || mode.payload);
     while reader.position < scn.len() {
         let offset = reader.position;
         instruction_starts[offset] = true;
@@ -4598,11 +4611,27 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
                 event.read_flag = flag;
             }
         }
-        let values = if op == Opcode::Command && with_trace && mode.koe {
-            Some(state.peek_values(&event.args))
-        } else {
-            None
-        };
+        if with_trace && mode.koe {
+            let code = scn[offset];
+            if !koe_stack[code as usize] {
+                koe_effects.extend_from_slice(&(koe_opcodes.len() as u32).to_ne_bytes());
+                koe_effects.extend_from_slice(&event.line.unwrap_or(i64::MIN).to_ne_bytes());
+            }
+            koe_offsets.extend_from_slice(&(offset as u32).to_ne_bytes());
+            koe_opcodes.push(code);
+            if let Some(command) = &command
+                && command
+                    .info
+                    .as_ref()
+                    .is_none_or(|info| !koe_ignore.contains(&info.qualified))
+            {
+                trace.push(koe_command(
+                    &event,
+                    command,
+                    state.peek_values(&event.args),
+                )?);
+            }
+        }
         let annotation = state.step(&event, command.as_ref())?;
         if emit_text {
             dump_instruction(
@@ -4645,14 +4674,8 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
                 {
                     scene_events.push(event);
                 }
-            } else {
-                trace.push(trace_instruction(
-                    rt,
-                    &event,
-                    mode.koe,
-                    command.as_ref(),
-                    values,
-                )?);
+            } else if !mode.koe {
+                trace.push(trace_instruction(rt, &event, command.as_ref())?);
             }
         }
         if op == Opcode::Eof {
@@ -4731,6 +4754,13 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
                 }),
             })))
             .value()
+        } else if mode.koe {
+            V::list(vec![
+                V::Bytes(Arc::new(koe_offsets)),
+                V::Bytes(Arc::new(koe_opcodes)),
+                V::Bytes(Arc::new(koe_effects)),
+                V::list(trace),
+            ])
         } else {
             V::list(trace)
         })

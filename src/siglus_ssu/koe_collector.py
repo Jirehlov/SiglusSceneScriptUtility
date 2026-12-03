@@ -1,11 +1,25 @@
 import csv
+import operator
 import os
 import re
+from bisect import bisect_left
+from collections import defaultdict, deque, namedtuple
+from dataclasses import dataclass
+from functools import lru_cache
+from itertools import chain, product
 from . import const as C
 from . import dat
 from . import pck
 from . import sound
+from .disam import KOE_NO_LINE, KOE_TRACE_SITE
 from .common import (
+    I32_PAIR_STRUCT,
+    I32_STRUCT,
+    ascii_lower,
+    to_i32,
+    iter_named_command_args,
+    scn_expression_tables,
+    split_element_code,
     eprint,
     read_bytes,
     open_atomic_output,
@@ -27,23 +41,7 @@ from .path_policy import (
     windows_filename_key,
 )
 
-_VOICE_CALL_NAMES = frozenset(
-    {
-        f"{owner}.{name}"
-        for owner in (C.FM_GLOBAL, C.FM_MWND)
-        for name in (
-            "koe",
-            "koe_play_wait",
-            "koe_play_wait_key",
-            "exkoe",
-            "exkoe_play_wait",
-            "exkoe_play_wait_key",
-        )
-    }
-    | {"msgbk.add_koe"}
-)
-_INLINE_VOICE_META_CALL_NAMES = frozenset({"$$add_msgback", "add_msgback"})
-_Z_OVK_RE = re.compile(r"^z(\d{4})\.ovk$", re.IGNORECASE)
+_Z_OVK_RE = re.compile(r"^z([0-9]{4})\.ovk$", re.IGNORECASE)
 _WINDOWS_RESERVED_DIR_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{i}" for i in range(1, 10)}
@@ -52,12 +50,6 @@ _WINDOWS_RESERVED_DIR_NAMES = frozenset(
     | {f"LPT{i}" for i in "¹²³"}
 )
 _KOE_RESERVED_DIR_NAMES = frozenset({"unreferenced", "koe_master.csv"})
-_TEXT_QUOTE_PAIRS = (
-    ("\u300c", "\u300d"),
-    ("\u300e", "\u300f"),
-    ("\uff08", "\uff09"),
-    ('"', '"'),
-)
 
 
 def _safe_role_dir_name(value) -> str:
@@ -100,11 +92,6 @@ def _try_int(value):
         return None
 
 
-def _int_or(value):
-    parsed = _try_int(value)
-    return -1 if parsed is None else parsed
-
-
 def _duration_from_path(path: str):
     try:
         return sound.read_ogg_duration_seconds(path)
@@ -119,18 +106,9 @@ def _duration_from_ovk_entry_ogg(entry, ogg: bytes):
         return None
 
 
-def _maybe_add_duration(
-    total_seconds: float, counted: int, failed: int, duration
-) -> tuple[float, int, int]:
-    if duration is None:
-        return total_seconds, counted, failed + 1
-    return total_seconds + float(duration), counted + 1, failed
-
-
 def _iter_scene_dat_paths(scene_root: str):
     if os.path.isfile(scene_root):
-        low = os.path.basename(scene_root).lower()
-        if low.endswith(".dat") and not low.endswith(".dat.txt"):
+        if scene_root.lower().endswith(".dat"):
             return [scene_root]
         return []
     if not os.path.isdir(scene_root):
@@ -138,10 +116,8 @@ def _iter_scene_dat_paths(scene_root: str):
     out = []
     for base, _dirs, files in walk_read_directory(scene_root):
         for name in files:
-            low = name.lower()
-            if not low.endswith(".dat") or low.endswith(".dat.txt"):
-                continue
-            out.append(os.path.join(base, name))
+            if name.lower().endswith(".dat"):
+                out.append(os.path.join(base, name))
     out.sort()
     return out
 
@@ -199,13 +175,14 @@ def _iter_scene_bundles(scene_root: str, explicit_angou: str, read_paths):
                     scene_name=scene_name,
                     emit_text=False,
                     trace_profile="koe",
+                    koe_filter=_KOE_FILTER,
                 )
             except Exception:
                 bundle = None
             if not isinstance(bundle, dict):
                 raise ValueError(f"koe: failed to disassemble scene: {display}")
             bundle["koe_source"] = display
-            yield bundle
+            yield bundle, scene_blob
         return
     candidates_by_dir = {}
     scene_paths = {}
@@ -236,175 +213,3484 @@ def _iter_scene_bundles(scene_root: str, explicit_angou: str, read_paths):
                 continue
             raise ValueError(f"koe: could not decode scene DAT: {dat_path}")
         bundle = dat.dat_disassembly_bundle(
-            blob, dat_path, emit_text=False, trace_profile="koe"
+            blob,
+            dat_path,
+            emit_text=False,
+            trace_profile="koe",
+            koe_filter=_KOE_FILTER,
         )
         if not isinstance(bundle, dict):
             raise ValueError(f"koe: failed to disassemble scene: {dat_path}")
         validate_input_paths([dat_path], seen=scene_paths)
-        yield bundle
+        yield bundle, blob
 
 
-def _iter_trace_line_groups(trace):
-    cur_line = None
-    cur_marker = None
-    cur_events = []
-    for idx, ev in enumerate(trace or []):
-        if not isinstance(ev, dict):
-            continue
-        raw_line = ev.get("line")
-        try:
-            line_no = int(raw_line) if raw_line is not None else None
-        except (TypeError, ValueError):
-            line_no = None
-        marker = ("line", line_no) if line_no is not None else ("seq", idx)
-        if cur_events and marker != cur_marker:
-            yield cur_line, cur_events
-            cur_events = []
-        cur_line = line_no
-        cur_marker = marker
-        cur_events.append(ev)
-    if cur_events:
-        yield cur_line, cur_events
+_WINDOW_VOICES = frozenset(
+    f"{owner}.{name}"
+    for owner in (C.FM_GLOBAL, C.FM_MWND)
+    for name in ("koe", "koe_play_wait", "koe_play_wait_key")
+)
+_STANDALONE_VOICES = frozenset(
+    {
+        f"{owner}.{name}"
+        for owner in (C.FM_GLOBAL, C.FM_MWND)
+        for name in ("exkoe", "exkoe_play_wait", "exkoe_play_wait_key")
+    }
+    | {"koe.play", "koe.play_wait", "koe.play_wait_key", "se.play_by_koe_no"}
+)
+_HISTORY_TEXT = "msgbk.add_msg"
+_COMMAND_KINDS = {
+    **dict.fromkeys(_WINDOW_VOICES, "voice"),
+    **dict.fromkeys(_STANDALONE_VOICES, "standalone"),
+    "msgbk.add_koe": "history_voice",
+    "msgbk.add_namae": "history_name",
+    _HISTORY_TEXT: "history_text",
+    "msgbk.insert_msg": "history_insert",
+    "global.farcall": "farcall",
+}
+_NON_BMP = re.compile("[\ud800-\udfff\U00010000-\U0010ffff]")
+_STRING_OPERATIONS = {
+    "str.cnt": (C.FM_INT, ((),)),
+    "str.mid": (C.FM_STR, ((C.FM_INT,), (C.FM_INT, C.FM_INT))),
+    "str.search": (C.FM_INT, ((C.FM_STR,),)),
+}
+_LIST_FORMS = {
+    C.FM_INT: (C.FM_INTLIST, C.FM_INTLISTREF),
+    C.FM_STR: (C.FM_STRLIST, C.FM_STRLISTREF),
+}
+_VOICE_KINDS = frozenset({"voice", "history_voice", "standalone"})
+_SCRIPT_CALLS = frozenset({"call", "farcall", "gosub"})
+_REFERENCE_EFFECTS = _VOICE_KINDS | _SCRIPT_CALLS
+_CALL_EFFECTS = _SCRIPT_CALLS | {"schedule"}
+_FACT_CHECKPOINTS = _CALL_EFFECTS | {
+    "assign",
+    "branch",
+    "history_mode",
+    "set_window",
+    "unknown",
+    "return",
+    "end",
+}
+_FLOW = {C.CD_GOTO: None, C.CD_GOTO_TRUE: True, C.CD_GOTO_FALSE: False}
+_STACK_ONLY = frozenset(
+    {
+        C.CD_NONE,
+        C.CD_NL,
+        C.CD_PUSH,
+        C.CD_POP,
+        C.CD_COPY,
+        C.CD_COPY_ELM,
+        C.CD_PROPERTY,
+        C.CD_ELM_POINT,
+        C.CD_ARG,
+        C.CD_DEC_PROP,
+        C.CD_OPERATE_1,
+        C.CD_OPERATE_2,
+    }
+)
+_END_SCENE = frozenset(
+    {
+        "global.jump",
+        "global.owari",
+        "global.title",
+        "global.return_to_menu",
+        "system.end",
+    }
+)
+_WINDOW_WRITES = frozenset(
+    {"name", "text", "voice", "next", "newline", "indent", "r", "close", "hide"}
+)
+_WINDOW_MODES = {
+    "msg_block": "open",
+    "set_namae": "name",
+    "print": "text",
+    "r": "r",
+    "page": "close",
+    "clear": "close",
+    "multi_msg": "multi",
+    "next_msg": "next",
+    "nl": "newline",
+    "nli": "newline",
+    "pp": "wait",
+    "wait_msg": "wait",
+    "msg_pp_block": "wait",
+    "ruby": "wait",
+    "indent": "indent",
+    "clear_indent": "wait",
+    "rep_pos": "wait",
+    "close": "hide",
+    "close_wait": "hide",
+    "close_nowait": "hide",
+    "end_close": "hide",
+    "open": "wait",
+    "open_wait": "wait",
+    "open_nowait": "wait",
+    "end_open": "wait",
+    "set_face": "wait",
+    "clear_face": "wait",
+    "start_slide_msg": "wait",
+    "end_slide_msg": "wait",
+    "msgbtn": "wait",
+    "color": "wait",
+    "size": "wait",
+    "moji_size": "wait",
+    "moji_color": "wait",
+}
+_QUIET_COMMANDS = frozenset(
+    f"{owner}.{name}"
+    for owner, members in (
+        ("allevent", "check end wait"),
+        (
+            "bgm",
+            "check fade get_play_pos pause play play_oneshot ready resume set_volume "
+            "set_volume_max set_volume_min stop wait_fade wait_fade_key",
+        ),
+        ("bgmtable", "set_listen_by_name"),
+        ("cgtable", "get_flag_no_by_name set_look_by_name"),
+        (
+            "counter",
+            "check_active check_value get get_value reset set start start_frame "
+            "start_frame_loop start_frame_loop_real start_loop start_loop_real "
+            "start_real stop wait wait_key wait_real wait_real_key",
+        ),
+        ("database", "check_item find_num find_str get_num get_str"),
+        ("effect", "init"),
+        ("excall", "check_alloc is_excall"),
+        ("frameaction", "check end is_end_action stop"),
+        ("frameactionlist", "get_size resize"),
+        ("g00buf", "load"),
+        ("g00buflist", "free_all"),
+        (
+            "global",
+            "capture capture_free disp frame get_line_no get_msg_back_count "
+            "get_msg_back_size get_mwnd get_novel_mode get_scene_name get_title "
+            "koe_check koe_check_get_chara_no koe_check_get_koe_no "
+            "koe_check_is_ex_koe koe_get_volume koe_set_volume koe_set_volume_max "
+            "koe_set_volume_min koe_wait koe_wait_key mouse_clear namae nop "
+            "savepoint set_title set_waku timewait timewait_key wait_bgm wait_se "
+            "wait_wipe wipe_end",
+        ),
+        (
+            "group",
+            "end get_decided_no get_hit_no get_size init start start_cancel stop",
+        ),
+        ("input", "check_mouse_down check_mouse_up clear next"),
+        (
+            "intevent",
+            "check end loop loop_real set set_real start stop turn turn_once wait "
+            "wait_key yure yure_once",
+        ),
+        ("inteventlist", "resize"),
+        ("intlist", "get_size"),
+        ("key", "is_down is_up on_down on_down_up on_up"),
+        ("mask", "create init"),
+        (
+            "math",
+            "abs cos limit linear max min rand random sin sqrt timetable tostr "
+            "tostr_by_code tostr_zen tostr_zenkaku tostr_zero",
+        ),
+        ("mouse", "clear get_pos_x get_pos_y pos_x pos_y wheel"),
+        (
+            "mwnd",
+            "check_open get_close_anime_time get_close_anime_type get_filter_file "
+            "get_open_anime_time get_open_anime_type get_waku_file get_window_pos_x "
+            "get_window_pos_y init_filter_file init_waku_file init_window_pos "
+            "set_close_anime_time set_close_anime_type set_filter_file "
+            "set_open_anime_time set_open_anime_type set_waku_file "
+            "set_window_moji_cnt set_window_pos",
+        ),
+        (
+            "object",
+            "change_file create create_child create_copy create_copy_from "
+            "create_movie create_movie_loop create_number create_rect create_string "
+            "create_weather exist_type free get_button_hit_state get_file_name "
+            "get_pat_cnt get_size_x get_size_y get_size_z get_type init load_gan "
+            "pause_movie resume_movie set_button set_button_pushkeep "
+            "set_button_state_disable set_button_state_normal "
+            "set_button_state_select set_center set_center_rep "
+            "set_child_sort_type_default set_clip set_disp set_layer set_number "
+            "set_number_param set_patno set_pos set_pos_x set_pos_y set_rotate "
+            "set_scale set_src_clip set_string set_string_param set_tr "
+            "set_weather_param_type_a set_weather_param_type_b set_x set_y start_gan "
+            "start_movie stop_gan stop_movie wait_movie wait_movie_key",
+        ),
+        ("objectlist", "get_size init resize"),
+        ("pcm", "play stop"),
+        (
+            "pcmch",
+            "check pause play play_loop ready resume set_volume set_volume_max "
+            "set_volume_min stop wait wait_fade wait_fade_key wait_key",
+        ),
+        ("pcmevent", "check get_status start_loop start_oneshot start_random stop"),
+        (
+            "quake",
+            "check end start start_all start_all_nowait start_all_wait "
+            "start_all_wait_key start_nowait start_wait start_wait_key wait wait_key",
+        ),
+        ("screen", "get_height get_width shake shake_stop"),
+        (
+            "script",
+            "check_skip end_auto_mode end_bgmfade get_message_speed "
+            "get_msg_back_flag set_auto_mode_moji_cnt set_auto_savepoint_off "
+            "set_auto_savepoint_on set_ctrl_skip_disable set_ctrl_skip_enable "
+            "set_end_msg_by_key_disable set_end_msg_by_key_enable set_message_nowait "
+            "set_message_nowait_flag set_message_speed set_message_speed_default "
+            "set_message_wait_off set_mouse_disp_off set_mouse_disp_on "
+            "set_msg_async_mode_off set_msg_async_mode_on set_msg_async_mode_on_once "
+            "set_msg_back_disable set_msg_back_enable set_mwnd_anime_off_flag "
+            "set_shortcut_disable set_shortcut_enable set_skip_disable "
+            "set_skip_enable set_skip_trigger set_skip_trigger_off "
+            "set_skip_trigger_on",
+        ),
+        ("se", "play stop"),
+        (
+            "str",
+            "cnt find get_code left left_len len lower mid mid_len right search "
+            "search_last substitute tonum upper",
+        ),
+        ("strlist", "get_size"),
+        (
+            "syscom",
+            "get_all_onoff get_auto_mode_min_wait get_auto_mode_moji_wait "
+            "get_auto_mode_onoff_flag get_auto_skip_onoff_flag get_filter_color_a "
+            "get_font_decoration get_global_extra_switch_onoff "
+            "get_hide_mwnd_onoff_flag get_koe_onoff get_message_nowait "
+            "get_message_speed get_no_mwnd_anime_onoff get_no_wipe_anime_onoff "
+            "get_save_cnt get_save_exist set_auto_mode_onoff_flag "
+            "set_auto_skip_onoff_flag set_bgmfade_volume_default set_font_decoration "
+            "set_global_extra_switch_onoff set_global_extra_switch_onoff_default "
+            "set_hide_mwnd_enable_flag set_msg_back_enable_flag set_mwnd_btn_disable "
+            "set_mwnd_btn_enable set_mwnd_btn_touch_disable "
+            "set_mwnd_btn_touch_enable set_no_mwnd_anime_onoff_default "
+            "set_skip_wipe_anime_onoff set_skip_wipe_anime_onoff_default "
+            "set_sound_onoff set_syscom_menu_disable set_syscom_menu_enable",
+        ),
+        (
+            "system",
+            "check_active check_debug_flag check_file_exist "
+            "check_file_exist_save_dir check_key_on debug_messagebox_ok "
+            "debug_messagebox_yes_no debug_write_log get_language get_time",
+        ),
+    )
+    for name in members.split()
+)
+_IGNORED_TRACE_COMMANDS = tuple(
+    sorted(
+        _QUIET_COMMANDS.difference(_STRING_OPERATIONS, {"pcmch.play", "pcmch.ready"})
+        | {
+            f"{owner}.{member}"
+            for owner in (C.FM_GLOBAL, C.FM_MWND)
+            for member, mode in _WINDOW_MODES.items()
+            if mode == "wait"
+        }
+    )
+)
+_KOE_FILTER = (_IGNORED_TRACE_COMMANDS, bytes(sorted(_STACK_ONLY)))
+_INT_UNARY = {
+    C.OP_PLUS: operator.pos,
+    C.OP_MINUS: operator.neg,
+    C.OP_TILDE: operator.invert,
+}
+_INT_BINARY = {
+    C.OP_PLUS: operator.add,
+    C.OP_MINUS: operator.sub,
+    C.OP_MULTIPLE: operator.mul,
+    C.OP_AND: operator.and_,
+    C.OP_OR: operator.or_,
+    C.OP_HAT: operator.xor,
+    C.OP_EQUAL: operator.eq,
+    C.OP_NOT_EQUAL: operator.ne,
+    C.OP_LESS: operator.lt,
+    C.OP_LESS_EQUAL: operator.le,
+    C.OP_GREATER: operator.gt,
+    C.OP_GREATER_EQUAL: operator.ge,
+    C.OP_LOGICAL_AND: lambda a, b: bool(a and b),
+    C.OP_LOGICAL_OR: lambda a, b: bool(a or b),
+}
+_EQUAL_INT_RESULTS = {
+    C.OP_MINUS: 0,
+    C.OP_HAT: 0,
+    C.OP_EQUAL: 1,
+    C.OP_NOT_EQUAL: 0,
+    C.OP_LESS: 0,
+    C.OP_LESS_EQUAL: 1,
+    C.OP_GREATER: 0,
+    C.OP_GREATER_EQUAL: 1,
+}
+_NEGATED_COMPARISON = {
+    C.OP_EQUAL: C.OP_NOT_EQUAL,
+    C.OP_NOT_EQUAL: C.OP_EQUAL,
+    C.OP_LESS: C.OP_GREATER_EQUAL,
+    C.OP_LESS_EQUAL: C.OP_GREATER,
+    C.OP_GREATER: C.OP_LESS_EQUAL,
+    C.OP_GREATER_EQUAL: C.OP_LESS,
+}
+_REVERSED_COMPARISON = {
+    C.OP_LESS: C.OP_GREATER,
+    C.OP_LESS_EQUAL: C.OP_GREATER_EQUAL,
+    C.OP_GREATER: C.OP_LESS,
+    C.OP_GREATER_EQUAL: C.OP_LESS_EQUAL,
+}
 
 
-def _line_names_text(events):
-    names = []
-    texts = []
-    for ev in events:
-        op = ev.get("op")
-        if op not in ("CD_NAME", "CD_TEXT"):
-            continue
-        text = str(ev.get("text") or "")
-        if not text:
-            continue
-        if op == "CD_NAME":
-            names.append(text)
-            continue
-        if op == "CD_TEXT":
-            text = _normalize_voice_text(text)
-            if text.strip():
-                texts.append(text)
-    return list(dict.fromkeys(reversed(names))), "".join(texts)
+@dataclass(frozen=True, slots=True)
+class _Parameter:
+    form: int
+    slot: int
 
 
-def _line_voice_aliases(events, voice_index):
-    if events[voice_index].get("_call_name") not in (
-        f"{C.FM_GLOBAL}.koe",
-        f"{C.FM_GLOBAL}.koe_play_wait",
-        f"{C.FM_GLOBAL}.koe_play_wait_key",
-    ):
-        return set()
-    text_indices = [
-        index
-        for index, ev in enumerate(events)
-        if ev.get("op") == "CD_TEXT" and ev.get("text")
-    ]
-    if not text_indices or voice_index >= text_indices[0]:
-        return set()
-    for ev in events[text_indices[0] + 1 : text_indices[-1] + 1]:
-        op = ev.get("op")
-        if op == "CD_COMMAND":
-            if ev.get("_call_name") != "global.msg_block":
-                return set()
-        elif op not in (
-            "CD_NL",
-            "CD_PUSH",
-            "CD_POP",
-            "CD_COPY",
-            "CD_COPY_ELM",
-            "CD_ELM_POINT",
-            "CD_TEXT",
+@dataclass(frozen=True, slots=True)
+class _CallArgument:
+    form: int
+    slot: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Flag:
+    bank: int
+    index: object
+
+
+@dataclass(frozen=True, slots=True)
+class _SceneProperty:
+    index: int
+    form: int
+    scene: str | int | None
+    subscript: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _MessageWindow:
+    stage: tuple
+    index: object
+
+    def resolve(self, facts):
+        stage = tuple(_evaluate(part, facts) for part in self.stage)
+        index = _evaluate(self.index, facts)
+        if (
+            type(index) is not int
+            or index < 0
+            or any(type(part) is not int or part < 0 for part in stage)
         ):
-            return set()
-    offsets = {ev["ofs"]: index for index, ev in enumerate(events)}
-    text_index = text_indices[0]
-    pending = [(0, "", False)]
-    seen = set()
-    aliases = set()
-    while pending:
-        index, name, has_voice = pending.pop()
-        state = (index, name, has_voice)
-        if index > text_index or state in seen:
-            continue
-        seen.add(state)
-        ev = events[index]
-        op = ev.get("op")
-        if index == voice_index:
-            has_voice = True
-        if op == "CD_NAME" and ev.get("text"):
-            new_name = str(ev["text"])
-            if name and name != new_name:
-                return set()
-            name = new_name
-        if index == text_index:
-            if has_voice and name:
-                aliases.add(name)
-            continue
-        if op in ("CD_GOTO", "CD_GOTO_TRUE", "CD_GOTO_FALSE"):
-            target = offsets.get(ev.get("target_ofs"))
-            if target is not None:
-                if target <= index:
-                    return set()
-                pending.append((target, name, has_voice))
-            if op == "CD_GOTO":
-                continue
-        elif op in (
-            "CD_GOSUB",
-            "CD_GOSUBSTR",
-            "CD_RETURN",
-            "CD_EOF",
-            "CD_SEL_BLOCK_START",
-            "CD_SEL_BLOCK_END",
-        ):
-            continue
-        elif op == "CD_COMMAND" and index != voice_index:
-            if ev.get("_call_name") != "global.msg_block":
-                continue
-        pending.append((index + 1, name, has_voice))
-    return aliases
+            return False
+        if len(stage) == 1:
+            stage = (
+                C.ELM_GLOBAL_STAGE,
+                (C.ELM_GLOBAL_BACK, C.ELM_GLOBAL_FRONT, C.ELM_GLOBAL_NEXT).index(
+                    stage[0]
+                ),
+            )
+        return (
+            self
+            if stage == self.stage and index == self.index
+            else _MessageWindow(stage, index)
+        )
 
 
-def _normalize_voice_text(text):
-    s = str(text or "")
-    if not s:
+_SCALAR_REFERENCES = (_Parameter, _CallArgument, _Flag, _SceneProperty)
+
+
+@dataclass(frozen=True, slots=True)
+class _IntRange:
+    start: int = -(1 << 31)
+    stop: int = 1 << 31
+    excluded: frozenset = frozenset()
+
+    def constrain(self, opcode, value):
+        start, stop, excluded = self.start, self.stop, self.excluded
+        if opcode == C.OP_EQUAL:
+            return value if start <= value < stop and value not in excluded else None
+        if opcode == C.OP_NOT_EQUAL:
+            excluded |= {value}
+        elif opcode in (C.OP_LESS, C.OP_LESS_EQUAL):
+            stop = min(stop, value + (opcode == C.OP_LESS_EQUAL))
+        else:
+            start = max(start, value + (opcode == C.OP_GREATER))
+        while start in excluded:
+            start += 1
+        while stop - 1 in excluded:
+            stop -= 1
+        if start >= stop:
+            return None
+        if stop == start + 1:
+            return start
+        return _IntRange(
+            start, stop, frozenset(item for item in excluded if start < item < stop)
+        )
+
+
+_Operation = namedtuple(
+    "_Operation", "opcode operands compares_strings", defaults=(False,)
+)
+_SYMBOLIC_VALUES = (*_SCALAR_REFERENCES, _Operation)
+
+
+@dataclass(frozen=True, slots=True)
+class _Effect:
+    kind: str
+    args: tuple = ()
+    window: _MessageWindow | bool | None = None
+    waits_for_voice: bool = False
+
+
+_FIXED_COMMANDS = {
+    **dict.fromkeys(_END_SCENE, _Effect("end")),
+    "msgbk.go_next_msg": _Effect("history_next"),
+    "global.clear_msgbk": _Effect("history_clear"),
+    "msgbk.clear": _Effect("history_clear"),
+    "script.set_msg_back_on": _Effect("history_mode", (True,)),
+    "script.set_msg_back_off": _Effect("history_mode", (False,)),
+    "msgbk.add_pct": _Effect("history_edge"),
+    "script.ignore_r_on": _Effect("ignore_r", (True,)),
+    "script.ignore_r_off": _Effect("ignore_r", (False,)),
+    "global.wipe": _Effect("stage_copy"),
+    "global.mask_wipe": _Effect("stage_copy"),
+    "global.wipe_all": _Effect("stage_copy"),
+    "global.mask_wipe_all": _Effect("stage_copy"),
+    "global.koe_stop": _Effect("optional_close"),
+    "script.set_novel_on": _Effect("window"),
+    "script.set_novel_off": _Effect("window"),
+    "global.set_novel": _Effect("window"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _Routine:
+    effects: tuple
+    writes: frozenset | None = frozenset()
+    values: tuple = ()
+
+    def apply(self, facts):
+        facts = _discard_facts(facts, self.writes)
+        return (*facts, *self.values) if self.values else facts
+
+
+_Instruction = namedtuple("_Instruction", "pc line effect")
+_FormattedBody = namedtuple("_FormattedBody", "rendered source")
+_Dialogue = namedtuple(
+    "_Dialogue",
+    "name body late_name ignore_r possible_cut current history_enabled opened_window",
+)
+_UNKNOWN = _Effect("unknown")
+_SELECTED_WINDOW = object()
+_HISTORY_ENABLED = object()
+_MAX_FLOW_STATES = 2048
+
+
+def _body_text(pieces):
+    if not pieces:
         return ""
-    for oq, cq in _TEXT_QUOTE_PAIRS:
-        if not s.startswith(oq):
-            continue
-        end = s.find(cq, len(oq))
-        if end < 0:
-            continue
-        tail = s[end + len(cq) :]
-        if not tail.strip().strip(cq):
-            return s[len(oq) : end]
-    return s
+    end = len(pieces)
+    while end and pieces[end - 1] is None:
+        end -= 1
+    visible = pieces[:end]
+    rendered = "".join("\n" if piece is None else piece for piece in visible)
+    if None in visible:
+        return _FormattedBody(
+            rendered, "".join(piece for piece in visible if piece is not None)
+        )
+    return rendered
 
 
-def _add_entry_ref(entry, name, text, callsite):
-    name = str(name or "")
-    text = str(text or "")
-    ref_key = (name, text)
-    ref = entry["refs"].get(ref_key)
+def _compare_strings(opcode, left, right, *, exact=False):
+    left, right = ascii_lower(left), ascii_lower(right)
+    if exact:
+        if _NON_BMP.search(left) or _NON_BMP.search(right):
+            left = left.encode("utf-16-be", "surrogatepass")
+            right = right.encode("utf-16-be", "surrogatepass")
+    elif not (
+        left == right
+        or not left
+        or not right
+        or left.isascii()
+        and right.isascii()
+        or opcode in (C.OP_EQUAL, C.OP_NOT_EQUAL)
+        and all(
+            char.isascii() or char.lower() == char.upper()
+            for text in (left, right)
+            for char in text
+        )
+    ):
+        return None
+    return int(_INT_BINARY[opcode](left, right))
+
+
+@lru_cache(maxsize=4096)
+def _bmp_length(text):
+    return None if _NON_BMP.search(text) else len(text)
+
+
+def _string_operation(opcode, args):
+    text = args[0]
+    length = _bmp_length(text) if type(text) is str else None
+    if length is None:
+        return None
+    if opcode == "str.cnt":
+        return length
+    if opcode == "str.search":
+        needle = args[1]
+        return (
+            ascii_lower(text).find(ascii_lower(needle)) if type(needle) is str else None
+        )
+    offset, *rest = args[1:]
+    if type(offset) is not int or (rest and type(rest[0]) is not int):
+        return None
+    start = max(0, min(length, offset))
+    end = max(start, to_i32(offset + rest[0])) if rest else length
+    return text[start:end]
+
+
+def _concrete_ref(ref, facts):
+    if isinstance(ref, _Flag) and type(ref.index) is not int:
+        index = _evaluate(ref.index, facts)
+        return _Flag(ref.bank, index) if type(index) is int and index >= 0 else None
+    return ref
+
+
+def _evaluate(value, bindings=()):
+    if value is None or type(value) in (str, int):
+        return value
+    if isinstance(value, _SCALAR_REFERENCES):
+        if not bindings:
+            return None
+        ref = _concrete_ref(value, bindings)
+        bound = (
+            bindings.get(ref)
+            if type(bindings) is dict
+            else next((data for param, data in bindings if param == ref), None)
+        )
+        return bound if type(bound) in (int, str) else None
+    if not isinstance(value, _Operation):
+        return value
+    return _operate(
+        value.opcode,
+        tuple(_evaluate(arg, bindings) for arg in value.operands),
+        exact_strings=type(bindings) is dict,
+    )
+
+
+@lru_cache(maxsize=4096)
+def _record_expression(value):
+    if isinstance(value, _Operation):
+        opcode = value.opcode
+        args = tuple(map(_record_expression, value.operands))
+        if len(args) == 2:
+            left, right = args
+            binary = _INT_BINARY.get(opcode)
+
+            def evaluate(fields):
+                a, b = left(fields), right(fields)
+                if binary is not None and type(a) is int and type(b) is int:
+                    return to_i32(int(binary(a, b)))
+                return _operate(opcode, (a, b), exact_strings=True)
+
+            return evaluate
+        if len(args) == 1:
+            (operand,) = args
+            return lambda fields: _operate(
+                opcode, (operand(fields),), exact_strings=True
+            )
+        return lambda fields: _operate(
+            opcode, tuple(arg(fields) for arg in args), exact_strings=True
+        )
+    if isinstance(value, _SCALAR_REFERENCES):
+        if isinstance(value, _Flag) and type(value.index) is not int:
+            return lambda fields: _evaluate(value, fields)
+        return lambda fields: (
+            item if type(item := fields.get(value)) in (str, int) else None
+        )
+    return lambda fields: value
+
+
+def _operate(opcode, args, *, exact_strings=False):
+    if opcode in _STRING_OPERATIONS:
+        return _string_operation(opcode, args)
+    if all(type(arg) is int for arg in args):
+        op = (_INT_UNARY if len(args) == 1 else _INT_BINARY).get(opcode)
+        if op is not None:
+            return to_i32(int(op(*args)))
+        if len(args) == 2 and opcode in (C.OP_DIVIDE, C.OP_AMARI):
+            a, b = args
+            if b == 0 or (a, b) == (-(1 << 31), -1):
+                return None
+            quotient = abs(a) // abs(b)
+            if (a < 0) != (b < 0):
+                quotient = -quotient
+            return quotient if opcode == C.OP_DIVIDE else a - b * quotient
+        if len(args) == 2 and opcode in (C.OP_SL, C.OP_SR, C.OP_SR3):
+            a, b = args
+            if not 0 <= b < 32:
+                return None
+            if opcode == C.OP_SR:
+                return a >> b
+            mask = (1 << 32) - 1
+            return to_i32(a << b if opcode == C.OP_SL else (a & mask) >> b)
+    if len(args) == 2 and type(args[0]) is str:
+        left, right = args
+        if type(right) is str:
+            if opcode == C.OP_PLUS:
+                return left + right
+            if opcode in _NEGATED_COMPARISON:
+                return _compare_strings(opcode, left, right, exact=exact_strings)
+        elif type(right) is int and opcode == C.OP_MULTIPLE:
+            if len(left) * right <= 1 << 20:
+                return left * right
+    return None
+
+
+@lru_cache(maxsize=8192)
+def _references(value):
+    if isinstance(value, _Flag) and type(value.index) is not int:
+        return {value} | _references(value.index)
+    if isinstance(value, _SCALAR_REFERENCES):
+        return {value}
+    if isinstance(value, _Operation):
+        return set().union(*(_references(arg) for arg in value.operands))
+    return set()
+
+
+def _discard_facts(facts, writes):
+    if writes is None:
+        return tuple(
+            (key, value)
+            for key, value in facts
+            if key is not _HISTORY_ENABLED
+            and not any(
+                isinstance(ref, (_Flag, _SceneProperty)) for ref in _references(key)
+            )
+        )
+    if not writes:
+        return facts
+    banks = {
+        ref.bank
+        for ref in writes
+        if isinstance(ref, _Flag) and type(ref.index) is not int
+    }
+    properties = {
+        (ref.scene, ref.index)
+        for ref in writes
+        if isinstance(ref, _SceneProperty) and ref.subscript is None
+    }
+    if not banks and not properties:
+        return tuple(
+            (key, value)
+            for key, value in facts
+            if key not in writes and writes.isdisjoint(_references(key))
+        )
+    return tuple(
+        (key, value)
+        for key, value in facts
+        if key not in writes
+        and all(
+            ref not in writes
+            and not (isinstance(ref, _Flag) and ref.bank in banks)
+            and not (
+                isinstance(ref, _SceneProperty) and (ref.scene, ref.index) in properties
+            )
+            for ref in _references(key)
+        )
+    )
+
+
+@lru_cache(maxsize=8192)
+def _assign_facts(facts, target, value):
+    if target is None:
+        return tuple(
+            item for item in facts if item[0] in (_SELECTED_WINDOW, _HISTORY_ENABLED)
+        )
+    ref = _concrete_ref(target, facts)
+    known = _evaluate(value, facts)
+    remaining = _discard_facts(facts, {ref if ref is not None else target})
+    return (
+        (*remaining, (ref, known))
+        if ref is not None and known is not None and len(remaining) < 32
+        else remaining
+    )
+
+
+@lru_cache(maxsize=8192)
+def _stable_condition(value):
+    if isinstance(value, _Flag):
+        return type(value.index) is int
+    if isinstance(value, _SCALAR_REFERENCES):
+        return True
+    if isinstance(value, _Operation):
+        return all(_stable_condition(operand) for operand in value.operands)
+    return type(value) in (int, str)
+
+
+def _unresolved_comparison(value, facts):
+    if not isinstance(value, _Operation):
+        return False
+    if value.compares_strings:
+        operands = tuple(_evaluate(term, facts) for term in value.operands)
+        return (
+            all(type(term) is str for term in operands)
+            and _compare_strings(value.opcode, *operands) is None
+        )
+    return any(_unresolved_comparison(term, facts) for term in value.operands)
+
+
+def _branch_facts(condition, truth, facts):
+    if isinstance(condition, _SCALAR_REFERENCES):
+        ref, literal, opcode = _concrete_ref(condition, facts), 0, C.OP_NOT_EQUAL
+    elif isinstance(condition, _Operation) and condition.opcode in _NEGATED_COMPARISON:
+        if condition.compares_strings:
+            return _test_facts(condition, truth, facts)
+        opcode = condition.opcode
+        left, right = condition.operands
+        if isinstance(right, _SCALAR_REFERENCES) and _evaluate(right, facts) is None:
+            left, right = right, left
+            opcode = _REVERSED_COMPARISON.get(opcode, opcode)
+        literal = _evaluate(right, facts)
+        if not isinstance(left, _SCALAR_REFERENCES) or type(literal) is not int:
+            return _test_facts(condition, truth, facts)
+        ref = _concrete_ref(left, facts)
+    else:
+        return _test_facts(condition, truth, facts)
     if ref is None:
-        ref = {"name": name, "text": text, "callsites": set()}
-        entry["refs"][ref_key] = ref
-    ref["callsites"].add(callsite)
-    entry["callsites"].add(callsite)
-    if name and not entry["name"]:
-        entry["name"] = name
+        return facts
+    if not truth:
+        opcode = _NEGATED_COMPARISON[opcode]
+    current = next((value for key, value in facts if key == ref), None)
+    if type(current) is int:
+        return facts if _INT_BINARY[opcode](current, literal) else None
+    domain = current if isinstance(current, _IntRange) else _IntRange()
+    narrowed = domain.constrain(opcode, literal)
+    if narrowed is None:
+        return None
+    if narrowed == current or current is None and len(facts) >= 32:
+        return facts
+    return _bind_condition(facts, ref, narrowed)
+
+
+def _bind_condition(facts, ref, value):
+    narrowed = (*(item for item in facts if item[0] != ref), (ref, value))
+    related = False
+    for predicate, truth in facts:
+        if isinstance(predicate, _Operation) and ref in _references(predicate):
+            related = True
+            if type(value) is int:
+                actual = _evaluate(predicate, narrowed)
+                if type(actual) is int and bool(actual) != truth:
+                    return None
+    return narrowed if not related or _relations_hold(narrowed) else None
+
+
+def _relations_hold(facts):
+    predicates = [
+        (key, truth)
+        for key, truth in facts
+        if isinstance(key, _Operation) and key.opcode in (C.OP_EQUAL, C.OP_LESS)
+    ]
+    if not predicates:
+        return True
+    parents = {term: term for predicate, _ in predicates for term in predicate.operands}
+
+    def root(term):
+        while (parent := parents.get(term, term)) != term:
+            term = parent
+        return term
+
+    for predicate, truth in predicates:
+        if predicate.opcode == C.OP_EQUAL and truth:
+            a, b = predicate.operands
+            parents[root(a)] = root(b)
+
+    def value_of(term):
+        if not isinstance(term, _Operation):
+            return _evaluate(term, facts)
+        args = tuple(value_of(operand) for operand in term.operands)
+        result = _operate(term.opcode, args)
+        if (
+            result is None
+            and not term.compares_strings
+            and len(args) == 2
+            and term.opcode in _EQUAL_INT_RESULTS
+            and _stable_condition(term)
+        ):
+            left, right = term.operands
+            if root(left) == root(right):
+                return _EQUAL_INT_RESULTS[term.opcode]
+        return result
+
+    relations = {}
+    differences = []
+    for predicate, truth in predicates:
+        a, b = map(root, predicate.operands)
+        if predicate.opcode == C.OP_EQUAL:
+            if not truth:
+                if a == b:
+                    return False
+                differences.append((a, b))
+        else:
+            if not truth:
+                a, b = b, a
+            if a == b and truth:
+                return False
+            relations[a, b] = max(relations.get((a, b), 0), int(truth))
+    domains = {}
+    strings = defaultdict(set)
+    bindings = dict(facts)
+    for term in parents:
+        group = root(term)
+        value = value_of(term)
+        if type(value) is str:
+            if any(
+                _compare_strings(C.OP_EQUAL, value, other) == 0
+                for other in strings[group]
+            ):
+                return False
+            strings[group].add(value)
+            continue
+        bound = bindings.get(term)
+        if type(value) is int:
+            bound = _IntRange(value, value + 1)
+        if isinstance(bound, _IntRange):
+            prior = domains.get(group, _IntRange())
+            domains[group] = _IntRange(
+                max(prior.start, bound.start),
+                min(prior.stop, bound.stop),
+                prior.excluded | bound.excluded,
+            )
+    groups = set(map(root, parents))
+    for middle in groups:
+        left = [(a, gap) for (a, b), gap in relations.items() if b == middle]
+        right = [(b, gap) for (a, b), gap in relations.items() if a == middle]
+        for a, first in left:
+            for b, second in right:
+                gap = first + second
+                if a == b and gap:
+                    return False
+                relations[a, b] = max(relations.get((a, b), 0), gap)
+    numeric = {
+        root(term)
+        for predicate, _ in predicates
+        if not predicate.compares_strings
+        for term in predicate.operands
+    }
+    limits = {group: domains.get(group, _IntRange()) for group in numeric}
+    lower = {group: bound.start for group, bound in limits.items()}
+    pending = deque(numeric)
+    ordered = defaultdict(list)
+    for (a, b), gap in relations.items():
+        if a in numeric and b in numeric:
+            ordered[a].append((b, gap))
+        elif any(
+            _compare_strings(C.OP_LESS if gap else C.OP_LESS_EQUAL, left, right) == 0
+            for left in strings.get(a, ())
+            for right in strings.get(b, ())
+        ):
+            return False
+    while pending:
+        group = pending.popleft()
+        bound = limits[group]
+        bottom = lower[group]
+        while bottom < bound.stop and bottom in bound.excluded:
+            bottom += 1
+        if bottom >= bound.stop:
+            return False
+        lower[group] = bottom
+        for other, gap in ordered[group]:
+            if bottom + gap > lower[other]:
+                lower[other] = bottom + gap
+                pending.append(other)
+    fixed = {
+        group: minimum
+        for group, minimum in lower.items()
+        if limits[group].stop
+        - minimum
+        - sum(minimum <= n < limits[group].stop for n in limits[group].excluded)
+        == 1
+    }
+    distinct = all(
+        not ((a, b) in relations and (b, a) in relations)
+        and not (a in fixed and b in fixed and fixed[a] == fixed[b])
+        and not any(
+            _compare_strings(C.OP_EQUAL, left, right) == 1
+            for left in strings.get(a, ())
+            for right in strings.get(b, ())
+        )
+        for a, b in differences
+    )
+    return distinct and _finite_disequalities_hold(
+        differences, limits, lower, relations
+    )
+
+
+def _finite_disequalities_hold(differences, limits, lower, relations):
+    small = {
+        group
+        for a, b in differences
+        for group in (a, b)
+        if group in lower and limits[group].stop - lower[group] <= 16
+    }
+    distinct = [(a, b) for a, b in differences if a in small and b in small]
+    if not distinct:
+        return True
+    choices = {}
+    count = 1
+    for a, b in distinct:
+        for group in (a, b):
+            if group in choices:
+                continue
+            bound = limits[group]
+            values = tuple(
+                n for n in range(lower[group], bound.stop) if n not in bound.excluded
+            )
+            count *= len(values)
+            if count > 512:
+                return True
+            choices[group] = values
+    ordered = [
+        (a, b, gap)
+        for (a, b), gap in relations.items()
+        if a in choices and b in choices
+    ]
+    for values in product(*choices.values()):
+        binding = dict(zip(choices, values))
+        if all(binding[a] != binding[b] for a, b in distinct) and all(
+            binding[a] + gap <= binding[b] for a, b, gap in ordered
+        ):
+            return True
+    return False
+
+
+def _test_facts(condition, truth, facts):
+    if not isinstance(condition, _Operation) or not _stable_condition(condition):
+        return facts
+    opcode = condition.opcode
+    if condition.compares_strings:
+        lhs, rhs = condition.operands
+        condition = _Operation(
+            opcode,
+            tuple(
+                ascii_lower(term) if type(term) is str else term for term in (lhs, rhs)
+            ),
+            True,
+        )
+    if opcode in (C.OP_EQUAL, C.OP_NOT_EQUAL):
+        lhs, rhs = condition.operands
+        if lhs == rhs:
+            return facts if truth == (opcode == C.OP_EQUAL) else None
+        truth = truth == (opcode == C.OP_EQUAL)
+        condition = _Operation(
+            C.OP_EQUAL, frozenset((lhs, rhs)), condition.compares_strings
+        )
+    elif opcode in (C.OP_GREATER, C.OP_LESS_EQUAL, C.OP_GREATER_EQUAL):
+        lhs, rhs = condition.operands
+        if opcode in (C.OP_GREATER, C.OP_LESS_EQUAL):
+            lhs, rhs = rhs, lhs
+        if opcode != C.OP_GREATER:
+            truth = not truth
+        condition = _Operation(C.OP_LESS, (lhs, rhs), condition.compares_strings)
+    if condition.opcode == C.OP_LESS and condition.operands[0] == condition.operands[1]:
+        return None if truth else facts
+    for key, value in facts:
+        if key == condition:
+            return facts if truth == value else None
+    narrowed = (*facts, (condition, truth))
+    if condition.opcode in (C.OP_EQUAL, C.OP_LESS) and not _relations_hold(narrowed):
+        return None
+    return narrowed if len(facts) < 32 else facts
+
+
+@lru_cache(maxsize=8192)
+def _branch_options(condition, truth, facts, limit=32):
+    value = _evaluate(condition, facts)
+    if type(value) is int:
+        return (facts,) if bool(value) == truth else ()
+    if (
+        limit > 1
+        and isinstance(condition, _Operation)
+        and condition.opcode in (C.OP_LOGICAL_AND, C.OP_LOGICAL_OR)
+    ):
+        lhs, rhs = condition.operands
+        conjunction = condition.opcode == C.OP_LOGICAL_AND
+        options = (
+            []
+            if conjunction == truth
+            else list(_branch_options(lhs, truth, facts, limit // 2))
+        )
+        options.extend(
+            result
+            for first in _branch_options(lhs, conjunction, facts, limit // 2)
+            for result in _branch_options(rhs, truth, first, limit // 2)
+        )
+        if len(options) <= limit:
+            return tuple(dict.fromkeys(options))
+    updated = _branch_facts(condition, truth, facts)
+    return (updated,) if updated is not None else ()
+
+
+def _consistent_fields(before, after):
+    exact = set(before) & set(after)
+    if exact:
+        return exact
+    for field in ("rendered", "source"):
+        common = {(name, getattr(body, field, body)) for name, body in before} & {
+            (name, getattr(body, field, body)) for name, body in after
+        }
+        if common:
+            return common
+    names = {name for name, _ in chain(before, after)}
+    if len(names) == 1:
+        return {(next(iter(names)), "")}
+    texts = {getattr(body, "rendered", body) for _, body in before} & {
+        getattr(body, "rendered", body) for _, body in after
+    }
+    if not texts:
+        texts = {getattr(body, "source", body) for _, body in before} & {
+            getattr(body, "source", body) for _, body in after
+        }
+    return {("", text) for text in texts} or {("", "")}
+
+
+def _select_window(facts, window):
+    remaining = tuple(item for item in facts if item[0] is not _SELECTED_WINDOW)
+    target = window.resolve(facts) if isinstance(window, _MessageWindow) else None
+    return (*remaining, (_SELECTED_WINDOW, target)) if target else remaining
+
+
+def _set_history_mode(facts, enabled):
+    return (
+        *(item for item in facts if item[0] is not _HISTORY_ENABLED),
+        (_HISTORY_ENABLED, enabled),
+    )
+
+
+def _window_effect(effect, window, current=None, facts=()):
+    if effect.kind.removesuffix("_argument") not in _WINDOW_WRITES:
+        return effect
+
+    source = effect.window
+    if source is None:
+        source = current
+    elif isinstance(source, _MessageWindow):
+        source = source.resolve(facts)
+    if source == window and source is not False:
+        return effect
+    if (
+        isinstance(source, _MessageWindow)
+        and isinstance(window, _MessageWindow)
+        and (
+            source.index != window.index
+            or len(source.stage) == len(window.stage) == 2
+            and source.stage != window.stage
+        )
+    ):
+        return None
+    return _UNKNOWN
+
+
+_FACT_TRANSFERS = {
+    "assign": _assign_facts,
+    "set_window": _select_window,
+    "history_mode": _set_history_mode,
+}
+
+
+@lru_cache(maxsize=12)
+def _operand_tables(_profile):
+    form_code = C.resolve_form_code
+    return (
+        frozenset(
+            code
+            for _, parent, ret, name, _, _, code, _ in C.SYSTEM_ELEMENT_DEFS
+            if parent == C.FM_GLOBAL
+            and ret in (C.FM_INTLIST, C.FM_INTLISTREF)
+            and len(name) == 1
+            and name in "abcdefglmxz"
+        ),
+        {
+            name: (
+                form_code(form),
+                tuple(tuple(map(form_code, args)) for args in overloads),
+            )
+            for name, (form, overloads) in _STRING_OPERATIONS.items()
+        },
+        {
+            form_code(form): tuple(map(form_code, list_forms))
+            for form, list_forms in _LIST_FORMS.items()
+        },
+    )
+
+
+class _Operands:
+    def __init__(self, bundle, blob):
+        h = bundle["header"]
+        self.data = memoryview(blob)[h["scn_ofs"] : h["scn_ofs"] + h["scn_size"]]
+        positions, self.ops, self.sites, commands = bundle["trace"]
+        self.offsets = memoryview(positions).cast("I")
+        self.calls = {row[0]: row for row in commands}
+        self.strings = bundle["str_list"]
+        self.int_form = C.resolve_form_code(C.FM_INT)
+        self.str_form = C.resolve_form_code(C.FM_STR)
+        self.int_ref = C.resolve_form_code(C.FM_INTREF)
+        self.str_ref = C.resolve_form_code(C.FM_STRREF)
+        self.elements = scn_expression_tables(C.CONST_PROFILE).elements
+        context = bundle["pack_context"]
+        self.scene = bundle["scene_no"]
+        if self.scene is None:
+            self.scene = bundle["dat_path"] or bundle["scene_name"]
+        self.global_properties = context.get("inc_property_defs") or ()
+        offset = context.get("inc_property_cnt", 0)
+        self.scene_properties = {
+            offset + row["code"]: row["form"] for row in bundle["meta"]["scn_prop_defs"]
+        }
+        self.flag_banks, operations, list_forms = _operand_tables(C.CONST_PROFILE)
+        self.call_banks = {self.int_form: C.ELM_CALL_L, self.str_form: C.ELM_CALL_K}
+        self.cur_call = C.ELM_GLOBAL_CUR_CALL
+        history = any(row[1] == _HISTORY_TEXT for row in commands)
+        self.string_operations = operations if history else {}
+        self.list_forms = list_forms if history else {}
+        self.string_banks = {C.ELM_GLOBAL_S, C.ELM_GLOBAL_M} if history else set()
+
+    def integer_at(self, pc):
+        return I32_STRUCT.unpack_from(self.data, pc + 1)[0]
+
+    def push(self, i):
+        if i >= 0 and self.ops[i] == C.CD_PUSH:
+            return I32_PAIR_STRUCT.unpack_from(self.data, self.offsets[i] + 1)
+        return None
+
+    def pushed_int(self, i):
+        operand = self.push(i)
+        if operand is not None and operand[0] == self.int_form:
+            return operand[1]
+        return None
+
+    def user_property(self, i, floor, forms):
+        if i - 1 < floor or self.ops[i - 1] != C.CD_ELM_POINT:
+            return None
+        code = self.pushed_int(i)
+        if code is None:
+            return None
+        owner, slot = split_element_code(code)
+        if owner != C.ELM_OWNER_USER_PROP:
+            return None
+        if slot < len(self.global_properties):
+            declared, scene = self.global_properties[slot]["form"], None
+        else:
+            declared, scene = self.scene_properties.get(slot), self.scene
+        return _SceneProperty(slot, declared, scene) if declared in forms else None
+
+    def reference(self, i, floor, form, depth=0):
+        prop = self.user_property(i, floor, (form,))
+        if prop is not None:
+            return prop, i - 2
+        slot = self.pushed_int(i) if i >= floor else None
+        if (
+            i - 3 >= floor
+            and slot is not None
+            and slot >= 0
+            and self.pushed_int(i - 1) == C.ELM_ARRAY
+        ):
+            if form in self.list_forms:
+                prop = self.user_property(i - 2, floor, self.list_forms[form])
+                if prop is not None:
+                    return _SceneProperty(prop.index, form, prop.scene, slot), i - 4
+            if (
+                i - 4 >= floor
+                and form in self.call_banks
+                and self.pushed_int(i - 2) == self.call_banks[form]
+                and self.pushed_int(i - 3) == self.cur_call
+                and self.ops[i - 4] == C.CD_ELM_POINT
+            ):
+                return _CallArgument(form, slot), i - 5
+        if (
+            i - 2 >= floor
+            and slot is not None
+            and self.pushed_int(i - 1) == self.cur_call
+            and self.ops[i - 2] == C.CD_ELM_POINT
+        ):
+            owner, number = split_element_code(slot)
+            if owner == C.ELM_OWNER_CALL_PROP:
+                return _Parameter(form, number), i - 3
+        banks = self.flag_banks if form == self.int_form else self.string_banks
+        if i - 3 >= floor and banks:
+            if slot is None:
+                index, start = self.scalar(i, floor, self.int_form, depth + 1)
+            else:
+                index, start = slot, i - 1
+            if index is None or type(index) is int and index < 0 or start - 2 < floor:
+                return None, i
+            bank = self.pushed_int(start - 1)
+            if (
+                bank in banks
+                and self.pushed_int(start) == C.ELM_ARRAY
+                and self.ops[start - 2] == C.CD_ELM_POINT
+            ):
+                return _Flag(bank, index), start - 3
+        return None, i
+
+    def emote_chara_assignment(self, i, floor):
+        if (
+            i - 5 < floor
+            or self.ops[i - 5] != C.CD_ELM_POINT
+            or self.pushed_int(i) != C.ELM_OBJECT_EMOTE_KOE_CHARA_NO
+            or self.pushed_int(i - 2) != C.ELM_ARRAY
+            or self.pushed_int(i - 3) != C.ELM_STAGE_OBJECT
+        ):
+            return False
+        stage, subscript = self.pushed_int(i - 4), self.pushed_int(i - 1)
+        return (
+            stage in (C.ELM_GLOBAL_FRONT, C.ELM_GLOBAL_BACK, C.ELM_GLOBAL_NEXT)
+            and subscript is not None
+            and subscript >= 0
+        )
+
+    def switch_operand(self, i, floor, form, depth):
+        if i - 1 < floor or self.integer_at(self.offsets[i]) != form:
+            return None, i
+        j = i - 1
+        while j - 3 >= floor:
+            if (
+                self.ops[j] not in (C.CD_GOTO_TRUE, C.CD_GOTO_FALSE)
+                or self.ops[j - 1] != C.CD_OPERATE_2
+                or self.ops[j - 2] != C.CD_PUSH
+                or self.ops[j - 3] != C.CD_COPY
+            ):
+                break
+            j -= 4
+        value, _ = self.scalar(j, floor, form, depth + 1)
+        return value, i - 1
+
+    def scalar(self, i, floor, form, depth=0):
+        if i < floor or depth >= 24:
+            return None, i
+        op, pc = self.ops[i], self.offsets[i]
+        if op == C.CD_PUSH:
+            actual, value = self.push(i)
+            if actual == form == self.str_form:
+                return self.strings[value], i - 1
+            if actual == form == self.int_form:
+                return value, i - 1
+        elif op == C.CD_PROPERTY:
+            if i - 1 >= floor and self.ops[i - 1] == C.CD_COPY_ELM:
+                value, _ = self.reference(i - 2, floor, form, depth)
+                return value, i - 2
+            value, start = self.reference(i - 1, floor, form, depth)
+            if value is not None:
+                return value, start
+        elif op == C.CD_COPY:
+            return self.switch_operand(i, floor, form, depth)
+        elif op == C.CD_COMMAND and self.string_operations:
+            command = self.calls.get(pc)
+            if command is None:
+                return None, i
+            _, name, code, _, _, named = command
+            spec = self.string_operations.get(name)
+            if spec is None:
+                return None, i
+            overload, count = I32_PAIR_STRUCT.unpack_from(self.data, pc + 1)
+            output, overloads = spec
+            if output != form or not 0 <= overload < len(overloads):
+                return None, i
+            forms = overloads[overload]
+            if (
+                count != len(forms)
+                or named
+                or any(
+                    I32_STRUCT.unpack_from(self.data, pc + 9 + k * 4)[0] != arg
+                    for k, arg in enumerate(reversed(forms))
+                )
+            ):
+                return None, i
+            args, start = self.arguments(i, floor, [None] * count, depth + 1)
+            if start is not None and self.push(start) == (
+                self.int_form,
+                code,
+            ):
+                receiver, end = self.reference(
+                    start - 1, floor, self.str_form, depth + 1
+                )
+                if receiver is not None:
+                    return _Operation(name, (receiver, *args)), end
+        elif op == C.CD_OPERATE_1 and form == self.int_form == self.integer_at(pc):
+            value, start = self.scalar(i - 1, floor, form, depth + 1)
+            return _Operation(self.data[pc + 5], (value,)), start
+        elif op == C.CD_OPERATE_2:
+            left, right = I32_PAIR_STRUCT.unpack_from(self.data, pc + 1)
+            opcode = self.data[pc + 9]
+            output = (
+                self.str_form
+                if left == self.str_form
+                and (
+                    right == self.str_form
+                    and opcode == C.OP_PLUS
+                    or right == self.int_form
+                    and opcode == C.OP_MULTIPLE
+                )
+                else self.int_form
+            )
+            if form == output:
+                rvalue, start = self.scalar(i - 1, floor, right, depth + 1)
+                if start < i - 1:
+                    lvalue, start = self.scalar(start, floor, left, depth + 1)
+                    return _Operation(
+                        opcode,
+                        (lvalue, rvalue),
+                        left == right == self.str_form
+                        and opcode in _NEGATED_COMPARISON,
+                    ), start
+        return None, i
+
+    def arguments(self, i, floor, values, depth=0):
+        pc = self.offsets[i]
+        forms_start = pc + 9
+        count = len(values)
+        if count > 64 or count != I32_STRUCT.unpack_from(self.data, pc + 5)[0]:
+            return tuple(values), None
+        result = list(values)
+        arg_end = i - 1
+        for k in range(count - 1, -1, -1):
+            form = I32_STRUCT.unpack_from(self.data, forms_start + 4 * (count - 1 - k))[
+                0
+            ]
+            if form not in (self.int_form, self.str_form):
+                return tuple(result), None
+            value, start = self.scalar(arg_end, floor, form, depth)
+            if start == arg_end:
+                return tuple(result), None
+            folded = _evaluate(value)
+            result[k] = value if folded is None else folded
+            arg_end = start
+        return tuple(result), arg_end
+
+    def named_arguments(self, i, owner, code, values, named):
+        if not named:
+            return named
+        start = self.offsets[i] + 9
+        if (
+            len(values) > 64
+            or len(values) != I32_STRUCT.unpack_from(self.data, start - 4)[0]
+        ):
+            return named
+        forms = [
+            I32_STRUCT.unpack_from(self.data, start + k * 4)[0]
+            for k in range(len(values))
+        ]
+        if any(form not in (self.int_form, self.str_form) for form in forms):
+            return named
+        offset = start + len(forms) * 4
+        count = I32_STRUCT.unpack_from(self.data, offset)[0]
+        if not 0 < count <= len(values):
+            return named
+        ids = [
+            I32_STRUCT.unpack_from(self.data, offset + 4 + k * 4)[0]
+            for k in range(count)
+        ]
+        info = self.elements.get((C.resolve_form_code(owner), code))
+        if info is None:
+            return named
+        return {
+            name: value
+            for name, value in iter_named_command_args(info, values, ids)
+            if name
+        }
+
+    def message_window(self, i, floor):
+        number, end = self.scalar(i, floor, self.int_form)
+        if (
+            number is None
+            or end - 3 < floor
+            or self.pushed_int(end) != C.ELM_ARRAY
+            or self.pushed_int(end - 1) != C.ELM_STAGE_MWND
+        ):
+            return None
+        stage = self.pushed_int(end - 2)
+        if (
+            stage in (C.ELM_GLOBAL_FRONT, C.ELM_GLOBAL_BACK, C.ELM_GLOBAL_NEXT)
+            and self.ops[end - 3] == C.CD_ELM_POINT
+        ):
+            return _MessageWindow((stage,), number)
+        stage, end = self.scalar(end - 2, floor, self.int_form)
+        if (
+            stage is not None
+            and end - 2 >= floor
+            and self.pushed_int(end) == C.ELM_ARRAY
+            and self.pushed_int(end - 1) == C.ELM_GLOBAL_STAGE
+            and self.ops[end - 2] == C.CD_ELM_POINT
+        ):
+            return _MessageWindow((C.ELM_GLOBAL_STAGE, stage), number)
+        return None
+
+    def command(self, i, floor, command):
+        pc, name, code, positional, values, named = command
+        q = name or ""
+        owner, _, member = q.partition(".")
+        named = named or {}
+        if q in ("frameaction.start", "frameaction.start_real"):
+            if len(values) >= 2 and type(values[1]) is str:
+                return _Effect("schedule", (values[1],))
+            return _UNKNOWN
+        if q in ("pcmch.play", "pcmch.ready"):
+            if "koe_no" in named and any(val is None for val in values):
+                values, _ = self.arguments(i, floor, values)
+                named = self.named_arguments(i, owner, code, values, named)
+            file_name = named.get("file_name", values[0] if positional else "")
+            value = named.get("koe_no")
+            if (
+                file_name == ""
+                and named.get("bgm_name", "") == ""
+                and value is not None
+            ):
+                return _Effect("standalone", (value,))
+        mode = _WINDOW_MODES.get(member) if owner in (C.FM_GLOBAL, C.FM_MWND) else None
+        if q in _QUIET_COMMANDS or mode == "wait":
+            return None
+        if q in (
+            "intlist.init",
+            "strlist.init",
+            "intlist.clear",
+            "strlist.clear",
+            "intlist.resize",
+            "strlist.resize",
+            "intlist.sets",
+            "str.cat",
+        ):
+            prop = None
+            if self.list_forms and member == "init" and not values:
+                form = self.int_form if owner == "intlist" else self.str_form
+                prop = self.user_property(i - 2, floor, self.list_forms[form])
+            return _Effect("assign", (prop, None))
+        if q in _FIXED_COMMANDS:
+            return _FIXED_COMMANDS[q]
+        if q == "global.set_mwnd":
+            form = I32_STRUCT.unpack_from(self.data, pc + 9)[0]
+            if form == self.int_form:
+                index, _ = self.scalar(i - 1, floor, self.int_form)
+                window = _MessageWindow((C.ELM_GLOBAL_FRONT,), index)
+            elif form == C.resolve_form_code(C.FM_MWND):
+                window = self.message_window(i - 1, floor)
+            else:
+                window = None
+            return _Effect("set_window", window=window)
+        if owner == C.FM_GLOBAL and mode and mode not in ("text", "name"):
+            return _Effect(mode, (True,) if member == "clear" else ())
+        kind = _COMMAND_KINDS.get(q, mode)
+        if kind is None:
+            if code is None or split_element_code(code)[0] != C.ELM_OWNER_USER_CMD:
+                return _UNKNOWN
+            kind = "call"
+        cursor = None
+        override = kind == "standalone" and "koe_no" in named
+        explicit = owner == C.FM_MWND and kind != "standalone"
+        if explicit or any(val is None for val in values[:positional]) or override:
+            values, cursor = self.arguments(i, floor, values)
+        if override:
+            named = self.named_arguments(i, owner, code, values, named)
+            return _Effect("standalone", (named["koe_no"],))
+        args = tuple(
+            value
+            if type(value) in (str, int) or isinstance(value, _SYMBOLIC_VALUES)
+            else None
+            for value in values[:positional]
+        )
+        if kind == "call":
+            return _Effect(kind, (split_element_code(code)[1], *args))
+        if kind in _VOICE_KINDS and not args:
+            return _UNKNOWN
+        window = (
+            self.message_window(cursor - 1, floor)
+            if explicit
+            and cursor is not None
+            and self.push(cursor) == (self.int_form, code)
+            else None
+        )
+        if explicit and window is None:
+            return _Effect("standalone", args) if kind == "voice" else _UNKNOWN
+        if kind in ("text", "name", "history_text", "history_name", "history_insert"):
+            args = (args[0] if len(args) == 1 else None,)
+        if q == "mwnd.clear":
+            args = (True,)
+        return _Effect(
+            kind,
+            args,
+            window,
+            kind == "voice" and member in ("koe_play_wait", "koe_play_wait_key"),
+        )
+
+
+class _VoiceScene:
+    def __init__(self, bundle, blob, root):
+        self.path = _bundle_relpath(bundle, root)
+        self.name = bundle["scene_name"]
+        self.number = bundle["scene_no"]
+        self.z_labels = bundle["z_label_list"]
+        self.commands = dict(bundle["meta"]["cmd_label_list"])
+        self.command_names = {
+            ascii_lower(name): i + bundle["pack_context"].get("inc_command_cnt", 0)
+            for i, name in enumerate(bundle["meta"]["scn_cmd_names"])
+            if name and name.isascii()
+        }
+        self.ranges = bundle["command_ranges"]
+        reader = _Operands(bundle, blob)
+        ops, offsets = reader.ops, reader.offsets
+        labels = bundle["label_list"]
+        gosubs = set()
+        for opcode in (C.CD_GOSUB, C.CD_GOSUBSTR):
+            token = bytes((opcode,))
+            i = ops.find(token)
+            while i >= 0:
+                gosubs.add(labels[reader.integer_at(offsets[i])])
+                i = ops.find(token, i + 1)
+        starts = set(self.z_labels) | self.ranges.keys() | gosubs | {0}
+        targets = starts | set(labels)
+        boundaries = iter(
+            sorted(
+                i
+                for pc in targets
+                if (i := bisect_left(offsets, pc)) < len(ops) and offsets[i] == pc
+            )
+        )
+        self.parameters = {}
+        for pc in self.ranges:
+            j = bisect_left(offsets, pc)
+            if j == len(ops) or offsets[j] != pc:
+                continue
+            params = []
+            while ops[j] == C.CD_DEC_PROP:
+                form = reader.integer_at(offsets[j])
+                params.append(_Parameter(form, len(params)))
+                j += 1
+            if ops[j] == C.CD_ARG:
+                self.parameters[pc] = tuple(params)
+        self.events = []
+        self.ref_sites = []
+        self.after_close = set()
+        self.toggles = set()
+        branches = []
+        history_texts = []
+        preceding_close = False
+        floor = 0
+        boundary = next(boundaries, len(ops))
+        for i, line in KOE_TRACE_SITE.iter_unpack(reader.sites):
+            while boundary <= i:
+                floor = boundary
+                boundary = next(boundaries, len(ops))
+            pc, op = offsets[i], ops[i]
+            if op == C.CD_COMMAND:
+                command = reader.calls.get(pc)
+                if command is None:
+                    preceding_close = False
+                    continue
+                effect = reader.command(i, floor, command)
+                if preceding_close and effect is not None:
+                    self.after_close.add(len(self.events))
+                preceding_close = (
+                    effect is not None
+                    and effect.kind == "hide"
+                    and not (command[1] or "").endswith(".end_close")
+                )
+                if effect is None:
+                    continue
+            elif op in _FLOW:
+                condition = None
+                if op != C.CD_GOTO:
+                    condition = reader.scalar(i - 1, floor, reader.int_form)[0]
+                branches.append(len(self.events))
+                effect = _Effect(
+                    "branch", (labels[reader.integer_at(pc)], _FLOW[op], condition)
+                )
+                if not (
+                    i >= 3
+                    and ops[i - 3] == C.CD_COPY
+                    and ops[i - 1] == C.CD_OPERATE_2
+                    and op != C.CD_GOTO
+                ):
+                    floor = i + 1
+            elif op in (C.CD_TEXT, C.CD_NAME):
+                text, _ = reader.scalar(i - 1, floor, reader.str_form)
+                effect = _Effect("text" if op == C.CD_TEXT else "name", (text,))
+            elif op in (C.CD_GOSUB, C.CD_GOSUBSTR):
+                lid, count = I32_PAIR_STRUCT.unpack_from(reader.data, pc + 1)
+                args, _ = reader.arguments(i, floor, [None] * min(count, 64))
+                effect = _Effect("gosub", (labels[lid], *args))
+            elif op == C.CD_ASSIGN:
+                forms = I32_PAIR_STRUCT.unpack_from(reader.data, pc + 1)
+                if forms in (
+                    (reader.int_ref, reader.int_form),
+                    (reader.str_ref, reader.str_form),
+                ):
+                    value, start = reader.scalar(i - 1, floor, forms[1])
+                    ref, _ = (
+                        reader.reference(start, floor, forms[1])
+                        if start < i - 1
+                        else (None, start)
+                    )
+                    if (
+                        ref is None
+                        and reader.string_operations
+                        and reader.emote_chara_assignment(start, floor)
+                    ):
+                        continue
+                    effect = _Effect("assign", (ref, value))
+                else:
+                    effect = _UNKNOWN
+            elif op in (C.CD_RETURN, C.CD_EOF):
+                effect = _Effect("return" if op == C.CD_RETURN else "end")
+                floor = i + 1
+            else:
+                effect = _UNKNOWN
+            if effect.kind == "history_text":
+                history_texts.append(len(self.events))
+            elif effect.kind in _REFERENCE_EFFECTS:
+                self.ref_sites.append(len(self.events))
+            elif effect.kind in ("ignore_r", "history_mode"):
+                self.toggles.add(effect)
+            self.events.append(
+                _Instruction(pc, None if line == KOE_NO_LINE else line, effect)
+            )
+        self.pcs = tuple(ins.pc for ins in self.events)
+        for i in branches:
+            pc, line, effect = self.events[i]
+            target, taken, condition = effect.args
+            self.events[i] = _Instruction(
+                pc, line, _Effect("branch", (self.index(target), taken, condition))
+            )
+        self.record_points = defaultdict(list)
+        if history_texts:
+            command_starts = sorted(self.ranges)
+            for i in history_texts:
+                end = bisect_left(command_starts, self.pcs[i])
+                if end and self.pcs[i] < self.ranges[command_starts[end - 1]]:
+                    self.record_points[command_starts[end - 1]].append(i)
+        self.entries = frozenset(self.index(pc) for pc in starts)
+        self.predecessors = [[] for _ in self.events]
+        self.ignore_states = None
+        self.reachable = set()
+        pending = list(self.entries)
+        count = len(self.events)
+        while pending:
+            i = pending.pop()
+            while i < count and i not in self.reachable:
+                self.reachable.add(i)
+                kind = self.events[i].effect.kind
+                if kind in ("return", "end"):
+                    break
+                if kind == "branch":
+                    for j in self.successors(i):
+                        if j < count:
+                            self.predecessors[j].append(i)
+                            pending.append(j)
+                    break
+                if i + 1 < count:
+                    self.predecessors[i + 1].append(i)
+                i += 1
+        self.fact_points = list(range(len(self.events)))
+        for i, previous in enumerate(self.predecessors):
+            if i not in self.entries and len(previous) == 1:
+                (j,) = previous
+                if j < i and self.events[j].effect.kind not in _FACT_CHECKPOINTS:
+                    self.fact_points[i] = self.fact_points[j]
+
+    def index(self, pc):
+        return bisect_left(self.pcs, pc)
+
+    def successors(self, i, bindings=()):
+        effect = self.events[i].effect
+        kind, args = effect.kind, effect.args
+        if kind == "branch":
+            dest, taken, condition = args
+            if taken is None or dest == i + 1:
+                return (dest,)
+            value = _evaluate(condition, bindings)
+            if type(value) is int:
+                return (dest if bool(value) == taken else i + 1,)
+            return (i + 1, dest)
+        if kind in ("return", "end"):
+            return ()
+        return (i + 1,)
+
+    def paths(self, i, facts):
+        dest, taken, condition = self.events[i].effect.args
+        if taken is None:
+            return ((dest, facts),)
+        value = _evaluate(condition, facts)
+        if type(value) is int:
+            return ((dest if bool(value) == taken else i + 1, facts),)
+        return tuple(
+            (successor, updated)
+            for successor, truth in ((dest, taken), (i + 1, not taken))
+            for updated in _branch_options(condition, truth, facts)
+        )
+
+    def detached_wait(self, i, effect):
+        if (
+            not effect.waits_for_voice
+            or i not in self.after_close
+            or i in self.entries
+            or i + 1 >= len(self.events)
+            or self.predecessors[i] != [i - 1]
+        ):
+            return False
+        before = self.events[i - 1].effect
+        after = self.events[i + 1].effect
+        return (
+            before.kind == "hide"
+            and after.kind == "open"
+            and before.window == effect.window == after.window
+        )
+
+    def starts_message(self, i):
+        return (
+            i > 0
+            and i not in self.entries
+            and self.predecessors[i] == [i - 1]
+            and self.events[i - 1].effect == _Effect("open")
+            and self.events[i].effect.kind == "voice"
+            and self.events[i].effect.window is None
+            and not self.events[i].effect.waits_for_voice
+        )
+
+    def layout_join(self, index, window, current, facts):
+        pending = {j: {()} for j in self.successors(index, facts)}
+        traversed = 0
+        while pending:
+            j = min(pending)
+            layouts = pending.pop(j)
+            if not index < j < len(self.events):
+                return None
+            if not pending:
+                first, *others = layouts
+                for layout in others:
+                    length = next(
+                        (n for n, (a, b) in enumerate(zip(first, layout)) if a != b),
+                        min(len(first), len(layout)),
+                    )
+                    first = first[:length]
+                return j, first
+            traversed += len(layouts)
+            if traversed >= 64:
+                return None
+            effect = _window_effect(self.events[j].effect, window, current, facts)
+            kind = effect.kind if effect is not None else None
+            if kind in ("open", "indent"):
+                dests = (j + 1,)
+            elif kind == "branch":
+                dests = self.successors(j, facts)
+                if any(next_index <= j for next_index in dests):
+                    return None
+            elif kind == "newline":
+                dests = (j + 1,)
+                layouts = {(*layout, effect) for layout in layouts}
+            elif (
+                kind == "text"
+                and j + 1 < len(self.events)
+                and self.events[j + 1].effect.kind == "indent"
+                and _window_effect(self.events[j + 1].effect, window, current, facts)
+                not in (None, _UNKNOWN)
+                and type(effect.args[0]) is str
+                and effect.args[0]
+                and not effect.args[0].strip(" \u3000")
+            ):
+                dests = (j + 2,)
+                layouts = {(*layout, effect) for layout in layouts}
+            else:
+                return None
+            for target in dests:
+                pending.setdefault(target, set()).update(layouts)
+        return None
+
+    def ignore_r_at(self, index):
+        if self.ignore_states is None:
+            self.ignore_states = states = bytearray(len(self.events))
+            if any(effect.kind == "ignore_r" for effect in self.toggles):
+                pending = [(i, 3) for i in self.entries if i < len(states)]
+                while pending:
+                    i, arriving = pending.pop()
+                    merged = states[i] | arriving
+                    if merged == states[i]:
+                        continue
+                    states[i] = merged
+                    effect = self.events[i].effect
+                    kind, args = effect.kind, effect.args
+                    out = merged
+                    if kind == "ignore_r":
+                        out = 2 if args[0] else 1
+                    elif kind in _CALL_EFFECTS or kind == "unknown":
+                        out = 3
+                    pending.extend(
+                        (j, out) for j in self.successors(i) if j < len(states)
+                    )
+        mask = self.ignore_states[index]
+        return mask == 2 if mask in (1, 2) else None
+
+
+class _IncomingPaths:
+    def __init__(self, scene):
+        self.scene = scene
+        self.paths = {}
+        self.edges = {}
+        self.operations = []
+        self.operation_ids = {}
+        self.replayed = {}
+
+    def before(self, index, transfer):
+        index = self.scene.fact_points[index]
+        if index not in self.paths:
+            if len(self.paths) >= 4096:
+                self.paths.clear()
+            self.paths[index] = self.find(index, transfer)
+        return self.paths[index]
+
+    def predecessors(self, i, transfer):
+        if i in self.edges:
+            return self.edges[i]
+        scene = self.scene
+        predecessors = []
+        for j in scene.predecessors[i]:
+            effect = scene.events[j].effect
+            kind, args = effect.kind, effect.args
+            action = None
+            if j >= i or kind in ("unknown", "return", "end"):
+                index = -1
+            else:
+                index = scene.fact_points[j]
+                if kind in _FACT_TRANSFERS:
+                    action = kind, (effect.window,) if kind == "set_window" else args
+                elif kind == "branch":
+                    target, taken, condition = args
+                    if taken is not None and target != j + 1:
+                        action = kind, (condition, (i == target) == taken)
+                elif kind in _CALL_EFFECTS:
+                    routine = transfer(effect)
+                    if routine is None:
+                        index = -1
+                    elif isinstance(routine, _Effect):
+                        action = "call", routine
+                    elif routine.writes or routine.writes is None or routine.values:
+                        action = "routine", routine
+            op = None
+            if action is not None:
+                op = self.operation_ids.get(action)
+                if op is None:
+                    self.operation_ids[action] = op = len(self.operations)
+                    self.operations.append(action)
+            predecessors.append((j, index, op))
+        self.edges[i] = predecessors
+        return predecessors
+
+    def replay(self, changes, transfer):
+        if not changes:
+            return ((),), False
+        if changes in self.replayed:
+            return self.replayed[changes]
+        paths, incomplete = self.replay(changes[1:], transfer)
+        kind, data = self.operations[changes[0]]
+        if kind in _FACT_TRANSFERS:
+            paths = tuple(_FACT_TRANSFERS[kind](facts, *data) for facts in paths)
+        elif kind == "routine":
+            paths = tuple(data.apply(facts) for facts in paths)
+        elif kind == "call":
+            paths = tuple(
+                routine.apply(facts) if (routine := transfer(data, facts)) else ()
+                for facts in paths
+            )
+        else:
+            paths = tuple(
+                dict.fromkeys(
+                    option
+                    for facts in paths
+                    for option in _branch_options(*data, facts)
+                )
+            )
+            if len(paths) > 32:
+                first, *others = paths
+                paths = (
+                    tuple(item for item in first if all(item in v for v in others)),
+                )
+                incomplete = True
+        if len(self.replayed) >= 8192:
+            self.replayed.clear()
+        self.replayed[changes] = paths, incomplete
+        return paths, incomplete
+
+    def find(self, start, transfer, *, loop_span=None):
+        scene = self.scene
+        start = scene.fact_points[start]
+        pending = [(start, 0, ())]
+        roots = set()
+        visited = set()
+        loop_headers = set()
+        incomplete = False
+        while pending:
+            state = pending.pop()
+            if state in visited:
+                continue
+            i, depth, changes = state
+            if len(visited) >= 256:
+                incomplete = True
+                roots.add(changes)
+                roots.update(rest for _, _, rest in pending)
+                break
+            visited.add(state)
+            if (
+                i in scene.entries
+                or not scene.predecessors[i]
+                or depth == 64
+                or len(changes) >= 32
+            ):
+                incomplete |= depth == 64 or len(changes) >= 32
+                roots.add(changes)
+                continue
+            for j, index, operation in self.predecessors(i, transfer):
+                if (
+                    loop_span is not None
+                    and i == loop_span[0]
+                    and i <= j < loop_span[1]
+                ):
+                    continue
+                if index < 0:
+                    if j >= i:
+                        loop_headers.add(i)
+                        incomplete = True
+                    roots.add(changes)
+                else:
+                    prior = changes if operation is None else (*changes, operation)
+                    pending.append((index, depth + 1, prior))
+        if loop_span is None and len(loop_headers) == 1:
+            replayed = self.replay_loop(next(iter(loop_headers)), start, transfer)
+            if replayed is not None:
+                return replayed, False
+        result = set()
+        for changes in roots:
+            paths, uncertain = self.replay(changes, transfer)
+            result.update(paths)
+            incomplete |= uncertain
+        return result, incomplete
+
+    def replay_loop(self, header, stop, transfer):
+        scene = self.scene
+        if header >= stop:
+            return None
+        region = {header}
+        pending = [stop, *(i for i in scene.predecessors[header] if i >= header)]
+        while pending:
+            i = pending.pop()
+            if i in region:
+                continue
+            if (
+                not header < i <= stop
+                or i in scene.entries
+                or not scene.predecessors[i]
+                or len(region) >= 128
+            ):
+                return None
+            region.add(i)
+            pending.extend(scene.predecessors[i])
+        paths, incomplete = self.find(header, transfer, loop_span=(header, stop))
+        if incomplete or not paths:
+            return None
+        states = [(header, path) for path in paths]
+        visited = set()
+        arrivals = set()
+        while states:
+            state = states.pop()
+            if state in visited:
+                continue
+            i, facts = state
+            if i == stop:
+                arrivals.add(facts)
+                continue
+            if i not in region:
+                continue
+            if len(visited) >= 256:
+                return None
+            visited.add(state)
+            effect = scene.events[i].effect
+            kind, args = effect.kind, effect.args
+            if kind == "branch":
+                successors = scene.successors(i, facts)
+                if len(successors) != 1:
+                    return None
+                (target,) = successors
+                states.append((target, facts))
+                continue
+            if kind in ("unknown", "end", "return"):
+                return None
+            if kind in _FACT_TRANSFERS:
+                data = (effect.window,) if kind == "set_window" else args
+                facts = _FACT_TRANSFERS[kind](facts, *data)
+            elif kind in _CALL_EFFECTS:
+                routine = transfer(effect, facts)
+                if routine is None:
+                    return None
+                facts = routine.apply(facts)
+            states.append((i + 1, facts))
+        return arrivals
+
+
+class _VoiceProgram:
+    def __init__(self, scenes, context):
+        self.scenes = scenes
+        by_name = defaultdict(list)
+        numbers = {}
+        for i, scene in enumerate(scenes):
+            name = scene.name or os.path.splitext(os.path.basename(scene.path))[0]
+            by_name[ascii_lower(name)].append(i)
+            if scene.number is not None:
+                numbers[scene.number] = i
+        self.names = {
+            name: values[0] for name, values in by_name.items() if len(values) == 1
+        }
+        self.commands = {
+            row["id"]: (numbers[row["scn_no"]], row["offset"])
+            for row in context.get("inc_command_defs", ())
+            if row["scn_no"] in numbers
+        }
+        self.command_names = {
+            ascii_lower(row["name"]): row["id"]
+            for row in context.get("inc_command_defs", ())
+            if row["name"] and row["name"].isascii()
+        }
+        self.global_commands = context.get("inc_command_cnt", 0)
+        self._routine_cache = {}
+        self._routine_tails = {}
+        self._control_cache = {}
+        self._forward_cache = {}
+        self._incoming_calls = {}
+        self._input_scene = None
+        self._incoming_paths = None
+        self._prefix_branches = {}
+        self._record_code = {}
+        self.record_writers = {
+            scope: definition
+            for sn, scene in enumerate(scenes)
+            for pc in scene.record_points
+            if (
+                definition := self.record_definition(
+                    scope := (sn, pc, scene.ranges[pc])
+                )
+            )
+            is not None
+        }
+        self.has_forwarded_voice = any(
+            scene.events[i].effect.kind in _VOICE_KINDS
+            and _evaluate(scene.events[i].effect.args[0]) is None
+            for scene in scenes
+            for i in scene.ref_sites
+        )
+        toggles = set().union(*(scene.toggles for scene in scenes))
+        self.has_ignore_r = _Effect("ignore_r", (True,)) in toggles
+        self.has_history_off = _Effect("history_mode", (False,)) in toggles
+
+    def routine_targets(self, sn, effect):
+        kind, args = effect.kind, effect.args
+        if kind in ("call", "schedule"):
+            if kind == "schedule":
+                name = args[0]
+                if not name.isascii():
+                    return ()
+                key = ascii_lower(name)
+                cmd = self.command_names.get(
+                    key, self.scenes[sn].command_names.get(key)
+                )
+                if cmd is None:
+                    return ()
+                values = ()
+            else:
+                cmd, *values = args
+            if cmd < self.global_commands:
+                target = self.commands.get(cmd)
+                if target is None:
+                    return ()
+                s, pc = target
+            else:
+                s = sn
+                pc = self.scenes[s].commands.get(cmd)
+            if pc is None:
+                return ()
+            return (((s, pc, self.scenes[s].ranges.get(pc)), tuple(values)),)
+        if kind == "gosub":
+            pc, *values = args
+            return (((sn, pc, None), tuple(values)),)
+        if kind == "farcall" and args and type(args[0]) is str:
+            scene = self.names.get(ascii_lower(args[0]))
+            z = args[1] if len(args) > 1 else 0
+            if scene is not None:
+                labels = self.scenes[scene].z_labels
+                if type(z) is int:
+                    if 0 <= z < len(labels):
+                        return (((scene, labels[z], None), args[2:]),)
+                else:
+                    return tuple(
+                        ((scene, pc, None), args[2:]) for pc in dict.fromkeys(labels)
+                    )
+        return ()
+
+    def controls(self, scope, *, empty_message=False):
+        start = (scope, empty_message)
+        if start in self._control_cache:
+            return self._control_cache[start]
+        pending = [scope]
+        visited = set()
+        boundaries = frozenset()
+        history_boundary = False
+        writes = frozenset()
+        while pending:
+            item = pending.pop()
+            if item in visited:
+                continue
+            visited.add(item)
+            key = (item, empty_message)
+            if key in self._control_cache:
+                result = self._control_cache[key]
+                if result is None:
+                    break
+                cuts, changed, history_edge = result
+                boundaries |= cuts
+                history_boundary |= history_edge
+                writes = None if writes is None or changed is None else writes | changed
+                continue
+            s, pc, end = item
+            scene = self.scenes[s]
+            entries = [scene.index(pc)]
+            encountered = set()
+            exits = False
+            while entries:
+                i = entries.pop()
+                if i in encountered:
+                    continue
+                if i >= len(scene.events) or len(encountered) >= 32768:
+                    break
+                encountered.add(i)
+                ins = scene.events[i]
+                if end is not None and not pc <= ins.pc < end:
+                    break
+                kind = ins.effect.kind
+                if kind in ("return", "end"):
+                    exits = True
+                    if kind == "end":
+                        boundaries |= {kind}
+                        history_boundary = True
+                    continue
+                if kind in _CALL_EFFECTS:
+                    targets = self.routine_targets(s, ins.effect)
+                    if not targets:
+                        break
+                    pending.extend(target for target, _ in targets)
+                elif kind in (
+                    "r",
+                    "close",
+                    "hide",
+                    "window",
+                    "optional_close",
+                    "stage_copy",
+                ):
+                    if empty_message and kind == "close" and ins.effect.args == (True,):
+                        boundaries |= {"clear"}
+                    else:
+                        boundaries |= {kind}
+                elif kind == "assign":
+                    ref = ins.effect.args[0]
+                    if ref is None:
+                        writes = None
+                    elif (
+                        isinstance(ref, (_Flag, _SceneProperty)) and writes is not None
+                    ):
+                        writes |= {ref}
+                elif kind == "history_mode":
+                    if empty_message:
+                        break
+                    if writes is not None:
+                        writes |= {_HISTORY_ENABLED}
+                elif kind == "open":
+                    history_boundary = True
+                elif empty_message and (
+                    kind == "set_window" or ins.effect == _Effect("text", ("",))
+                ):
+                    if kind == "set_window":
+                        boundaries |= {kind}
+                elif kind not in ("branch", "indent"):
+                    break
+                entries.extend(scene.successors(i))
+            else:
+                if exits:
+                    continue
+            break
+        else:
+            result = (boundaries, writes, history_boundary)
+            if not boundaries and not history_boundary and writes == frozenset():
+                self._control_cache.update(
+                    ((item, empty_message), result) for item in visited
+                )
+            self._control_cache[start] = result
+            return result
+        self._control_cache[start] = None
+        return None
+
+    def expand(self, sn, effect, active=(), *, allow_close=False, history=False):
+        targets = self.routine_targets(sn, effect)
+        if not targets:
+            return None
+        result = None
+        for scope, args in targets:
+            control = self.controls(scope)
+            if effect.kind == "schedule":
+                if control is None or control[0] or control[2]:
+                    return None
+                routine = _Routine((), control[1])
+            elif (
+                control is not None
+                and history
+                and not control[2]
+                and (control[1] is None or _HISTORY_ENABLED not in control[1])
+            ):
+                routine = _Routine((), control[1])
+            elif control is not None and not control[0] and not control[1]:
+                routine = _Routine((), control[1])
+            elif control is not None and control[0] and allow_close:
+                boundary = (
+                    "stage_copy" if control[0] == {"stage_copy"} else "optional_close"
+                )
+                routine = _Routine((_Effect(boundary),), control[1])
+            else:
+                if len(active) >= 12 or scope in active:
+                    return None
+                key = (scope, args)
+                if key not in self._routine_cache:
+                    routine = self.routine_effects(scope, args, (*active, scope))
+                    if len(self._routine_cache) < 8192:
+                        self._routine_cache[key] = routine
+                else:
+                    routine = self._routine_cache[key]
+                if routine is None and control is not None and not control[0]:
+                    routine = _Routine((), control[1])
+            if (
+                routine is None
+                or result is not None
+                and routine.effects != result.effects
+            ):
+                return None
+            if result is None:
+                result = routine
+            else:
+                writes = (
+                    None
+                    if result.writes is None or routine.writes is None
+                    else result.writes | routine.writes
+                )
+                values = tuple(
+                    value for value in result.values if value in routine.values
+                )
+                result = _Routine(routine.effects, writes, values)
+        return result
+
+    def incoming_call(self, sn, effect, facts=None):
+        operands = any(isinstance(value, _SYMBOLIC_VALUES) for value in effect.args)
+        deferred = (
+            operands
+            and facts is None
+            and any(_references(value) for value in effect.args)
+        )
+        if operands and not deferred:
+            effect = _Effect(
+                effect.kind,
+                tuple(_evaluate(value, facts or ()) for value in effect.args),
+                effect.window,
+            )
+        key = (sn, effect)
+        if key in self._incoming_calls:
+            return self._incoming_calls[key]
+        targets = self.routine_targets(sn, effect)
+        routine = None
+        if targets:
+            controls = tuple(self.controls(scope) for scope, _ in targets)
+            if all(control is not None and not control[0] for control in controls):
+                routine = (
+                    effect
+                    if deferred
+                    and any(control[1] != frozenset() for control in controls)
+                    else self.expand(sn, effect)
+                )
+        if len(self._incoming_calls) < 8192:
+            self._incoming_calls[key] = routine
+        return routine
+
+    def inputs(self, sn, index):
+        if sn != self._input_scene:
+            self._input_scene = sn
+            self._incoming_paths = _IncomingPaths(self.scenes[sn])
+        return self._incoming_paths.before(
+            index, lambda effect, facts=None: self.incoming_call(sn, effect, facts)
+        )
+
+    def routine_effects(self, scope, args, active, *, stop=None):
+        sn, pc, end = scope
+        scene = self.scenes[sn]
+        params = scene.parameters.get(pc, ())
+        if end is None and all(type(value) in (int, str) for value in args):
+            ints = (value for value in args if type(value) is int)
+            strings = (value for value in args if type(value) is str)
+            bindings = tuple(
+                (_CallArgument(C.resolve_form_code(form), i), value)
+                for form, values in ((C.FM_INT, ints), (C.FM_STR, strings))
+                for i, value in enumerate(values)
+            )
+        else:
+            bindings = tuple(zip(params, args)) if len(params) == len(args) else ()
+        pending = [(scene.index(pc), bindings, ())]
+        seen = set()
+        result = None
+        writes = frozenset()
+        exit_values = None
+        checkpoint = None
+        branched = False
+        answer = None
+        while pending:
+            i, env, emitted = pending.pop()
+            state = (i, env, emitted)
+            if state in seen:
+                continue
+            if len(seen) >= 256 or i >= len(scene.events):
+                break
+            seen.add(state)
+            ins = scene.events[i]
+            if end is not None and not pc <= ins.pc < end:
+                break
+            if (
+                stop is None
+                and checkpoint is None
+                and not branched
+                and not env
+                and not emitted
+            ):
+                checkpoint = (active, i, writes)
+                if checkpoint in self._routine_tails:
+                    return self._routine_tails[checkpoint]
+            kind, values = ins.effect.kind, ins.effect.args
+            if i == stop or kind == "return":
+                if stop is not None and i != stop:
+                    break
+                if result is not None and result != emitted:
+                    break
+                result = emitted
+                resolved = {
+                    (ref, value)
+                    for ref, value in env
+                    if ref is _HISTORY_ENABLED
+                    or isinstance(ref, (_Flag, _SceneProperty))
+                    and type(value) in (str, int)
+                }
+                exit_values = (
+                    resolved if exit_values is None else exit_values & resolved
+                )
+                continue
+            if len(emitted) >= 32 or kind in ("unknown", "end"):
+                break
+            if kind == "branch":
+                paths = scene.paths(i, env)
+                branched |= len(paths) > 1
+                pending.extend((j, facts, emitted) for j, facts in paths)
+                continue
+            if kind == "assign":
+                assigned = _concrete_ref(values[0], env)
+                env = _assign_facts(env, *values)
+                if assigned is None:
+                    writes = None
+                elif writes is not None and isinstance(
+                    assigned, (_Flag, _SceneProperty)
+                ):
+                    writes |= {assigned}
+            else:
+                window = ins.effect.window
+                if isinstance(window, _MessageWindow):
+                    window = window.resolve(env)
+                event = _Effect(
+                    kind,
+                    tuple(_evaluate(value, env) for value in values),
+                    window,
+                    ins.effect.waits_for_voice,
+                )
+                if kind in _CALL_EFFECTS:
+                    routine = self.expand(sn, event, active)
+                    if routine is None:
+                        break
+                    emitted += routine.effects
+                    env = routine.apply(env)
+                    writes = (
+                        None
+                        if routine.writes is None or writes is None
+                        else writes | routine.writes
+                    )
+                else:
+                    if kind == "history_mode":
+                        env = _set_history_mode(env, values[0])
+                        if writes is not None:
+                            writes |= {_HISTORY_ENABLED}
+                    if kind in _VOICE_KINDS and _evaluate(values[0]) is None:
+                        event = _Effect(
+                            kind + "_argument",
+                            event.args,
+                            event.window,
+                            event.waits_for_voice,
+                        )
+                    emitted += (event,)
+            pending.append((i + 1, env, emitted))
+        else:
+            if result is not None:
+                constants = tuple(
+                    pair for pair in exit_values if writes is None or pair[0] in writes
+                )
+                answer = _Routine(result, writes, constants)
+        if checkpoint is not None and len(self._routine_tails) < 8192:
+            self._routine_tails[checkpoint] = answer
+        return answer
+
+    def record_definition(self, scope):
+        sn, pc, end = scope
+        scene = self.scenes[sn]
+        points = scene.record_points.get(pc, ())
+        if len(points) != 1:
+            return None
+        (i,) = points
+        first, last = scene.index(pc), scene.index(end)
+        advance = i - 2
+        if (
+            advance <= first
+            or advance in scene.entries
+            or any(
+                scene.predecessors[j] != [j - 1] or j in scene.entries
+                for j in range(advance + 1, i + 1)
+            )
+        ):
+            return None
+        separator, name_write, text_write = (
+            ins.effect for ins in scene.events[advance : i + 1]
+        )
+        if (
+            separator.kind != "history_next"
+            or name_write.kind != "history_name"
+            or not isinstance(name_write.args[0], _SceneProperty)
+            or not isinstance(text_write.args[0], _SceneProperty)
+        ):
+            return None
+        speaker, body = name_write.args[0], text_write.args[0]
+        stop = next(
+            (
+                j
+                for j in range(first, min(advance, first + 64))
+                if scene.events[j].effect.kind in _CALL_EFFECTS
+            ),
+            None,
+        )
+        if stop is None:
+            return None
+        source = scene.events[stop].effect
+        if source.kind != "call" or len(source.args) != 2:
+            return None
+        targets = self.routine_targets(sn, source)
+        if len(targets) != 1:
+            return None
+        ((parser, (argument,)),) = targets
+        parameters = self.scenes[parser[0]].parameters.get(parser[1], ())
+        if (
+            parameters != (_Parameter(C.resolve_form_code(C.FM_STR), 0),)
+            or not isinstance(argument, _SceneProperty)
+            or (control := self.controls(parser)) is None
+            or control[0]
+            or control[2]
+        ):
+            return None
+        open_message = _Effect("open")
+        name = _Effect("name", (speaker,))
+        text = _Effect("text", (body,))
+        fields = {(ref.scene, ref.index) for ref in (speaker, body)}
+        pending = [stop + 1]
+        visited = set()
+        prints_to_window = False
+        while pending:
+            j = pending.pop()
+            if j == advance or j in visited:
+                continue
+            if not stop < j < last or j in scene.entries or len(visited) >= 64:
+                return None
+            visited.add(j)
+            effect = scene.events[j].effect
+            if (
+                effect == open_message
+                and j + 3 < last
+                and tuple(ins.effect for ins in scene.events[j + 1 : j + 4])
+                == (name, open_message, text)
+                and all(
+                    scene.predecessors[k] == [k - 1] and k not in scene.entries
+                    for k in range(j + 1, j + 4)
+                )
+            ):
+                prints_to_window = True
+                continue
+            if effect.kind == "assign":
+                ref = effect.args[0]
+                if ref is None or (
+                    isinstance(ref, _SceneProperty) and (ref.scene, ref.index) in fields
+                ):
+                    return None
+            elif effect.kind != "branch" and effect != open_message:
+                return None
+            successors = scene.successors(j)
+            if any(k <= j for k in successors):
+                return None
+            pending.extend(successors)
+        return stop, parser, argument, speaker, body, prints_to_window
+
+    def parse_record_fields(self, scope, source, known, speaker, body):
+        sn, pc, end = scope
+        scene = self.scenes[sn]
+        first, last = scene.index(pc), scene.index(end)
+        if scope not in self._record_code:
+            self._record_code[scope] = tuple(
+                _record_expression(effect.args[-1])
+                if effect.kind in ("assign", "branch")
+                else None
+                for i in range(first, last)
+                for effect in (scene.events[i].effect,)
+            )
+        code = self._record_code[scope]
+        fields = dict(known)
+        (parameter,) = scene.parameters[pc]
+        fields[parameter] = source
+        scalar_forms = (C.resolve_form_code(C.FM_INT), C.resolve_form_code(C.FM_STR))
+        pending = [(first, fields, True)]
+        merged = set()
+        steps = min(16384, 512 + 32 * len(source))
+        resolved_name = resolved_body = None
+        while pending:
+            i, fields, forward = pending.pop()
+            while first <= i < last and steps > 0:
+                steps -= 1
+                previous = scene.predecessors[i]
+                if forward and len(previous) > 1:
+                    state = (i, frozenset(fields.items()))
+                    if state in merged:
+                        break
+                    merged.add(state)
+                effect = scene.events[i].effect
+                if effect.kind == "return":
+                    name, text = fields.get(speaker), fields.get(body)
+                    if type(text) is not str or not text:
+                        return None
+                    if resolved_body is not None and resolved_body != text:
+                        return None
+                    resolved_name = (
+                        name if resolved_body is None or resolved_name == name else None
+                    )
+                    resolved_body = text
+                    break
+                if effect.kind == "branch":
+                    dest, taken, _ = effect.args
+                    next_index = dest
+                    if taken is not None and dest != i + 1:
+                        value = code[i - first](fields)
+                        if type(value) is not int:
+                            pending.append((dest, fields.copy(), forward and dest > i))
+                            next_index = i + 1
+                        elif bool(value) != taken:
+                            next_index = i + 1
+                    forward = forward and next_index > i
+                    i = next_index
+                    continue
+                if effect.kind != "assign":
+                    return None
+                target = effect.args[0]
+                ref = _concrete_ref(target, fields)
+                if (
+                    ref is None
+                    or isinstance(ref, _SceneProperty)
+                    and ref.form not in scalar_forms
+                ):
+                    return None
+                value = code[i - first](fields)
+                if value is None:
+                    fields.pop(ref, None)
+                else:
+                    fields[ref] = value
+                i += 1
+            else:
+                return None
+        if resolved_body is None:
+            return None
+        return resolved_name if type(resolved_name) is str else "", resolved_body
+
+    def display_controls(self, sn, effect, targets=None):
+        kind = effect.kind
+        if kind not in _CALL_EFFECTS:
+            if kind in ("set_window", "stage_copy"):
+                return {kind}
+            if effect == _Effect("close", (True,), effect.window):
+                return {"clear"}
+            if kind in (
+                "assign",
+                "branch",
+                "hide",
+                "indent",
+                "open",
+            ) or effect == _Effect("text", ("",)):
+                return frozenset()
+            return None
+        if targets is None:
+            targets = self.routine_targets(sn, effect)
+        if not targets:
+            return None
+        boundaries = frozenset()
+        for scope, _ in targets:
+            control = self.controls(scope, empty_message=True)
+            if control is None or not control[0] <= {
+                "clear",
+                "hide",
+                "set_window",
+                "stage_copy",
+            }:
+                return None
+            boundaries |= control[0]
+        return boundaries
+
+    def explicit_record(self, sn, start):
+        scene = self.scenes[sn]
+        if not self.record_writers or not scene.starts_message(start):
+            return None
+        pending = [start + 1]
+        visited = set()
+        writer = None
+        changed_window = False
+        while pending:
+            i = pending.pop()
+            if i in visited:
+                continue
+            if i >= len(scene.events) or len(visited) >= 64 or i in scene.entries:
+                return None
+            visited.add(i)
+            effect = scene.events[i].effect
+            targets = None
+            if effect.kind in _CALL_EFFECTS:
+                targets = self.routine_targets(sn, effect)
+                if (
+                    len(targets) == 1
+                    and (definition := self.record_writers.get(targets[0][0]))
+                    is not None
+                ):
+                    if writer is not None:
+                        return None
+                    writer = (targets[0], definition)
+                    continue
+            boundaries = self.display_controls(sn, effect, targets)
+            if boundaries is None:
+                return None
+            changed_window |= bool(boundaries - {"hide"})
+            successors = scene.successors(i)
+            if any(j <= i for j in successors):
+                return None
+            pending.extend(successors)
+        if writer is None:
+            return None
+        (scope, args), (stop, parser, argument, speaker, body, prints_to_window) = (
+            writer
+        )
+        if (
+            prints_to_window
+            and changed_window
+            or not any(type(value) is str and value for value in args)
+        ):
+            return None
+        prefix = self.routine_effects(scope, args, (scope,), stop=stop)
+        if prefix is None or prefix.effects:
+            return None
+        text = _evaluate(argument, prefix.values)
+        if type(text) is not str or not text:
+            return None
+        return self.parse_record_fields(parser, text, prefix.values, speaker, body)
+
+    def ends_at_next_voice(self, sn, start, effect):
+        controls = self.display_controls(sn, effect)
+        if controls is None or "set_window" not in controls:
+            return False
+        scene = self.scenes[sn]
+        pending = [start + 1]
+        visited = set()
+        complete = False
+        while pending:
+            i = pending.pop()
+            if i in visited:
+                continue
+            if i >= len(scene.events) or i in scene.entries or len(visited) >= 256:
+                return False
+            visited.add(i)
+            effect = scene.events[i].effect
+            if (
+                effect == _Effect("close", (True,))
+                and i + 2 < len(scene.events)
+                and scene.predecessors[i + 1] == [i]
+                and scene.starts_message(i + 2)
+            ):
+                complete = True
+                continue
+            if self.display_controls(sn, effect) is None:
+                return False
+            pending.extend(scene.successors(i))
+        return complete
+
+    def before_window(self, sn, i, window, current, *, check_paths=False, facts=()):
+        scene = self.scenes[sn]
+        pending = [(i, "", None, facts)]
+        visited = set()
+        options = set()
+        conditional = False
+        while pending:
+            state = pending.pop()
+            if state in visited:
+                continue
+            visited.add(state)
+            if len(visited) > _MAX_FLOW_STATES:
+                return "", None
+            index, name, ignore, arriving = state
+            if index in scene.entries or not scene.predecessors[index]:
+                options.add((name, ignore))
+            for j in scene.predecessors[index]:
+                effect = scene.events[j].effect
+                if effect.kind == "branch" and len(scene.successors(j)) > 1:
+                    conditional = True
+                    if check_paths:
+                        if arriving and not any(
+                            target == index for target, _ in scene.paths(j, arriving)
+                        ):
+                            continue
+                        if index not in self.prefix_branch_targets(sn, j):
+                            continue
+                before = arriving
+                if effect.kind in _CALL_EFFECTS:
+                    routine = self.expand(sn, effect, allow_close=True)
+                    if routine is None:
+                        options.add((name, ignore))
+                        continue
+                    effects = routine.effects
+                    if arriving:
+                        before = _discard_facts(arriving, routine.writes)
+                else:
+                    effects = (effect,)
+                    if arriving and effect.kind == "assign":
+                        target = effect.args[0]
+                        before = (
+                            _discard_facts(arriving, {target})
+                            if target is not None
+                            else ()
+                        )
+                prev_name, prev_ignore = name, ignore
+                for effect in reversed(effects):
+                    effect = _window_effect(effect, window, current, before)
+                    if effect is None:
+                        continue
+                    kind, args = effect.kind.removesuffix("_argument"), effect.args
+                    if kind in (
+                        "text",
+                        "voice",
+                        "r",
+                        "close",
+                        "hide",
+                        "window",
+                        "set_window",
+                        "next",
+                        "unknown",
+                    ):
+                        options.add((prev_name, prev_ignore))
+                        break
+                    if kind in ("optional_close", "stage_copy"):
+                        options.add((prev_name, prev_ignore))
+                    if kind == "name":
+                        value = _evaluate(args[0], before)
+                        if type(value) is str and value:
+                            prev_name = value if prev_name in ("", value) else None
+                        elif value is None:
+                            prev_name = None
+                    elif kind == "ignore_r" and prev_ignore is None:
+                        prev_ignore = args[0]
+                else:
+                    pending.append((j, prev_name, prev_ignore, before))
+        if not options:
+            return "", None
+        names, flags = map(set, zip(*options))
+        if conditional and len(names) > 1 and not check_paths:
+            return self.before_window(
+                sn, i, window, current, check_paths=True, facts=facts
+            )
+        return (
+            next(iter(names)) if len(names) == 1 else None,
+            next(iter(flags)) if len(flags) == 1 else None,
+        )
+
+    def prefix_branch_targets(self, sn, index):
+        key = (sn, index)
+        if key not in self._prefix_branches:
+            scene = self.scenes[sn]
+            paths, incomplete = self.inputs(sn, index)
+            targets = (
+                frozenset(scene.successors(index))
+                if incomplete
+                else frozenset(
+                    target for facts in paths for target, _ in scene.paths(index, facts)
+                )
+            )
+            if len(self._prefix_branches) >= 8192:
+                self._prefix_branches.clear()
+            self._prefix_branches[key] = targets
+        return self._prefix_branches[key]
+
+    def before_history(self, sn, i, prior):
+        scene = self.scenes[sn]
+        pending = [(i, tuple(reversed(prior)))]
+        seen = set()
+        options = set()
+        prefix_kinds = (
+            "history_name",
+            "history_text",
+            "history_insert",
+            "history_next",
+            "history_clear",
+        )
+        while pending:
+            index, prefix = pending.pop()
+            if (index, prefix) in seen:
+                continue
+            if len(seen) >= 256:
+                self.history_prefix(prefix, options)
+                for _, remaining in pending:
+                    self.history_prefix(remaining, options)
+                break
+            seen.add((index, prefix))
+            if index in scene.entries or not scene.predecessors[index]:
+                self.history_prefix(prefix, options)
+            for j in scene.predecessors[index]:
+                effect = scene.events[j].effect
+                if j >= index or effect.kind in (
+                    "open",
+                    "text",
+                    "name",
+                    "voice",
+                    "history_edge",
+                    "unknown",
+                    "end",
+                    "return",
+                ):
+                    self.history_prefix(prefix, options)
+                    continue
+                if effect.kind in _CALL_EFFECTS:
+                    routine = self.expand(sn, effect, history=True)
+                    if routine is None or any(
+                        item.kind.removesuffix("_argument")
+                        not in (*prefix_kinds, "history_voice", "standalone")
+                        for item in routine.effects
+                    ):
+                        self.history_prefix(prefix, options)
+                        continue
+                    previous = tuple(
+                        item
+                        for item in reversed(routine.effects)
+                        if item.kind in prefix_kinds
+                    )
+                else:
+                    previous = (effect,) if effect.kind in prefix_kinds else ()
+                extended = (*prefix, *previous)
+                if any(item.kind == "history_clear" for item in extended):
+                    self.history_prefix(extended, options)
+                else:
+                    pending.append((j, extended))
+        names = {name for name, _ in options}
+        bodies = {body for _, body in options}
+        return (
+            next(iter(names)) if len(names) == 1 else None,
+            next(iter(bodies)) if len(bodies) == 1 else None,
+        )
+
+    def history_prefix(self, prefix, options):
+        name, body, has_text = None, None, None
+        for effect in reversed(prefix):
+            kind, args = effect.kind, effect.args
+            if kind == "history_clear":
+                name, body, has_text = "", (), False
+            elif kind in ("history_next", "history_insert"):
+                name = "" if has_text else None if has_text is None else name
+                body, has_text = (), False
+            if kind == "history_name" and args[0] != "":
+                name = args[0] if type(args[0]) is str else None
+            elif kind in ("history_text", "history_insert"):
+                if type(args[0]) is str:
+                    if args[0]:
+                        has_text = True
+                        if body is not None:
+                            body = (*body, args[0])
+                else:
+                    body = None
+                    if not has_text:
+                        has_text = None
+        options.add((name, body))
+
+    def dialogue(
+        self,
+        sn,
+        start,
+        kind,
+        prior=(),
+        after=(),
+        paths=((),),
+        window=None,
+        *,
+        incomplete=False,
+    ):
+        if kind == "voice" and not prior and not after:
+            record = self.explicit_record(sn, start)
+            if record is not None:
+                return {record}
+        windows = defaultdict(set)
+        for facts in paths:
+            current = next(
+                (value for key, value in facts if key is _SELECTED_WINDOW), None
+            )
+            if kind == "history_voice":
+                target = None
+            else:
+                target = (
+                    window.resolve(facts)
+                    if isinstance(window, _MessageWindow)
+                    else window
+                )
+                if target is None:
+                    target = current
+                    for effect in reversed(prior):
+                        if effect.kind == "set_window":
+                            selected = effect.window
+                            target = (
+                                selected.resolve(facts)
+                                if isinstance(selected, _MessageWindow)
+                                else False
+                            )
+                            break
+            windows[target, current].add(facts)
+        outcomes = set()
+        common = None
+        for (target, current), states in windows.items():
+            result = (
+                {("", "")}
+                if target is False
+                else self.follow_dialogue(
+                    sn, start, kind, prior, after, states, target, current, incomplete
+                )
+            )
+            outcomes.update(result)
+            if incomplete:
+                common = (
+                    result if common is None else _consistent_fields(common, result)
+                )
+        return {
+            (name, getattr(body, "rendered", body))
+            for name, body in ((common if incomplete else outcomes) or ())
+        } or {("", "")}
+
+    def follow_dialogue(
+        self, sn, start, kind, prior, after, paths, window, current, incomplete
+    ):
+        scene = self.scenes[sn]
+        history = kind == "history_voice"
+        if history:
+            name, body = self.before_history(sn, start, prior)
+            flag, prior = False, ()
+        else:
+            name, flag = self.before_window(sn, start, window, current)
+            body = ()
+            cut = 0
+            selected = current
+            for index, effect in enumerate(prior, 1):
+                if effect.kind == "set_window":
+                    receiver = effect.window
+                    selected = (
+                        receiver.resolve(())
+                        if isinstance(receiver, _MessageWindow)
+                        else False
+                    )
+                    continue
+                effective = _window_effect(effect, window, selected)
+                if effective is not None and effective.kind.removesuffix(
+                    "_argument"
+                ) in (
+                    "r",
+                    "close",
+                    "hide",
+                    "next",
+                    "voice",
+                    "text",
+                ):
+                    cut, current = index, selected
+            if cut:
+                name = ""
+                prior = (
+                    tuple(e for e in prior[:cut] if e.kind == "ignore_r") + prior[cut:]
+                )
+        if not self.has_ignore_r:
+            flag = False
+        elif flag is None:
+            flag = scene.ignore_r_at(start)
+        flags = (False, True) if flag is None else (flag,)
+        pending = []
+        result = {flag: set() for flag in flags}
+        common = dict.fromkeys(flags)
+        uncertain = incomplete
+        for facts in paths:
+            spelling = name
+            if (
+                name is None
+                and facts
+                and not incomplete
+                and not history
+                and scene.events[start].effect.kind == "voice"
+            ):
+                spelling, _ = self.before_window(
+                    sn, start, window, current, check_paths=True, facts=facts
+                )
+            enabled = history and any(
+                key is _HISTORY_ENABLED and value is True for key, value in facts
+            )
+            for assumed in flags:
+                initial = _Dialogue(
+                    spelling, body, False, assumed, None, current, enabled, None
+                )
+                state, _ = self.present(initial, prior, history, window, facts)
+                if state is not None:
+                    pending.append((start + 1, state, after, assumed, facts))
+        visited = set()
+        while pending:
+            i, state, effects, assumed, facts = pending.pop()
+            key = (i, state, effects, assumed, facts)
+            if key in visited:
+                continue
+            visited.add(key)
+            if len(visited) > _MAX_FLOW_STATES or i >= len(scene.events):
+                return {("", "")}
+            if not effects:
+                effect = scene.events[i].effect
+                if effect.kind == "branch":
+                    _, taken, condition = effect.args
+                    if taken is not None:
+                        unresolved = not _stable_condition(
+                            condition
+                        ) or _unresolved_comparison(condition, facts)
+                        if (
+                            not history
+                            and (uncertain or unresolved)
+                            and type(_evaluate(condition, facts)) is not int
+                            and (
+                                layout := scene.layout_join(
+                                    i, window, state.current, facts
+                                )
+                            )
+                            is not None
+                        ):
+                            target, shared = layout
+                            uncertain |= unresolved
+                            formatted, _ = self.present(
+                                state, shared, history, window, facts
+                            )
+                            pending.append((target, formatted, (), assumed, facts))
+                            continue
+                        uncertain |= unresolved
+                    pending.extend(
+                        (j, state, (), assumed, bound)
+                        for j, bound in scene.paths(i, facts)
+                    )
+                    continue
+                if effect.kind == "assign":
+                    facts = _assign_facts(facts, *effect.args)
+                    pending.append((i + 1, state, (), assumed, facts))
+                    continue
+                evaluated = _Effect(
+                    effect.kind,
+                    tuple(_evaluate(v, facts) for v in effect.args),
+                    effect.window,
+                )
+                if effect.kind in _CALL_EFFECTS:
+                    routine = self.expand(
+                        sn, evaluated, allow_close=not history, history=history
+                    )
+                    if routine is None:
+                        effects = (
+                            (_Effect("end"),)
+                            if not history
+                            and state.body
+                            and not self.has_history_off
+                            and scene.starts_message(start)
+                            and self.ends_at_next_voice(sn, i, evaluated)
+                            else (_UNKNOWN,)
+                        )
+                    else:
+                        effects = routine.effects
+                        if history and (
+                            routine.writes is None or _HISTORY_ENABLED in routine.writes
+                        ):
+                            state = state._replace(
+                                history_enabled=False, opened_window=None
+                            )
+                        facts = routine.apply(facts)
+                else:
+                    effects = (evaluated,)
+                if (
+                    not history
+                    and i == start + 1
+                    and not self.has_history_off
+                    and not state.ignore_r
+                    and state.name == ""
+                    and state.body == ()
+                    and state.possible_cut is None
+                    and effects == (_Effect("stage_copy"),)
+                    and scene.starts_message(start)
+                    and i + 2 < len(scene.events)
+                    and scene.events[i + 1].effect == _Effect("open")
+                    and scene.events[i + 2].effect.kind == "name"
+                    and scene.events[i + 2].effect.window is None
+                    and scene.predecessors[i + 1] == [i]
+                    and scene.predecessors[i + 2] == [i + 1]
+                ):
+                    effects = ()
+                i += 1
+            new, outcomes = self.present(state, effects, history, window, facts)
+            if outcomes is not None:
+                result[assumed].update(outcomes)
+                prior_outcomes = common[assumed]
+                common[assumed] = (
+                    outcomes
+                    if prior_outcomes is None or prior_outcomes == outcomes
+                    else _consistent_fields(prior_outcomes, outcomes)
+                )
+            if new is not None:
+                pending.append((i, new, (), assumed, facts))
+        outcomes = iter(common.values() if uncertain else result.values())
+        first = next(outcomes) or set()
+        return (
+            _consistent_fields(first, next(outcomes) or set())
+            if len(result) > 1
+            else first or {("", "")}
+        )
+
+    def present(self, state, effects, history, window, facts):
+        name, body, late_name, ignore_r, possible_cut, current, enabled, opened = state
+        for effect in effects:
+            if not history:
+                effect = _window_effect(effect, window, current, facts)
+                if effect is None:
+                    continue
+            kind, args = effect.kind.removesuffix("_argument"), effect.args
+            automatic_text = False
+            if kind == "set_window":
+                selected = effect.window
+                current = (
+                    selected.resolve(facts)
+                    if isinstance(selected, _MessageWindow)
+                    else False
+                )
+                if current != opened:
+                    opened = None
+                continue
+            if kind == "history_mode":
+                enabled = args[0]
+                if not enabled:
+                    opened = None
+                continue
+            if history:
+                if kind in (
+                    "r",
+                    "close",
+                    "hide",
+                    "window",
+                    "optional_close",
+                    "stage_copy",
+                ):
+                    opened = None
+                    continue
+                if kind in ("open", "name", "text"):
+                    receiver = effect.window
+                    source = (
+                        current
+                        if receiver is None
+                        else receiver.resolve(facts)
+                        if isinstance(receiver, _MessageWindow)
+                        else False
+                    )
+                    if (
+                        enabled
+                        and kind == "open"
+                        and body == ()
+                        and isinstance(source, _MessageWindow)
+                    ):
+                        opened = source
+                        continue
+                    if (
+                        not enabled
+                        or opened is None
+                        or source != opened
+                        or kind == "open"
+                    ):
+                        kind = "close"
+                    elif kind == "name":
+                        value = _evaluate(args[0])
+                        if value != "" and value != name:
+                            name = None
+                        continue
+                    else:
+                        automatic_text = True
+                if kind == "history_voice":
+                    continue
+                if kind == "history_next" and body == ():
+                    continue
+                if kind == "history_insert" and body == ():
+                    kind = "text"
+                elif kind in ("history_name", "history_text"):
+                    kind = kind.removeprefix("history_")
+                elif kind in (
+                    "voice",
+                    "next",
+                    "multi",
+                    "newline",
+                    "history_next",
+                    "history_insert",
+                    "history_clear",
+                ):
+                    kind = "close"
+            else:
+                if kind.startswith("history_"):
+                    continue
+                if kind == "ignore_r":
+                    ignore_r = args[0]
+                    continue
+                if kind == "r" and ignore_r:
+                    continue
+            optional_cut = kind in ("optional_close", "stage_copy")
+            if kind == "name":
+                value = _evaluate(args[0])
+                if history:
+                    if value != "":
+                        name = value if type(value) is str else None
+                elif body is None or body:
+                    late_name = True
+                elif type(value) is not str:
+                    name = None
+                elif value:
+                    name = value if name in ("", value) else None
+            elif kind == "text":
+                if late_name:
+                    return None, {("", "")}
+                value = _evaluate(args[0])
+                if body is not None and value != "":
+                    body = (*body, str(value)) if type(value) in (str, int) else None
+                if automatic_text and value != "":
+                    opened = None
+                    optional_cut = True
+            elif kind == "newline":
+                if body:
+                    body += (None,)
+            elif kind in (
+                "r",
+                "close",
+                "window",
+                "next",
+                "end",
+                "return",
+                "voice",
+                "history_edge",
+                "hide",
+            ):
+                complete = (
+                    {("", "")}
+                    if kind == "voice" and not body
+                    else {(name or "", _body_text(body))}
+                )
+                return None, complete if possible_cut is None else _consistent_fields(
+                    possible_cut, complete
+                )
+            elif kind == "unknown":
+                return None, {(name if name and body else "", "")}
+            if optional_cut:
+                earlier = frozenset(((name or "", _body_text(body)),))
+                possible_cut = (
+                    earlier
+                    if possible_cut is None
+                    else frozenset(_consistent_fields(earlier, possible_cut))
+                )
+        return _Dialogue(
+            name, body, late_name, ignore_r, possible_cut, current, enabled, opened
+        ), None
+
+    def refs(self):
+        for sn, scene in enumerate(self.scenes):
+            for i in scene.ref_sites:
+                ins = scene.events[i]
+                kind, args = ins.effect.kind, ins.effect.args
+                window = ins.effect.window
+                callsite = (
+                    f"{scene.path}:{ins.line}" if ins.line is not None else scene.path
+                )
+                if kind in _VOICE_KINDS:
+                    if kind == "voice" and scene.detached_wait(i, ins.effect):
+                        kind = "standalone"
+                    reachable = i in scene.reachable
+                    literal = _evaluate(args[0])
+                    known_id = type(literal) is int
+                    if known_id:
+                        if literal < 0:
+                            continue
+                    elif not reachable or not _references(args[0]):
+                        continue
+                    paths, incomplete = (), False
+                    if reachable and (not known_id or kind != "standalone"):
+                        paths, incomplete = self.inputs(sn, i)
+                    if known_id:
+                        bindings = {literal: paths}
+                    else:
+                        bindings = defaultdict(set)
+                        for facts in paths:
+                            value = _evaluate(args[0], facts)
+                            if type(value) is int and value >= 0:
+                                bindings[value].add(facts)
+                    for value, matching_paths in bindings.items():
+                        options = (
+                            {("", "")}
+                            if not matching_paths or kind == "standalone"
+                            else self.dialogue(
+                                sn,
+                                i,
+                                kind,
+                                paths=matching_paths,
+                                window=window,
+                                incomplete=incomplete,
+                            )
+                        )
+                        yield value, options, callsite
+                elif (
+                    self.has_forwarded_voice
+                    and i in scene.reachable
+                    and any(
+                        type(value) is int
+                        and value >= 0
+                        or isinstance(value, _SYMBOLIC_VALUES)
+                        for value in args[1:]
+                    )
+                ):
+                    for value, options in self.forwarded_refs(sn, i, ins.effect):
+                        yield value, options, callsite
+
+    def can_forward(self, scope):
+        if scope in self._forward_cache:
+            return self._forward_cache[scope]
+        pending = [scope]
+        visited = set()
+        while pending:
+            target = pending.pop()
+            if target in visited:
+                continue
+            visited.add(target)
+            cached = self._forward_cache.get(target)
+            if cached is False:
+                continue
+            if cached is True:
+                self._forward_cache[scope] = True
+                return True
+            sn, pc, end = target
+            scene = self.scenes[sn]
+            indices = [scene.index(pc)]
+            seen = set()
+            while indices:
+                i = indices.pop()
+                if i in seen or i >= len(scene.events):
+                    continue
+                seen.add(i)
+                ins = scene.events[i]
+                if end is not None and not pc <= ins.pc < end:
+                    continue
+                kind, args = ins.effect.kind, ins.effect.args
+                if kind in _VOICE_KINDS and _evaluate(args[0]) is None:
+                    self._forward_cache[scope] = True
+                    return True
+                if kind in _SCRIPT_CALLS:
+                    destinations = self.routine_targets(sn, ins.effect)
+                    if kind == "farcall" and args and type(args[0]) is not str:
+                        self._forward_cache[scope] = True
+                        return True
+                    pending.extend(dst for dst, _ in destinations)
+                indices.extend(scene.successors(i))
+        self._forward_cache.update(dict.fromkeys(visited, False))
+        return False
+
+    def forwarded_refs(self, sn, i, effect):
+        if not any(
+            self.can_forward(scope) for scope, _ in self.routine_targets(sn, effect)
+        ):
+            return
+        paths, incomplete = self.inputs(sn, i)
+        variants = defaultdict(set)
+        for facts in paths:
+            args = tuple(_evaluate(value, facts) for value in effect.args)
+            if any(type(value) is int and value >= 0 for value in args[1:]):
+                variants[args].add(facts)
+        refs = defaultdict(set)
+        for args, paths in variants.items():
+            routine = self.expand(sn, _Effect(effect.kind, args), allow_close=True)
+            if routine is None:
+                continue
+            events = routine.effects
+            after_paths = {routine.apply(facts) for facts in paths}
+            for j, event in enumerate(events):
+                kind = event.kind.removesuffix("_argument")
+                if kind == event.kind or kind not in _VOICE_KINDS:
+                    continue
+                koe_no = event.args[0]
+                if type(koe_no) is not int or koe_no < 0:
+                    continue
+                if kind == "standalone" or (
+                    len(events) == 1 and self.scenes[sn].detached_wait(i, event)
+                ):
+                    refs[koe_no].add(("", ""))
+                    continue
+                prefix = events[:j]
+                suffix = events[j + 1 :]
+                refs[koe_no].update(
+                    self.dialogue(
+                        sn,
+                        i,
+                        kind,
+                        prefix,
+                        suffix,
+                        after_paths,
+                        event.window,
+                        incomplete=incomplete,
+                    )
+                )
+        yield from refs.items()
+
+
+def _scan_calls(scene_root: str, explicit_angou: str, read_paths):
+    scenes = []
+    context = {}
+    for bundle, blob in _iter_scene_bundles(scene_root, explicit_angou, read_paths):
+        if not bundle.get("complete"):
+            raise ValueError(
+                f"koe: incomplete scene disassembly: {_bundle_relpath(bundle, scene_root)}"
+            )
+        eprint(
+            f"koe: scanning scene {len(scenes) + 1}: {_bundle_relpath(bundle, scene_root)}"
+        )
+        context = bundle["pack_context"]
+        scenes.append(_VoiceScene(bundle, blob, scene_root))
+    return list(_VoiceProgram(scenes, context).refs()), len(scenes)
 
 
 def _multi_text_koe_nos(call_refs):
     first_texts = {}
     conflicts = set()
-    for koe_no, _names, text, _callsite in call_refs:
-        koe_no_i = _try_int(koe_no)
-        if koe_no_i is None or koe_no_i in conflicts:
+    for koe_no, pairs, _callsite in call_refs:
+        if koe_no in conflicts:
             continue
-        text = str(text or "")
-        if text and first_texts.setdefault(koe_no_i, text) != text:
-            conflicts.add(koe_no_i)
-            del first_texts[koe_no_i]
+        for _, text in pairs:
+            if text and first_texts.setdefault(koe_no, text) != text:
+                conflicts.add(koe_no)
+                del first_texts[koe_no]
+                break
     return sorted(conflicts)
 
 
@@ -412,123 +3698,10 @@ def _format_koe_nos(koe_nos):
     return ", ".join(str(int(koe_no)) for koe_no in koe_nos) if koe_nos else "-"
 
 
-def _voice_ref_from_event(ev):
-    if not isinstance(ev, dict) or str(ev.get("op") or "") != "CD_COMMAND":
-        return None
-    if ev.get("_call_name") not in _VOICE_CALL_NAMES:
-        return None
-    named = ev.get("_named_values")
-    if not isinstance(named, dict):
-        named = {}
-    args = ev.get("_arg_values")
-    if not isinstance(args, (list, tuple)):
-        args = []
-    koe_no = named.get("koe_no")
-    if koe_no is None and args:
-        koe_no = args[0]
-    koe_no = _try_int(koe_no)
-    if koe_no is None or koe_no < 0:
-        return None
-    chara_no = named.get("chara_no")
-    if chara_no is None and len(args) >= 2:
-        chara_no = args[1]
-    chara_no = _int_or(chara_no)
-    return koe_no, chara_no
-
-
-def _line_inline_voice_meta(events):
-    out = {}
-    for ev in events or []:
-        if not isinstance(ev, dict) or str(ev.get("op") or "") != "CD_COMMAND":
-            continue
-        if ev.get("_call_name") not in _INLINE_VOICE_META_CALL_NAMES:
-            continue
-        args = ev.get("_arg_values")
-        if not isinstance(args, (list, tuple)):
-            args = []
-        if len(args) < 4:
-            continue
-        koe_no = _try_int(args[0])
-        if koe_no is None or koe_no < 0:
-            continue
-        chara_no = _int_or(args[1])
-        name = str(args[2] or "")
-        text = _normalize_voice_text(args[3])
-        if not name and not text:
-            continue
-        out.setdefault((koe_no, chara_no), {"name": name, "text": text})
-    return out
-
-
-def _scan_bundle_calls(bundle, scene_root: str):
-    if not isinstance(bundle, dict):
-        eprint("koe: skipped invalid disassembly bundle", errors="replace")
-        return []
-    refs = []
-    rel = _bundle_relpath(bundle, scene_root)
-    trace = bundle.get("trace") or []
-    if not isinstance(trace, (list, tuple)):
-        eprint(f"koe: {rel}: skipped invalid trace container", errors="replace")
-        trace = []
-    skipped_trace = 0
-    for ev in trace:
-        if not isinstance(ev, dict):
-            skipped_trace += 1
-    if skipped_trace:
-        eprint(
-            f"koe: {rel}: skipped {skipped_trace} invalid trace item(s)",
-            errors="replace",
-        )
-    for line_no, events in _iter_trace_line_groups(trace):
-        names, text = _line_names_text(events)
-        line_meta = _line_inline_voice_meta(events)
-        voices = [
-            (index, ref)
-            for index, ev in enumerate(events)
-            if (ref := _voice_ref_from_event(ev)) is not None
-        ]
-        aliases = (
-            _line_voice_aliases(events, voices[0][0])
-            if len(names) > 1 and len(voices) == 1
-            else set()
-        )
-        for _index, ref in voices:
-            koe_no, chara_no = ref
-            inline = (
-                line_meta.get((koe_no, chara_no)) or line_meta.get((koe_no, -1)) or {}
-            )
-            inline_name = str(inline.get("name") or "")
-            inline_text = str(inline.get("text") or "")
-            ref_names = [names[0] if names else inline_name]
-            if aliases:
-                ref_names.extend(name for name in names[1:] if name in aliases)
-            ref_text = text or inline_text
-            callsite = f"{rel}:{line_no}" if line_no is not None else rel
-            refs.append([koe_no, ref_names, ref_text, callsite])
-    return refs
-
-
-def _scan_calls(scene_root: str, explicit_angou: str, read_paths):
-    refs = []
-    scene_files = 0
-    for bundle in _iter_scene_bundles(scene_root, explicit_angou, read_paths):
-        if not bundle.get("complete"):
-            raise ValueError(
-                f"koe: incomplete scene disassembly: {_bundle_relpath(bundle, scene_root)}"
-            )
-        eprint(
-            f"koe: scanning scene {scene_files + 1}: {_bundle_relpath(bundle, scene_root)}"
-        )
-        scene_files += 1
-        refs.extend(_scan_bundle_calls(bundle, scene_root))
-    return refs, scene_files
-
-
 def _index_ovk(voice_dir: str):
     scene_map = {}
     entries = {}
     ovk_entry_map = {}
-    ovk_files = 0
     z_files = 0
     entry_count = 0
     ovk_paths = []
@@ -544,7 +3717,6 @@ def _index_ovk(voice_dir: str):
     for ovk_idx, full in enumerate(ovk_paths, 1):
         fn = os.path.basename(full)
         eprint(f"koe: indexing ovk {ovk_idx}/{len(ovk_paths)}: {fn}")
-        ovk_files += 1
         m = _Z_OVK_RE.match(fn)
         if not m:
             continue
@@ -561,17 +3733,12 @@ def _index_ovk(voice_dir: str):
         for e in table:
             entry_count += 1
             koe_no = scene_no * 100000 + int(e.entry_no)
-            if koe_no not in entries:
-                entries[koe_no] = {
-                    "name": "",
-                    "callsites": set(),
-                    "refs": {},
-                }
+            entries.setdefault(koe_no, {})
     return (
         scene_map,
         entries,
         ovk_entry_map,
-        ovk_files,
+        len(ovk_paths),
         z_files,
         entry_count,
     )
@@ -602,63 +3769,20 @@ def _extract_voice(path, ogg):
     return True
 
 
-def _write_master_csv(csv_path, entries, missing_rows, duration_by_koe):
+def _write_master_csv(csv_path, entries, missing_entries, duration_by_koe):
     with open_atomic_output(csv_path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f, lineterminator="\r\n")
         writer.writerow(["koe_no", "character", "text", "duration_sec", "callsite"])
-        csv_rows = []
-        for koe_no, entry in entries.items():
-            refs = entry["refs"]
-            duration_sec = _format_duration_seconds_csv(duration_by_koe.get(koe_no))
-            if refs:
-                for ref in refs.values():
-                    callsites = ";".join(sorted(ref["callsites"]))
-                    csv_rows.append(
-                        (
-                            int(koe_no),
-                            str(ref["name"] or ""),
-                            str(ref["text"] or ""),
-                            callsites,
-                            [
-                                str(koe_no),
-                                ref["name"],
-                                ref["text"],
-                                duration_sec,
-                                callsites,
-                            ],
-                        )
-                    )
-                continue
-            csv_rows.append(
-                (
-                    int(koe_no),
-                    "",
-                    "",
-                    "",
-                    [
-                        str(koe_no),
-                        "",
-                        "",
-                        duration_sec,
-                        "",
-                    ],
+        count = 0
+        for koe_no in sorted(entries.keys() | missing_entries.keys()):
+            refs = entries.get(koe_no, missing_entries.get(koe_no))
+            duration = _format_duration_seconds_csv(duration_by_koe.get(koe_no))
+            for (name, text), callsites in sorted((refs or {("", ""): ()}).items()):
+                writer.writerow(
+                    (koe_no, name, text, duration, ";".join(sorted(callsites)))
                 )
-            )
-        for koe_no, name, text, callsite in missing_rows:
-            koe_no_i = _try_int(koe_no)
-            csv_rows.append(
-                (
-                    koe_no_i if koe_no_i is not None else -1,
-                    str(name or ""),
-                    str(text or ""),
-                    str(callsite or ""),
-                    [str(koe_no), name, text, "", callsite],
-                )
-            )
-        csv_rows.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-        for _koe_no_i, _name, _text, _callsite, row in csv_rows:
-            writer.writerow(row)
-    return len(csv_rows)
+                count += 1
+    return count
 
 
 def main(argv):
@@ -684,18 +3808,16 @@ def main(argv):
             stats_only = True
             i += 1
             continue
-        if arg == "--single":
-            if i + 1 >= len(args) or is_option_token(args[i + 1]):
-                eprint(usage_single)
-                return 2
-            single_koe_no = _try_int(args[i + 1])
-            if single_koe_no is None or single_koe_no < 0:
-                eprint("error: --single requires a non-negative integer KOE number")
-                return 2
-            i += 2
-            continue
-        if arg.startswith("--single="):
-            single_koe_no = _try_int(arg.split("=", 1)[1])
+        if arg == "--single" or arg.startswith("--single="):
+            if arg == "--single":
+                i += 1
+                if i >= len(args) or is_option_token(args[i]):
+                    eprint(usage_single)
+                    return 2
+                number = args[i]
+            else:
+                number = arg.partition("=")[2]
+            single_koe_no = _try_int(number)
             if single_koe_no is None or single_koe_no < 0:
                 eprint("error: --single requires a non-negative integer KOE number")
                 return 2
@@ -764,17 +3886,17 @@ def main(argv):
         if scene_files <= 0:
             eprint("No scene .dat files or supported .pck scenes found.")
             return 1
-        missing_rows = []
+        missing_entries = {}
         missing_calls = 0
-        for koe_no, names, text, callsite in call_refs:
-            e = entries.get(koe_no)
-            if e is None:
+        for koe_no, pairs, callsite in call_refs:
+            refs = entries.get(koe_no)
+            if refs is None:
                 missing_calls += 1
-                missing_rows.extend((koe_no, name, text, callsite) for name in names)
-            else:
-                for name in names:
-                    _add_entry_ref(e, name, text, callsite)
-        referenced = sum(1 for v in entries.values() if v["callsites"])
+                refs = missing_entries.setdefault(koe_no, {})
+            for name, text in pairs:
+                pair = str(name or ""), str(text or "")
+                refs.setdefault(pair, set()).add(callsite)
+        referenced = sum(map(bool, entries.values()))
         unreferenced = len(entries) - referenced
         multi_text_koe_nos = _multi_text_koe_nos(call_refs)
     current_ovk = None
@@ -785,8 +3907,11 @@ def main(argv):
             current_ovk[1].close()
             current_ovk = None
 
-    def _read_ogg_from_ovk(ovk_path: str, entry) -> bytes:
+    def read_audio(koe_no):
         nonlocal current_ovk
+        scene_no, entry_no = divmod(koe_no, 100000)
+        ovk_path = scene_map[scene_no]
+        entry = ovk_entry_map[ovk_path][entry_no]
         if current_ovk is None or current_ovk[0] != ovk_path:
             _close_current_ovk()
             source = open_read(ovk_path)
@@ -800,190 +3925,123 @@ def main(argv):
                 source.close()
                 raise
             current_ovk = ovk_path, source
-        return sound.extract_ogg_bytes_from_ovk_stream(current_ovk[1], entry)
+        return entry, sound.extract_ogg_bytes_from_ovk_stream(current_ovk[1], entry)
 
     os.makedirs(out_dir, exist_ok=True)
     total_rows = 0
     duration_by_koe = {}
-    single_found = single_koe_no is None or single_koe_no in entries
+    single = single_koe_no is not None
+    single_found = not single or single_koe_no in entries
+    selected = ([single_koe_no] if single_found else []) if single else sorted(entries)
     extracted = skipped = failed = 0
     total_duration_sec = 0.0
-    duration_counted = 0
-    duration_failed = 0
-    processed_koe = 0
+    duration_counted = duration_failed = processed_koe = 0
 
     try:
-        if single_koe_no is None:
-            for koe_no in sorted(entries.keys()):
-                e = entries[koe_no]
-                is_unref = not e["callsites"]
-                role = _safe_role_dir_name(e["name"])
-                dest_dir = os.path.join(out_dir, "unreferenced" if is_unref else role)
-                out_path = os.path.join(dest_dir, f"KOE({koe_no:09d}).ogg")
-                duration_done = False
-                ogg = b""
-                read_error = None
+        for koe_no in selected:
+            refs = entries[koe_no]
+            path = out_dir
+            if single:
+                _progress_koe(1, koe_no)
+            elif refs:
+                names = {name for name, _ in refs if name}
+                role = _safe_role_dir_name(next(iter(names)) if len(names) == 1 else "")
+                path = os.path.join(out_dir, role)
+            else:
+                path = os.path.join(out_dir, "unreferenced")
+            out_path = os.path.join(path, f"KOE({koe_no:09d}).ogg")
+            existing = single and os.path.isfile(out_path)
+            duration = read_error = None
+            if not existing:
                 try:
-                    scene_no = koe_no // 100000
-                    entry_no = koe_no % 100000
-                    ovk_path = scene_map[scene_no]
-                    entry = ovk_entry_map[ovk_path][entry_no]
-                    ogg = _read_ogg_from_ovk(ovk_path, entry)
-                    duration_by_koe[koe_no] = _duration_from_ovk_entry_ogg(entry, ogg)
+                    entry, ogg = read_audio(koe_no)
+                    if not single or stats_only:
+                        duration = _duration_from_ovk_entry_ogg(entry, ogg)
                 except Exception as exc:
-                    duration_by_koe[koe_no] = None
                     read_error = exc
-                if not is_unref and os.path.isfile(out_path):
-                    (
-                        total_duration_sec,
-                        duration_counted,
-                        duration_failed,
-                    ) = _maybe_add_duration(
-                        total_duration_sec,
-                        duration_counted,
-                        duration_failed,
-                        _duration_from_path(out_path),
-                    )
-                    duration_done = True
-                elif stats_only and not is_unref:
-                    (
-                        total_duration_sec,
-                        duration_counted,
-                        duration_failed,
-                    ) = _maybe_add_duration(
-                        total_duration_sec,
-                        duration_counted,
-                        duration_failed,
-                        duration_by_koe.get(koe_no),
-                    )
-                if stats_only:
-                    continue
-                if os.path.isfile(out_path):
-                    skipped += 1
-                    continue
-                processed_koe += 1
-                _progress_koe(processed_koe, koe_no)
-                try:
-                    if read_error is not None:
-                        raise read_error
-                    if _extract_voice(out_path, ogg):
-                        extracted += 1
-                    else:
-                        skipped += 1
-                    if not is_unref and not duration_done:
-                        total_duration_sec, duration_counted, duration_failed = (
-                            _maybe_add_duration(
-                                total_duration_sec,
-                                duration_counted,
-                                duration_failed,
-                                duration_by_koe.get(koe_no),
-                            )
-                        )
-                except Exception as ex:
-                    failed += 1
-                    if not is_unref and not duration_done:
-                        duration_failed += 1
-                    eprint(f"Failed to extract koe_no={koe_no}: {ex}")
-        else:
-            if single_found:
-                koe_no = int(single_koe_no)
-                processed_koe += 1
-                _progress_koe(processed_koe, koe_no)
-                out_path = os.path.join(out_dir, f"KOE({koe_no:09d}).ogg")
-                should_extract = not stats_only
-                duration_done = False
-                if os.path.isfile(out_path):
-                    (
-                        total_duration_sec,
-                        duration_counted,
-                        duration_failed,
-                    ) = _maybe_add_duration(
-                        total_duration_sec,
-                        duration_counted,
-                        duration_failed,
-                        _duration_from_path(out_path),
-                    )
-                    duration_done = True
-                if should_extract and os.path.isfile(out_path):
+            if not single:
+                duration_by_koe[koe_no] = duration
+                existing = os.path.isfile(out_path)
+            count_duration = single or bool(refs)
+            if count_duration and existing:
+                duration = _duration_from_path(out_path)
+            if not stats_only:
+                if existing:
                     skipped += 1
                 else:
-                    scene_no = koe_no // 100000
-                    entry_no = koe_no % 100000
+                    if not single:
+                        processed_koe += 1
+                        _progress_koe(processed_koe, koe_no)
                     try:
-                        ovk_path = scene_map[scene_no]
-                        entry = ovk_entry_map[ovk_path][entry_no]
-                        ogg = b""
-                        if should_extract or (not duration_done):
-                            ogg = _read_ogg_from_ovk(ovk_path, entry)
-                        if should_extract:
-                            if _extract_voice(out_path, ogg):
-                                extracted += 1
-                            else:
-                                skipped += 1
-                        if not duration_done:
-                            total_duration_sec, duration_counted, duration_failed = (
-                                _maybe_add_duration(
-                                    total_duration_sec,
-                                    duration_counted,
-                                    duration_failed,
-                                    _duration_from_ovk_entry_ogg(entry, ogg),
-                                )
-                            )
-                    except Exception as ex:
-                        if should_extract:
-                            failed += 1
-                            if not duration_done:
-                                duration_failed += 1
-                            eprint(f"Failed to extract koe_no={koe_no}: {ex}")
-                        elif not duration_done:
-                            duration_failed += 1
+                        if read_error is not None:
+                            raise read_error
+                        if _extract_voice(out_path, ogg):
+                            extracted += 1
+                        else:
+                            skipped += 1
+                        if single:
+                            duration = _duration_from_ovk_entry_ogg(entry, ogg)
+                    except Exception as exc:
+                        failed += 1
+                        duration = None
+                        eprint(f"Failed to extract koe_no={koe_no}: {exc}")
+            if count_duration:
+                if duration is None:
+                    duration_failed += 1
+                else:
+                    duration_counted += 1
+                    total_duration_sec += float(duration)
     finally:
         _close_current_ovk()
     if single_koe_no is None:
         try:
             total_rows = _write_master_csv(
-                csv_path, entries, missing_rows, duration_by_koe
+                csv_path, entries, missing_entries, duration_by_koe
             )
         except OSError as exc:
             eprint(f"koe: failed to write {csv_path}: {exc}")
             return 1
+    summary = {}
+    if stats_only:
+        summary["Stats only"] = "yes"
+    if single:
+        summary["Single KOE"] = str(single_koe_no)
+        if not single_found:
+            summary["Single found"] = "no"
+    summary.update(
+        {"OVK entries": entry_count, "OVK files": ovk_files, "OVK z-files": z_files}
+    )
+    if not single:
+        summary.update(
+            {
+                "Scene files": scene_files,
+                "Scene callsites": len(call_refs),
+                "Scene missing": missing_calls,
+                "KOE total": len(entries),
+                "KOE referenced": referenced,
+                "KOE unreferenced": unreferenced,
+                "KOE multi-text": len(multi_text_koe_nos),
+                "KOE multi-text no": _format_koe_nos(multi_text_koe_nos),
+            }
+        )
+    elapsed = f"{total_duration_sec:,.3f} sec ({_format_duration(total_duration_sec)})"
+    summary.update(
+        {
+            "Audio extracted": extracted,
+            "Audio skipped": skipped,
+            "Audio failed": failed,
+            "Voice duration": elapsed if single else elapsed + " [referenced only]",
+            "Duration counted": duration_counted,
+            "Duration failed": duration_failed,
+        }
+    )
+    if csv_path:
+        summary.update({"CSV path": csv_path, "CSV rows": total_rows})
+    summary["Out dir"] = out_dir
     eprint("")
     eprint("=== koe_collector summary ===")
-    if stats_only:
-        eprint("Stats only       : yes")
-    if single_koe_no is not None:
-        eprint(f"Single KOE       : {single_koe_no}")
-        if not single_found:
-            eprint("Single found     : no")
-    eprint(f"OVK entries      : {entry_count:,}")
-    eprint(f"OVK files        : {ovk_files:,}")
-    eprint(f"OVK z-files      : {z_files:,}")
-    if single_koe_no is None:
-        eprint(f"Scene files      : {scene_files:,}")
-        eprint(f"Scene callsites  : {len(call_refs):,}")
-        eprint(f"Scene missing    : {missing_calls:,}")
-        eprint(f"KOE total        : {len(entries):,}")
-        eprint(f"KOE referenced   : {referenced:,}")
-        eprint(f"KOE unreferenced : {unreferenced:,}")
-        eprint(f"KOE multi-text   : {len(multi_text_koe_nos):,}")
-        eprint(f"KOE multi-text no: {_format_koe_nos(multi_text_koe_nos)}")
-    eprint(f"Audio extracted  : {extracted:,}")
-    eprint(f"Audio skipped    : {skipped:,}")
-    eprint(f"Audio failed     : {failed:,}")
-    if single_koe_no is None:
-        eprint(
-            f"Voice duration   : {total_duration_sec:,.3f} sec ({_format_duration(total_duration_sec)}) [referenced only]"
-        )
-    else:
-        eprint(
-            f"Voice duration   : {total_duration_sec:,.3f} sec ({_format_duration(total_duration_sec)})"
-        )
-    eprint(f"Duration counted : {duration_counted:,}")
-    eprint(f"Duration failed  : {duration_failed:,}")
-    if csv_path:
-        eprint(f"CSV path         : {csv_path}")
-        eprint(f"CSV rows         : {total_rows:,}")
-    eprint(f"Out dir          : {out_dir}")
-    if single_koe_no is not None and not single_found:
+    for label, value in summary.items():
+        eprint(f"{label:17}: {value if isinstance(value, str) else format(value, ',')}")
+    if not single_found:
         return 1
     return 1 if failed else 0

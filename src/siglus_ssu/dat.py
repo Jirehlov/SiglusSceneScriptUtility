@@ -245,6 +245,7 @@ def dat_disassembly_bundle(
     trace_profile=None,
     annotation_budget=None,
     with_trace=True,
+    koe_filter=(),
 ):
     try:
         payload_trace = trace_profile == "payload"
@@ -295,6 +296,8 @@ def dat_disassembly_bundle(
             emit_text=emit_text,
             trace_profile=trace_profile,
         )
+        if koe_filter:
+            parameters["koe_filter"] = koe_filter
         result = disassemble_scn_bytes_native(
             parameters, annotation_budget, parse_status
         )

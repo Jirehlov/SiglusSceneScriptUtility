@@ -543,21 +543,27 @@ siglus-ssu -k [--stats-only] --single KOE_NO <voice_dir> <output_dir>
   unreferenced/KOE(000000002).ogg
 ```
 
-`%EMPTY` means no character name was found. Unsafe directory-name characters are percent-escaped; CSV names retain their original text. Case-only differences follow the output filesystem's rules.
+`%EMPTY` means the script evidence does not give the voice number a single character name. Unsafe directory-name characters are percent-escaped. CSV names retain their original text. Case-only differences follow the output filesystem's rules.
 
-Scene scan or OVK index errors stop the command before it writes the CSV or audio. The CSV cannot replace a file read for its key. Unreferenced archive entries go to `unreferenced/`. The summary's voice duration includes referenced entries only. Unreadable durations are counted under `Duration failed` without preventing CSV output.
+Scene scan or OVK index errors stop the command before it writes the CSV or audio. The CSV cannot replace a file read for its key. Archive entries without a resolved script reference go to `unreferenced/`. The summary's voice duration includes referenced entries only. Unreadable durations are counted under `Duration failed` without preventing CSV output.
 
 #### `koe_master.csv` Format (Normal Mode Only)
 
 | Column | Description |
 |---|---|
 | `koe_no` | Global voice number, `scene_no × 100000 + entry_no`. |
-| `character` | Character name inferred from the scene. |
-| `text` | Associated dialogue. |
+| `character` | Character label from the compiled script. Empty when no label can be established. |
+| `text` | Dialogue from the compiled script, including authored quotation marks. Empty when the script provides no verifiable local text. |
 | `duration_sec` | Duration in seconds; empty when unavailable. |
 | `callsite` | Semicolon-separated `filename:line` locations, or `Scene.pck!scene.dat:line` for PCK input. |
 
-Distinct character/text pairs retain separate rows for the same voice number. Repeated references to the same pair share a row. Conditional alternative names are retained when identifiable; each audio file uses one inferred directory name.
+The collector follows the compiled control flow and associates a voice with the window and submessage at the call. `next_msg()` ends the association for that submessage. The collector resolves the selected window, stage aliases, and indexes from the script. It tracks each identifiable window separately across selection changes. It also collects known text from the same explicit backlog record across window breaks. `msgbk.insert_msg()` adds text to the active record when the record is known to be empty of text and pictures. With automatic backlog recording enabled and the window identified, an automatic print can also supply text to that empty record.
+
+When the script closes a window, immediately plays a voice and waits, and then opens a message block on the same window, the CSV records the playback's voice number and call location. The collector can follow a stage transition between a newly opened voice message and its speaker when the automatic backlog record stays intact. It can retain text across a window switch when the intervening code writes no more dialogue and the script clears the window before the next voiced message.
+
+When every path through a custom dialogue command writes the same speaker and text fields to the backlog or the message window, the collector can use the compiled string operations to resolve those fields.
+
+When branches differ only in indentation or line breaks, the collector can retain their common text. It keeps distinct character and dialogue pairs for a voice number, including pairs from different branches. Repeated references to the same pair share a row. A resolved voice number keeps its call location even when a character or dialogue can only be resolved at runtime, for example when the dialogue is read from an external DBS. A standalone playback command supplies the voice number and call location. Ordinary extraction uses the character directory when the CSV has a single known character label for the voice number.
 
 #### Examples
 
