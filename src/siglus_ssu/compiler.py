@@ -1,13 +1,11 @@
 import sys
 import os
 import struct
+import stat
 import json
 import hashlib
 import re
 import time
-import shutil
-import csv
-import tempfile
 from collections import Counter
 from contextlib import ExitStack, suppress
 from pathlib import Path
@@ -15,15 +13,6 @@ from functools import partial
 from heapq import nsmallest
 import siglus_ssu as _runtime
 from . import const as C, package_version
-from .BS import (
-    compile_all,
-    compile_one_pipeline,
-    set_shuffle_seed,
-    get_shuffle_seed,
-    empty_source_stat_counts,
-)
-from .GEI import write_gameexe_dat
-from .linker import command_link_errors, link_pack
 from .native_ops import (
     _native_compile_constants_config,
     lzss_pack,
@@ -495,8 +484,10 @@ def _scn_dat_str_pool(b, h, idx):
 
 
 def _write_test_shuffle_csv(csv_path, rows):
+    from csv import writer
+
     with open_atomic_output(csv_path, "w", encoding="utf-8-sig", newline="") as f:
-        w = csv.writer(f, lineterminator="\r\n")
+        w = writer(f, lineterminator="\r\n")
         w.writerow(
             [
                 "object",
@@ -525,6 +516,7 @@ def _write_test_shuffle_csv(csv_path, rows):
 def _compile_shuffle_chain(
     ctx, compile_list, test_dir, output_paths, input_paths, seed0, *, report
 ):
+    from .BS import compile_one_pipeline, get_shuffle_seed, set_shuffle_seed
     from .parallel import find_shuffle_chain_seed
 
     reference_names = [Path(path).stem + ".dat" for path in compile_list]
@@ -673,23 +665,46 @@ def _load_project_sources(
     source_bytes = {}
     names = list(dict.fromkeys([*paths, *original_files]))
     validate_input_paths(os.path.join(base_dir, name) for name in names)
-    for name in names:
+
+    def load_one(name):
         path = os.path.join(base_dir, name)
-        try:
-            data = read_bytes(resolve_read_path(path, kind="file"))
-            source_bytes[name] = data
-            if name in paths:
-                texts[name] = decode_text_auto(
+        with open_read(path) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise FileNotFoundError(path)
+            data = source.read()
+        text = None
+        if name in paths:
+            try:
+                text = decode_text_auto(
                     data,
                     force_charset=charset,
                     stop_at_dos_eof=True,
                     allow_invalid=allow_invalid,
                 )[0]
-                kind = paths[name]
-                if collect_digests and kind is not None:
-                    digests[kind][ascii_lower(name)] = content_digest(data)
-        except UnicodeError as exc:
-            raise ValueError(f"{path}: {exc}") from exc
+            except UnicodeError as exc:
+                raise ValueError(f"{path}: {exc}") from exc
+        return name, data, text
+
+    if len(names) >= 32:
+        from concurrent.futures import ThreadPoolExecutor
+        from itertools import batched, chain
+
+        def load_batch(batch):
+            return [load_one(name) for name in batch]
+
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as executor:
+            sources = list(
+                chain.from_iterable(executor.map(load_batch, batched(names, 16)))
+            )
+    else:
+        sources = map(load_one, names)
+    for name, data, text in sources:
+        source_bytes[name] = data
+        if text is not None:
+            texts[name] = text
+            kind = paths[name]
+            if collect_digests and kind is not None:
+                digests[kind][ascii_lower(name)] = content_digest(data)
     return texts, digests, source_bytes
 
 
@@ -1329,13 +1344,10 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
                     directory_lock(os.path.join(tmp, "_compile.lockdir"))
                 )
                 _check_compile_cache(tmp, ss, input_paths, output_paths)
-            elif tmp_auto:
-                tmp = tempfile.mkdtemp(
-                    prefix="tmp_"
-                    + time.strftime("%Y%m%d_%H%M%S", time.localtime())
-                    + "_",
-                    dir=out,
-                )
+            elif tmp_auto and a.debug:
+                from tempfile import mkdtemp
+
+                tmp = mkdtemp(prefix=time.strftime("tmp_%Y%m%d_%H%M%S_"), dir=out)
             outputs = StagedOutputs(out, output_names)
             resources.callback(outputs.close)
         compile_list = ss
@@ -1470,9 +1482,11 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
     if native_rc is not None:
         stats["backend"] = "rust"
         _print_summary(ctx, ok=native_rc == 0)
-        if native_rc == 0 and not a.debug and tmp_auto:
-            shutil.rmtree(tmp, ignore_errors=True)
         return native_rc
+    from .BS import compile_all, empty_source_stat_counts, set_shuffle_seed
+    from .GEI import write_gameexe_dat
+    from .linker import command_link_errors, link_pack
+
     ok = False
     seed_report = None
     compile_stats = {
@@ -1482,6 +1496,11 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
     }
     stage = "GEI"
     try:
+        if tmp_auto and not tmp:
+            from tempfile import mkdtemp
+
+            tmp = mkdtemp(prefix=time.strftime("tmp_%Y%m%d_%H%M%S_"), dir=out)
+            ctx["tmp_path"] = tmp
         t = time.time()
         if write_gameexe_dat(ctx, check=a.check) is None and not a.check:
             sys.stderr.write(
@@ -1596,5 +1615,7 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
     finally:
         _print_summary(ctx, ok=ok)
         if ok and (not a.debug) and tmp and tmp_auto:
-            shutil.rmtree(tmp, ignore_errors=True)
+            from shutil import rmtree
+
+            rmtree(tmp, ignore_errors=True)
     return 0 if ok else 1

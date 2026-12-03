@@ -259,6 +259,8 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
     let mut label_list = Vec::new();
     let mut label_map: HashMap<String, i32> = HashMap::new();
     let mut unknown_list = Vec::new();
+    let mut unknown_names = HashMap::new();
+    let mut word = String::new();
     let mut atom_span_list = Vec::new();
     let mut read_flag_span_list = read_origins.map(|_| Vec::new());
     let mut i = 0usize;
@@ -313,13 +315,21 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
             {
                 i += 1;
             }
-            let word: String = chars[start..i].iter().collect();
+            word.clear();
+            word.extend(&chars[start..i]);
             if let Some(kind) = keyword_type(&word, codes) {
                 atom.atom_type = kind;
             } else {
                 atom.atom_type = codes.unknown;
-                atom.opt = unknown_list.len() as i32;
-                unknown_list.push(word);
+                atom.opt = match unknown_names.get(word.as_str()) {
+                    Some(index) => *index,
+                    None => {
+                        let index = unknown_list.len() as i32;
+                        unknown_names.insert(word.clone(), index);
+                        unknown_list.push(word.clone());
+                        index
+                    }
+                };
             }
         } else if ch.is_ascii_digit() {
             let mut value = 0i64;

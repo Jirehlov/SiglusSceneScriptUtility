@@ -573,6 +573,22 @@ fn disassemble_scn_bytes(
 }
 
 #[pyfunction]
+#[pyo3(signature = (config, data, fields, context, budget, multiplier))]
+fn disassemble_scene_dat(
+    py: Python<'_>,
+    config: PyRef<'_, disam::DisamConfig>,
+    data: &[u8],
+    fields: std::collections::HashMap<String, usize>,
+    context: Bound<'_, PyAny>,
+    budget: Option<i64>,
+    multiplier: u16,
+) -> PyResult<(disam::NativeValue, bool)> {
+    catch_native_panic(|| {
+        disam::dat::disassemble_scene_dat(py, config, data, fields, context, budget, multiplier)
+    })
+}
+
+#[pyfunction]
 fn build_decompile_hints(
     py: Python<'_>,
     config: PyRef<'_, disam::DisamConfig>,
@@ -606,6 +622,7 @@ fn complete_payload_trace(
 
 #[pyfunction]
 fn decode_payload_strings(
+    py: Python<'_>,
     data: &[u8],
     pairs: Vec<(i64, i64)>,
     blob_ofs: i64,
@@ -613,9 +630,9 @@ fn decode_payload_strings(
     multiplier: u16,
 ) -> PyResult<disam::NativeValue> {
     catch_native_panic(|| {
-        Ok(disam::dat::decode_payload_strings(
-            data, pairs, blob_ofs, blob_end, multiplier,
-        ))
+        Ok(py.detach(|| {
+            disam::dat::decode_payload_strings(data, pairs, blob_ofs, blob_end, multiplier)
+        }))
     })
 }
 
@@ -646,6 +663,7 @@ fn native_accel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(lsp_scan_document, m)?)?;
     m.add_function(wrap_pyfunction!(disam_config, m)?)?;
     m.add_function(wrap_pyfunction!(disassemble_scn_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(disassemble_scene_dat, m)?)?;
     m.add_function(wrap_pyfunction!(build_decompile_hints, m)?)?;
     m.add_function(wrap_pyfunction!(decompile_source, m)?)?;
     m.add_function(wrap_pyfunction!(complete_payload_trace, m)?)?;

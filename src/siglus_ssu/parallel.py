@@ -104,22 +104,24 @@ def _terminate_process_pool(executor) -> None:
             continue
 
 
-def parallel_process_completed_map(
+def parallel_completed_map(
     process_fn,
     items,
     max_workers: int,
     *,
-    initializer,
-    initargs,
+    initializer=None,
+    initargs=(),
     on_result,
     on_poll,
+    thread_executor=None,
 ):
     item_list = list(items)
     workers = min(get_max_workers(max_workers), len(item_list))
     results = [None] * len(item_list)
-    _flush_stdio_before_process_pool()
-    with _multiprocessing_main():
-        executor = _new_process_pool(workers, initializer, initargs)
+    if thread_executor is None:
+        _flush_stdio_before_process_pool()
+    with _multiprocessing_main() if thread_executor is None else nullcontext():
+        executor = thread_executor or _new_process_pool(workers, initializer, initargs)
         futures = {}
         pending = set()
         next_index = 0
@@ -156,10 +158,12 @@ def parallel_process_completed_map(
         except BaseException:
             for future in pending:
                 future.cancel()
-            _terminate_process_pool(executor)
+            if thread_executor is None:
+                _terminate_process_pool(executor)
             raise
         else:
-            executor.shutdown()
+            if thread_executor is None:
+                executor.shutdown()
     return results
 
 

@@ -40,45 +40,25 @@ pub struct FormInfo {
 
 #[derive(Clone)]
 pub struct FormTable {
-    pub form_map_by_name: HashMap<String, Arc<FormInfo>>,
-    pub call_base: Option<Arc<FormInfo>>,
-    pub form_code: Arc<HashMap<String, i32>>,
-    pub call_form: String,
+    pub forms: Arc<Vec<Arc<FormInfo>>>,
+    call_base: Arc<FormInfo>,
+    form_code: Arc<HashMap<String, i32>>,
+    call_form: i32,
 }
 
 impl FormTable {
-    pub fn new(constants: &CompileConstants) -> Result<Self, String> {
-        let form_code = constants.form_ids.clone();
-        Ok(Self {
-            form_code: Arc::new(form_code),
-            call_form: constants.form_name("FM_CALL")?.to_string(),
-            form_map_by_name: HashMap::new(),
-            call_base: None,
-        })
-    }
-
     pub fn form_code_of(&self, form: &str) -> Option<i32> {
         self.form_code.get(form).copied()
     }
 
-    pub fn ensure_form(&mut self, form: &str) -> Option<&mut FormInfo> {
-        if form.is_empty() {
-            return None;
-        }
-        if !self.form_map_by_name.contains_key(form) {
-            self.form_map_by_name
-                .insert(form.to_string(), Arc::new(FormInfo::default()));
-        }
-        Some(Arc::make_mut(self.form_map_by_name.get_mut(form)?))
-    }
-
     pub fn add(&mut self, form: &str, element: ElementInfo) {
-        let is_call_origin = form == self.call_form
-            && element.origin == self.call_form
-            && element.kind == ElementKind::Property;
-        let Some(info) = self.ensure_form(form) else {
+        let Some(form_code) = self.form_code_of(form).filter(|_| !form.is_empty()) else {
             return;
         };
+        let is_call_origin = form_code == self.call_form
+            && element.origin == form
+            && element.kind == ElementKind::Property;
+        let info = Arc::make_mut(&mut Arc::make_mut(&mut self.forms)[form_code as usize]);
         if is_call_origin && info.element_map_by_name.contains_key(&element.name) {
             return;
         }
@@ -91,24 +71,23 @@ impl FormTable {
             .or_insert(element);
     }
 
-    pub fn get(&self, form: &str, name: &str) -> Option<&Arc<ElementInfo>> {
-        self.form_map_by_name
-            .get(form)
-            .and_then(|info| info.element_map_by_name.get(name))
+    pub fn get(&self, form: i32, name: &str) -> Option<&Arc<ElementInfo>> {
+        self.forms.get(form as usize)?.element_map_by_name.get(name)
     }
 
     pub fn reset_call(&mut self) {
-        let base = self.call_base.clone().unwrap_or_default();
-        self.form_map_by_name.insert(self.call_form.clone(), base);
+        Arc::make_mut(&mut self.forms)[self.call_form as usize] = self.call_base.clone();
     }
 
     pub fn from_constants(constants: &CompileConstants) -> Result<Self, String> {
-        let mut table = Self::new(constants)?;
+        let mut table = Self {
+            forms: Arc::new(vec![Arc::default(); constants.form_ids.len()]),
+            call_base: Arc::default(),
+            form_code: Arc::new(constants.form_ids.clone()),
+            call_form: constants.form_id_of(constants.form_name("FM_CALL")?)?,
+        };
         let command_element_type = constants.element_type("ET_COMMAND")?;
         let void_form = constants.form_id_of(constants.form_name("FM_VOID")?)?;
-        for form in constants.form_ids.keys() {
-            table.ensure_form(form);
-        }
         for source in &constants.system_elements {
             let mut arg_lists = Vec::new();
             let mut named_args = None;
@@ -150,7 +129,7 @@ impl FormTable {
                 },
             );
         }
-        table.call_base = table.form_map_by_name.get(&table.call_form).cloned();
+        table.call_base = table.forms[table.call_form as usize].clone();
         Ok(table)
     }
 }

@@ -21,6 +21,7 @@ mod scene_dat;
 mod source_angou;
 
 pub(crate) use ca::is_zen as decompiler_is_zen;
+pub(crate) use ia::IaData;
 pub use lsp_scan::{NativeLspProject, lsp_build_project, lsp_scan_document};
 
 use std::cell::Cell;
@@ -152,7 +153,7 @@ pub(crate) struct DecompileStringPool {
 }
 
 pub(crate) struct DecompileFrontend {
-    constants: config::CompileConstants,
+    form_table: form_table::FormTable,
     codes: Arc<codes::RuntimeCodes>,
 }
 
@@ -161,7 +162,9 @@ impl DecompileFrontend {
         let constants = config::parse_compile_constants(constants)?;
         let codes = codes::RuntimeCodes::from_constants(&constants)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        Ok(Self { constants, codes })
+        let form_table = form_table::FormTable::from_constants(&constants)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        Ok(Self { form_table, codes })
     }
 
     pub(crate) fn label_spans(&self, text: &str, references: bool) -> Vec<(usize, usize, String)> {
@@ -227,17 +230,10 @@ impl DecompileFrontend {
         matches
     }
 
-    pub(crate) fn string_pool(
-        &self,
-        declarations: &str,
-        text: &str,
-    ) -> Result<DecompileStringPool, String> {
-        let mut data = ia::IaData::new(
-            form_table::FormTable::from_constants(&self.constants)?,
-            self.codes.clone(),
-        );
+    pub(crate) fn declarations(&self, text: &str) -> Result<IaData, String> {
+        let mut data = IaData::new(self.form_table.clone(), self.codes.clone());
         let mut analyzer =
-            ia::IncAnalyzer::<true>::new(declarations, self.codes.forms.global.name.as_str());
+            ia::IncAnalyzer::<false>::new(text, self.codes.forms.global.name.as_str());
         let mut scratch = ia::IaScratch::default();
         analyzer
             .step1(&mut data, &mut scratch)
@@ -247,13 +243,22 @@ impl DecompileFrontend {
             .map_err(|_| analyzer.error_str.clone())?;
         data.inc_property_cnt = data.property_cnt;
         data.inc_command_cnt = data.command_cnt;
+        Ok(data)
+    }
+
+    pub(crate) fn string_pool(
+        &self,
+        declarations: &IaData,
+        text: &str,
+    ) -> Result<DecompileStringPool, String> {
+        let mut data = declarations.for_scene();
         let mut ca = ca::CharacterAnalyzer::<false>::new_with_usage_tracking(false);
         let first = ca.analyze_file_1(text).map_err(|_| ca.error_str.clone())?;
         let second = ca
             .analyze_file_2_with_stats::<false>(&first, &data)
             .map_err(|_| ca.error_str.clone())?;
         if !second.inc_text.is_empty() {
-            let mut analyzer = ia::IncAnalyzer::<true>::new(
+            let mut analyzer = ia::IncAnalyzer::<false>::new(
                 &second.inc_text,
                 self.codes.forms.scene.name.as_str(),
             );
@@ -268,7 +273,7 @@ impl DecompileFrontend {
         let expanded = ca
             .analyze_line(&second.scene_text, &data.replace_tree)
             .map_err(|_| ca.error_str.clone())?;
-        let mut lex = la::lex_scene_text::<true>(&expanded, &self.codes.la, None, None)
+        let mut lex = la::lex_scene_text::<false>(&expanded, &self.codes.la, None, None)
             .map_err(|error| format!("lexer line {}", error.line))?;
         let mut syntax = sa::SyntaxAnalyzer::new(&lex, &lex.unknown_list, &self.codes);
         let root = syntax
@@ -513,17 +518,20 @@ pub fn compile_project(
         parsed.context.inc_list.len()
     };
     let sys = py.import("sys")?;
+    let stdout = sys.getattr("stdout")?;
+    let stderr = sys.getattr("stderr")?;
+    let interactive = stdout.call_method0("isatty")?.is_truthy()?;
     let mut stream_output = |channel: &str, line: &str| -> Result<(), String> {
-        let stream = sys.getattr(channel).map_err(|error| error.to_string())?;
+        let warning = channel == "stderr";
+        let stream = if warning { &stderr } else { &stdout };
         stream
-            .call_method1("write", (line,))
+            .call_method1("write", (format!("{line}\n"),))
             .map_err(|error| error.to_string())?;
-        stream
-            .call_method1("write", ("\n",))
-            .map_err(|error| error.to_string())?;
-        stream
-            .call_method0("flush")
-            .map_err(|error| error.to_string())?;
+        if warning || interactive {
+            stream
+                .call_method0("flush")
+                .map_err(|error| error.to_string())?;
+        }
         Ok(())
     };
     match project::compile_project_streaming(&parsed, &mut stream_output) {

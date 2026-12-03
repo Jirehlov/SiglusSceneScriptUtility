@@ -175,6 +175,19 @@ pub fn build_scn_dat(
 
     string_units((out.len() - string_data_ofs) / 2);
 
+    let fixed_tail_bytes = input.scn_bytes.len()
+        + 4 * (input.label_list.len()
+            + input.z_label_list.len()
+            + input.scn_cmd_list.len()
+            + input.namae_list.len()
+            + input.read_flag_list.len())
+        + 8 * (input.cmd_label_list.len()
+            + input.scn_prop_list.len()
+            + input.scn_prop_name_list.len()
+            + input.scn_cmd_name_list.len()
+            + input.call_prop_name_list.len());
+    out.reserve(fixed_tail_bytes);
+
     section(
         &mut header,
         "scn_ofs",

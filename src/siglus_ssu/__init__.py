@@ -11,6 +11,24 @@ _INITIAL_CONST_PROFILE = None
 CONST_PROFILE_IDS = tuple(range(12))
 
 
+_ASCII_LOWER_TRANS = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"
+)
+
+
+def ascii_lower(value):
+    return str(value or "").translate(_ASCII_LOWER_TRANS)
+
+
+def split_end_of_options(argv):
+    args = list(argv or [])
+    try:
+        index = args.index("--")
+    except ValueError:
+        return args, None
+    return args[:index], args[index + 1 :]
+
+
 def _configure_output_streams() -> None:
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)

@@ -14,7 +14,8 @@ from functools import lru_cache, partial, wraps
 from types import SimpleNamespace
 from zlib import crc32
 import siglus_ssu as _runtime
-from . import command_name, const as C
+from . import _ASCII_LOWER_TRANS, command_name, const as C
+from . import ascii_lower as ascii_lower, split_end_of_options as split_end_of_options
 from .path_policy import (
     FilenameCaseCollisionError,
     check_output_inputs,
@@ -155,15 +156,6 @@ def scene_string_xor_key(index):
     return (_runtime._SCENE_STRING_XOR_MULTIPLIER * index) & 0xFFFF
 
 
-_ASCII_LOWER_TRANS = str.maketrans(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"
-)
-
-
-def ascii_lower(value):
-    return str(value or "").translate(_ASCII_LOWER_TRANS)
-
-
 def empty_macro_stat_counts():
     return {kind: {"total": 0, "unused": 0} for kind in MACRO_STAT_KINDS}
 
@@ -233,15 +225,6 @@ def has_option(argv, opt):
         if s == opt or s.startswith(opt + "="):
             return True
     return False
-
-
-def split_end_of_options(argv):
-    args = list(argv or [])
-    try:
-        index = args.index("--")
-    except ValueError:
-        return args, None
-    return args[:index], args[index + 1 :]
 
 
 def is_option_token(value):
@@ -318,6 +301,12 @@ def next_else_ifdef_state(state: int) -> int:
     return 1
 
 
+_COMMENT_DELIMITER = re.compile(r"""[\x00\n'";/]""")
+_ASCII_UPPER_TRANS = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+)
+
+
 def scan_text_comments(
     text,
     *,
@@ -342,9 +331,26 @@ def scan_text_comments(
     line = 1
     column = 0
     i = 0
+    translate = {
+        "lower": _ASCII_LOWER_TRANS,
+        "upper": _ASCII_UPPER_TRANS,
+    }.get(case_mode)
+    next_delimiter = _COMMENT_DELIMITER.search
     while text[i] != "\0":
+        if state == 0:
+            end = next_delimiter(text, i).start()
+            if end != i:
+                chunk = text[i:end]
+                out.append(chunk if translate is None else chunk.translate(translate))
+                length = end - i
+                if source_map is not None:
+                    source_map.extend(
+                        (line, column + offset, i + offset) for offset in range(length)
+                    )
+                i = end
+                column += length
+                continue
         ch = text[i]
-        out_ch = ch
         source_line = line
         source_column = column
         if ch == "\n":
@@ -448,13 +454,9 @@ def scan_text_comments(
                 i += 1
                 column += 1
                 continue
-            elif case_mode == "lower" and "A" <= ch <= "Z":
-                out_ch = chr(ord(ch) + 32)
-            elif case_mode == "upper" and "a" <= ch <= "z":
-                out_ch = chr(ord(ch) - 32)
         if source_map is not None:
             source_map.append((source_line, source_column, i))
-        out.append(out_ch)
+        out.append(ch)
         i += 1
         if ch == "\n":
             column = 0
@@ -541,9 +543,84 @@ def latest_stack_start(elm_points):
     return elm_points[-1]["stack_len"] if elm_points else None
 
 
+def parse_arg_spec(arg_spec):
+    if not arg_spec:
+        return {}
+    arg_map = {}
+    for seg in arg_spec.split(";"):
+        if not seg.strip():
+            continue
+        if ":" not in seg:
+            continue
+        list_id_s, args_str = seg.split(":", 1)
+        try:
+            list_id = int(list_id_s.strip())
+        except (TypeError, ValueError):
+            continue
+        al = []
+        for tok in args_str.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if tok == C.FM___ARGS:
+                al.append({"form": C.FM___ARGS})
+                continue
+            if tok == C.FM___ARGSREF:
+                al.append({"form": C.FM___ARGSREF})
+                continue
+            parts = tok.split("=")
+            if len(parts) == 3:
+                try:
+                    aid = int(parts[0])
+                except (TypeError, ValueError):
+                    aid = len(al)
+                nm = parts[1]
+                fm = parts[2]
+            elif len(parts) == 2:
+                aid = len(al)
+                nm = parts[0]
+                fm = parts[1]
+            else:
+                aid = len(al)
+                nm = ""
+                fm = parts[0]
+            al.append(
+                {
+                    "id": aid,
+                    "name": nm,
+                    "form": fm,
+                    "def_int": 0,
+                    "def_str": "",
+                    "def_exist": False,
+                }
+            )
+        arg_map[list_id] = {"arg_list": al}
+    return arg_map
+
+
+def system_element_definitions():
+    for tp, parent, form, name, owner, group, code, spec in C.SYSTEM_ELEMENT_DEFS:
+        args = parse_arg_spec(spec)
+        for arg in (args.get(-1) or {}).get("arg_list", []):
+            arg["preserve_int_reference"] = (
+                parent,
+                name,
+                arg.get("name"),
+            ) in C.NAMED_INT_REFERENCE_ARGUMENTS
+        info = {
+            "type": tp,
+            "code": C.create_elm_code(owner, group, int(code)),
+            "name": name,
+            "form": form,
+            "size": 0,
+            "arg_map": args,
+            "origin": "sys",
+        }
+        yield parent, info
+
+
 def _build_system_element_index():
     from collections import defaultdict
-    from .MA import parse_arg_spec
 
     fm = C._FORM_CODE
 
@@ -1879,6 +1956,16 @@ def norm_charset(cs: str) -> str:
     return name
 
 
+_TEXT_DECODE_PENALTIES = re.compile(
+    r"([\uff61-\uff9f])|[\x00-\x08\x0b-\x1f\x80-\x9f\ue000-\uf8ff]"
+)
+
+
+def _text_decode_penalty(text):
+    matches = _TEXT_DECODE_PENALTIES.findall(text)
+    return len(matches) + matches.count("")
+
+
 def decode_text_auto(
     data: bytes,
     force_charset: str = "",
@@ -1945,6 +2032,9 @@ def decode_text_auto(
         t8 = _d8()
     except UnicodeDecodeError:
         pass
+    else:
+        if utf8_bom:
+            return _fix(t8), "utf-8", had_bom
     try:
         t9 = _d9()
     except UnicodeDecodeError:
@@ -1953,28 +2043,14 @@ def decode_text_auto(
         return _fix(b.decode("utf-8", errors)), "utf-8", had_bom
     if t8 is None:
         return _fix(t9), "cp932", had_bom
-    if t9 is None or had_bom:
+    if t9 is None:
         return _fix(t8), "utf-8", had_bom
     try:
         t8.encode("cp932")
     except UnicodeEncodeError:
         return _fix(t8), "utf-8", had_bom
 
-    def _p(t: str) -> int:
-        r = 0
-        for ch in t:
-            o = ord(ch)
-            if o < 32 and ch not in "\n\t":
-                r += 2
-            elif 0x80 <= o <= 0x9F:
-                r += 2
-            elif 0xFF61 <= o <= 0xFF9F:
-                r += 1
-            elif 0xE000 <= o <= 0xF8FF:
-                r += 2
-        return r
-
-    if _p(t8) <= _p(t9):
+    if _text_decode_penalty(t8) <= _text_decode_penalty(t9):
         return _fix(t8), "utf-8", had_bom
     return _fix(t9), "cp932", had_bom
 
@@ -2088,14 +2164,15 @@ class StagedOutputs:
 
     def close(self):
         if not self.keep:
-            import shutil
-
             for staging in self.staging_dirs.values():
-                shutil.rmtree(staging, ignore_errors=True)
+                try:
+                    os.rmdir(staging)
+                except OSError:
+                    from shutil import rmtree
+
+                    rmtree(staging, ignore_errors=True)
 
     def publish(self, inputs, *, final_output=None):
-        import shutil
-
         if not self.names:
             return
         targets = [
@@ -2122,7 +2199,9 @@ class StagedOutputs:
                 stage = self._stage_in(os.path.dirname(target))
                 source = os.path.join(self.staging, name)
                 if stage != self.staging:
-                    source = shutil.move(source, os.path.join(stage, name))
+                    from shutil import move
+
+                    source = move(source, os.path.join(stage, name))
                 mode = writable_file_mode(target)
                 backup = None
                 if mode is not None:
@@ -2130,7 +2209,9 @@ class StagedOutputs:
                     try:
                         os.link(target, backup)
                     except OSError:
-                        shutil.copy2(target, backup)
+                        from shutil import copy2
+
+                        copy2(target, backup)
                     os.chmod(source, mode)
                 entries.append((source, target, backup))
             published = []
@@ -2159,7 +2240,7 @@ class StagedOutputs:
                 raise
 
 
-def _publish_exclusive_output(staged, target, opener):
+def _publish_exclusive_output(staged, target, opener, sync):
     if os.name == "nt":
         os.rename(staged, target)
         return True
@@ -2182,8 +2263,9 @@ def _publish_exclusive_output(staged, target, opener):
             with open(target, "xb", opener=opener) as output:
                 created = os.fstat(output.fileno())
                 shutil.copyfileobj(source, output)
-                output.flush()
-                os.fsync(output.fileno())
+                if sync:
+                    output.flush()
+                    os.fsync(output.fileno())
         except BaseException:
             if created is not None:
                 with suppress(FileNotFoundError):
@@ -2195,7 +2277,14 @@ def _publish_exclusive_output(staged, target, opener):
 
 @contextmanager
 def open_atomic_output(
-    path, mode="wb", *, exclusive=False, private_new=False, expected=None, **kwargs
+    path,
+    mode="wb",
+    *,
+    exclusive=False,
+    private_new=False,
+    expected=None,
+    sync=True,
+    **kwargs,
 ):
     target = os.path.abspath(path) if exclusive else os.path.realpath(path)
     ensure_parent_dir(target)
@@ -2210,10 +2299,11 @@ def open_atomic_output(
     try:
         with stream:
             yield stream
-            stream.flush()
-            os.fsync(stream.fileno())
+            if sync:
+                stream.flush()
+                os.fsync(stream.fileno())
         if exclusive:
-            if _publish_exclusive_output(staged, target, opener):
+            if _publish_exclusive_output(staged, target, opener, sync):
                 staged = None
         else:
             if existing_mode is not None:
@@ -2245,7 +2335,7 @@ def write_text(path: str, text: str, enc: str = "utf-8") -> None:
         f.write(text)
 
 
-def write_unique_bytes(path: str, *chunks: bytes) -> str:
+def write_unique_bytes(path: str, *chunks: bytes, sync=True) -> str:
     root, ext = os.path.splitext(path)
     index = 0
     while True:
@@ -2254,7 +2344,7 @@ def write_unique_bytes(path: str, *chunks: bytes) -> str:
         if os.path.lexists(candidate):
             continue
         try:
-            with open_atomic_output(candidate, exclusive=True) as output:
+            with open_atomic_output(candidate, exclusive=True, sync=sync) as output:
                 for chunk in chunks:
                     output.write(chunk)
         except FileExistsError:
@@ -2266,7 +2356,8 @@ def write_unique_bytes(path: str, *chunks: bytes) -> str:
 
 def write_status(text: str) -> None:
     sys.stdout.write(str(text or "") + "\n")
-    sys.stdout.flush()
+    if sys.stdout.isatty():
+        sys.stdout.flush()
 
 
 def format_elapsed_seconds(seconds) -> str:
@@ -2998,7 +3089,9 @@ def content_digest_file(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def build_sections(blob, header_fields, header_size, header_size_validator=None):
+def build_sections(
+    blob, header_fields, header_size, header_size_validator=None, *, collect=True
+):
     n = len(blob)
     vals = struct.unpack_from("<" + "i" * len(header_fields), blob, 0)
     h = {k: int(v) for k, v in zip(header_fields, vals)}
@@ -3009,6 +3102,8 @@ def build_sections(blob, header_fields, header_size, header_size_validator=None)
     secs = []
 
     def sec(a, b, sym, name):
+        if not collect:
+            return
         a = max(0, min(int(a), n))
         b = max(0, min(int(b), n))
         if b > a:

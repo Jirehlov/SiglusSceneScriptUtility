@@ -1,6 +1,6 @@
 import copy
 from . import const as C
-from .common import iterative_method, normalize_atom
+from .common import iterative_method, normalize_atom, system_element_definitions
 
 
 def _form_name(f):
@@ -23,61 +23,6 @@ def _form_code(f):
     if isinstance(code, int):
         return code
     return None
-
-
-def parse_arg_spec(arg_spec):
-    if not arg_spec:
-        return {}
-    arg_map = {}
-    for seg in arg_spec.split(";"):
-        if not seg.strip():
-            continue
-        if ":" not in seg:
-            continue
-        list_id_s, args_str = seg.split(":", 1)
-        try:
-            list_id = int(list_id_s.strip())
-        except (TypeError, ValueError):
-            continue
-        al = []
-        for tok in args_str.split(","):
-            tok = tok.strip()
-            if not tok:
-                continue
-            if tok == C.FM___ARGS:
-                al.append({"form": C.FM___ARGS})
-                continue
-            if tok == C.FM___ARGSREF:
-                al.append({"form": C.FM___ARGSREF})
-                continue
-            parts = tok.split("=")
-            if len(parts) == 3:
-                try:
-                    aid = int(parts[0])
-                except (TypeError, ValueError):
-                    aid = len(al)
-                nm = parts[1]
-                fm = _form_name(parts[2])
-            elif len(parts) == 2:
-                aid = len(al)
-                nm = parts[0]
-                fm = _form_name(parts[1])
-            else:
-                aid = len(al)
-                nm = ""
-                fm = _form_name(parts[0])
-            al.append(
-                {
-                    "id": aid,
-                    "name": nm,
-                    "form": fm,
-                    "def_int": 0,
-                    "def_str": "",
-                    "def_exist": False,
-                }
-            )
-        arg_map[list_id] = {"arg_list": al}
-    return arg_map
 
 
 class FormTable:
@@ -125,26 +70,6 @@ class FormTable:
             s.form_map_by_code[code] = info
         return info
 
-    def _load_system_elements(s):
-        for tp, parent, form, name, owner, group, code, spec in C.SYSTEM_ELEMENT_DEFS:
-            args = parse_arg_spec(spec)
-            for arg in (args.get(-1) or {}).get("arg_list", []):
-                arg["preserve_int_reference"] = (
-                    parent,
-                    name,
-                    arg.get("name"),
-                ) in C.NAMED_INT_REFERENCE_ARGUMENTS
-            info = {
-                "type": tp,
-                "code": C.create_elm_code(owner, group, int(code)),
-                "name": name,
-                "form": form,
-                "size": 0,
-                "arg_map": args,
-                "origin": "sys",
-            }
-            s.add(parent, info)
-
     def create_system_form_table(s):
         for k in set(C.FORM_SET) | {
             C.FM_CALL,
@@ -160,7 +85,8 @@ class FormTable:
             C.FM___ARGSREF,
         }:
             s._ensure_form(k)
-        s._load_system_elements()
+        for parent, info in system_element_definitions():
+            s.add(parent, info)
         s.call_base = copy.deepcopy(s.get_form_by_name(C.FM_CALL))
 
     def reset_call(s):

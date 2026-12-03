@@ -510,8 +510,8 @@ impl<'a> BytecodeBuilder<'a> {
                     let ia_data = self.ia_data;
                     let missing = ia_data
                         .form_table
-                        .form_map_by_name
-                        .get(&self.codes.form_names[element.parent_form as usize])
+                        .forms
+                        .get(element.parent_form as usize)
                         .and_then(|info| info.element_map_by_code.get(&element.element_code))
                         .and_then(|info| {
                             info.arg_lists

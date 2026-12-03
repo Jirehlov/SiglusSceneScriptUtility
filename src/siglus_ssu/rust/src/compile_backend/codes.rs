@@ -26,7 +26,6 @@ pub struct FormCodes {
     pub strref: FormValue,
 }
 
-#[derive(Clone)]
 pub struct LexCodes {
     pub z_label_count: usize,
     pub none: i32,
@@ -97,7 +96,6 @@ pub struct LexCodes {
     pub sr3_assign: i32,
 }
 
-#[derive(Clone)]
 pub struct OperatorCodes {
     pub none: i32,
     pub plus: i32,
@@ -175,7 +173,7 @@ pub struct RuntimeCodes {
     pub cd: BytecodeCodes,
     pub elm: ElementCodes,
     pub element_type: ElementTypeCodes,
-    pub logical_and_precedence: i32,
+    pub binary_operators: Vec<Option<(i32, i32)>>,
     pub unary_precedence: i32,
     pub allow_property_out_of_command: bool,
     pub allow_empty_global_property: bool,
@@ -189,7 +187,7 @@ impl RuntimeCodes {
             form_bytecode[*id as usize] = constants.form_code[name];
             form_names[*id as usize] = name.clone();
         }
-        Ok(Arc::new(Self {
+        let mut codes = Self {
             forms: FormCodes {
                 argsref: form_value(constants, "FM___ARGSREF")?,
                 args: form_value(constants, "FM___ARGS")?,
@@ -302,6 +300,7 @@ impl RuntimeCodes {
                 sr: constants.op("OP_SR")?,
                 sr3: constants.op("OP_SR3")?,
             },
+            binary_operators: vec![None; constants.la_type.len()],
             cd: BytecodeCodes {
                 nl: constants.cd("CD_NL")?,
                 push: constants.cd("CD_PUSH")?,
@@ -347,11 +346,44 @@ impl RuntimeCodes {
                 .copied()
                 .collect(),
             read_flag_command_codes: constants.read_flag_command_codes.iter().copied().collect(),
-            logical_and_precedence: constants.logical_and_precedence,
             unary_precedence: constants.unary_precedence,
             allow_property_out_of_command: constants.allow_property_out_of_command,
             allow_empty_global_property: constants.allow_empty_global_property,
-        }))
+        };
+        let la = &codes.la;
+        let op = &codes.op;
+        for (token, operator, precedence) in [
+            (la.logical_or, op.logical_or, 1),
+            (
+                la.logical_and,
+                op.logical_and,
+                constants.logical_and_precedence,
+            ),
+            (la.or, op.or, 3),
+            (la.hat, op.hat, 4),
+            (la.and, op.and, 5),
+            (la.equal, op.equal, 6),
+            (la.not_equal, op.not_equal, 6),
+            (la.greater, op.greater, 7),
+            (la.greater_equal, op.greater_equal, 7),
+            (la.less, op.less, 7),
+            (la.less_equal, op.less_equal, 7),
+            (la.sl, op.sl, 8),
+            (la.sr, op.sr, 8),
+            (la.sr3, op.sr3, 8),
+            (la.plus, op.plus, 9),
+            (la.minus, op.minus, 9),
+            (la.multiple, op.multiple, 10),
+            (la.divide, op.divide, 10),
+            (la.percent, op.remainder, 10),
+        ] {
+            let slot = codes
+                .binary_operators
+                .get_mut(token as usize)
+                .ok_or_else(|| format!("invalid lexical operator token: {token}"))?;
+            *slot = Some((operator, precedence));
+        }
+        Ok(Arc::new(codes))
     }
 }
 

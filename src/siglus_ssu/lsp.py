@@ -1,10 +1,9 @@
 from __future__ import annotations
 from bisect import bisect_left, bisect_right
-from collections import deque
+from collections import OrderedDict, deque
 from itertools import chain, groupby
-from contextlib import contextmanager, redirect_stdout, suppress
+from contextlib import closing, contextmanager, redirect_stdout
 from functools import cache, lru_cache, partial
-import base64
 import gc
 import io
 import json
@@ -12,47 +11,10 @@ import os
 import re
 import struct
 import sys
-import traceback
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from uuid import uuid4
 from typing import Any, Callable, Iterable
-from . import const as C, package_version
-from . import sav
-from .BS import BS, copy_ia_data
-from .CA import (
-    CharacterAnalizer,
-    build_replace_tree,
-    new_replace_tree,
-)
-from .IA import IncAnalyzer
-from .LA import KEYWORDS as COMPILER_KEYWORDS, la_analize, source_tokens
-from .MA import MA, FormTable
-from .linker import command_link_errors
-from .SA import SA
-from .common import (
-    ascii_lower,
-    build_empty_ia_data,
-    content_digest,
-    decode_text_auto,
-    read_bytes,
-    open_atomic_output,
-    split_end_of_options,
-)
-from .native_ops import (
-    build_lsp_project_native,
-    is_native_available,
-    scan_lsp_document_native,
-)
-from .path_policy import (
-    FilenameCaseCollisionError,
-    open_read,
-    read_directory,
-    read_file_stat,
-    same_read_path,
-    windows_filename_key,
-    validate_input_paths,
-)
+from . import ascii_lower, package_version, split_end_of_options
 
 SEVERITY_ERROR = 1
 SEVERITY_WARNING = 2
@@ -108,23 +70,29 @@ DIRECTIVE_DOCS: dict[str, str] = {
     "#inc_start": "Starts an inline `inc` block inside a scene. The block contents are parsed with the `IncAnalyzer` rules for the `scene` scope.",
     "#inc_end": "Ends an inline `inc` block.",
 }
-FORM_DOCS: dict[str, str] = {
-    C.FM_VOID: "Valueless type. A command may declare a `void` return type; a property may not be `void`.",
-    C.FM_INT: "32-bit integer value. Integer arithmetic, conditions, and most bitwise operations use this type.",
-    C.FM_STR: "String value. Supports `+` concatenation, comparison, and `str * int` repetition.",
-    C.FM_INTLIST: "List of integers. Elements can be accessed by array indexing.",
-    C.FM_STRLIST: "List of strings. Elements can be accessed by array indexing.",
-    C.FM_SCENE: "Root scene namespace.",
-    C.FM_GLOBAL: "Root global namespace.",
-    C.FM_MWND: "Message-window-related namespace.",
-    C.FM_LABEL: "Internal form of a label value.",
-    C.FM_LIST: "Internal form of an expression list `[a, b, c]`.",
-    C.FM_CALL: "Current call-frame namespace.",
-    C.FM_INTREF: "Internal form of an integer reference. Not written directly in source code.",
-    C.FM_STRREF: "Internal form of a string reference. Not written directly in source code.",
-    C.FM_INTLISTREF: "Internal form of an integer-list reference. Not written directly in source code.",
-    C.FM_STRLISTREF: "Internal form of a string-list reference. Not written directly in source code.",
-}
+
+
+@cache
+def _form_docs() -> dict[str, str]:
+    from . import const as C
+
+    return {
+        C.FM_VOID: "Valueless type. A command may declare a `void` return type; a property may not be `void`.",
+        C.FM_INT: "32-bit integer value. Integer arithmetic, conditions, and most bitwise operations use this type.",
+        C.FM_STR: "String value. Supports `+` concatenation, comparison, and `str * int` repetition.",
+        C.FM_INTLIST: "List of integers. Elements can be accessed by array indexing.",
+        C.FM_STRLIST: "List of strings. Elements can be accessed by array indexing.",
+        C.FM_SCENE: "Root scene namespace.",
+        C.FM_GLOBAL: "Root global namespace.",
+        C.FM_MWND: "Message-window-related namespace.",
+        C.FM_LABEL: "Internal form of a label value.",
+        C.FM_LIST: "Internal form of an expression list `[a, b, c]`.",
+        C.FM_CALL: "Current call-frame namespace.",
+        C.FM_INTREF: "Internal form of an integer reference. Not written directly in source code.",
+        C.FM_STRREF: "Internal form of a string reference. Not written directly in source code.",
+        C.FM_INTLISTREF: "Internal form of an integer-list reference. Not written directly in source code.",
+        C.FM_STRLISTREF: "Internal form of a string-list reference. Not written directly in source code.",
+    }
 
 
 @dataclass(slots=True)
@@ -158,11 +126,10 @@ class ProjectContext:
     inc_iad2_by_path: dict[str, dict[str, Any]] = field(default_factory=dict)
     source_files: dict[int, tuple[str, str]] = field(default_factory=dict)
     link_command_names: dict[str, str] = field(default_factory=dict)
-    _symbols: dict[str, list[DefinitionRecord]] | None = field(
+    _completion_keys: list[tuple[str, int]] | None = field(
         default=None, init=False, repr=False, compare=False
     )
-
-    _completion_keys: list[tuple[str, int]] | None = field(
+    _source_texts: dict[str, str] | None = field(
         default=None, init=False, repr=False, compare=False
     )
     _inc_documents: dict[str, tuple[dict[str, Any], list[DefinitionRecord]]] | None = (
@@ -189,11 +156,16 @@ class ProjectContext:
         return _matching_definitions(self.definitions, prefix, self._completion_keys)
 
     def definitions_for_symbol(self, symbol_id: str) -> list[DefinitionRecord]:
-        if self._symbols is None:
-            self._symbols = _index_definition_symbols(
-                chain.from_iterable(self.definitions.values())
-            )
-        return self._symbols.get(symbol_id, [])
+        kind, _, name = symbol_id.partition(":")
+        if kind == "macro":
+            _, _, name = name.partition(":")
+        elif kind not in ("cmd", "gprop"):
+            return []
+        return [
+            record
+            for record in self.definitions.get(name, ())
+            if _definition_symbol_id(record) == symbol_id
+        ]
 
 
 @dataclass(slots=True)
@@ -245,6 +217,9 @@ class AnalysisResult:
         tuple[dict[str, list[DefinitionRecord]], dict[str, list[DefinitionRecord]]]
         | None
     ) = field(default=None, init=False, repr=False, compare=False)
+    semantic_tokens: tuple[str, frozenset[str], list[int]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def document_definitions_for_symbol(
         self, symbol_id: str
@@ -365,6 +340,8 @@ def _analysis_source_text(text: str) -> str:
 
 
 def _path_identity(path: str) -> str:
+    from .path_policy import windows_filename_key
+
     return windows_filename_key(os.path.abspath(path))
 
 
@@ -436,12 +413,16 @@ def _read_text(path: str, overlay_text: str | None = None) -> str:
 
 
 def _read_disk_text(path: str) -> str:
+    from .common import decode_text_auto, read_bytes
+
     return decode_text_auto(read_bytes(path), stop_at_dos_eof=True, allow_invalid=True)[
         0
     ]
 
 
 def _file_state(path: str) -> tuple[int, ...] | None:
+    from .path_policy import read_file_stat
+
     try:
         stat = read_file_stat(path)
     except (OSError, ValueError):
@@ -450,12 +431,21 @@ def _file_state(path: str) -> tuple[int, ...] | None:
 
 
 def _sorted_dir_paths(
-    root_dir: str, overlays: dict[str, str], suffix: str
+    root_dir: str, overlays: dict[str, str], suffix: str, entries=None
 ) -> list[str]:
+    from .path_policy import (
+        FilenameCaseCollisionError,
+        read_directory,
+        same_read_path,
+        validate_input_paths,
+        windows_filename_key,
+    )
+
     out: dict[str, str] = {}
     root = os.path.abspath(root_dir)
     try:
-        _, entries = read_directory(root)
+        if entries is None:
+            _, entries = read_directory(root)
         validate_input_paths(
             (
                 entry.path
@@ -481,11 +471,13 @@ def _sorted_dir_paths(
 
 
 def _project_input_signature(
-    root_dir: str, overlays: dict[str, str]
+    root_dir: str, overlays: dict[str, str], inc_paths: list[str] | None = None
 ) -> tuple[Any, ...]:
     signature: list[tuple[Any, ...]] = []
     by_identity = _index_paths_by_identity(overlays)
-    for path in _sorted_dir_paths(root_dir, overlays, ".inc"):
+    if inc_paths is None:
+        inc_paths = _sorted_dir_paths(root_dir, overlays, ".inc")
+    for path in inc_paths:
         overlay_text = _overlay_text_for_path(path, overlays, by_identity)
         if overlay_text is not None:
             signature.append((path, "overlay", _normalize_source_text(overlay_text)))
@@ -505,6 +497,8 @@ def _append_definition(
 
 
 def _format_form(form: Any) -> str:
+    from . import const as C
+
     if isinstance(form, str):
         return form
     try:
@@ -521,6 +515,8 @@ def _format_form(form: Any) -> str:
 
 
 def _render_arg_list(arg_list: list[dict[str, Any]] | None) -> str:
+    from . import const as C
+
     if not arg_list:
         return "()"
     parts: list[str] = []
@@ -583,6 +579,8 @@ def _enrich_project_definitions(
     defs: dict[str, list[DefinitionRecord]],
     iad: dict[str, Any],
 ) -> None:
+    from . import const as C
+
     prop_map = {str(x.get("name", "") or ""): x for x in iad.get("property_list", [])}
     cmd_map = iad["commands"]
     for records in defs.values():
@@ -612,11 +610,20 @@ def _enrich_project_definitions(
                     record.scope = C.FM_GLOBAL
 
 
-def _build_project_context(root_dir: str, overlays: dict[str, str]) -> ProjectContext:
+def _build_project_context(
+    root_dir: str, overlays: dict[str, str], inc_paths: list[str] | None = None
+) -> ProjectContext:
+    from . import const as C
+    from .common import build_empty_ia_data
+
+    from .CA import new_replace_tree
+    from .IA import IncAnalyzer
+
     root = os.path.abspath(root_dir or ".")
     iad = build_empty_ia_data(new_replace_tree())
     defs: dict[str, list[DefinitionRecord]] = {}
-    inc_paths = _sorted_dir_paths(root, overlays, ".inc")
+    if inc_paths is None:
+        inc_paths = _sorted_dir_paths(root, overlays, ".inc")
     passes: list[tuple[str, dict[str, Any]]] = []
     inc_iad2_by_path: dict[str, dict[str, Any]] = {}
     source_files = {}
@@ -851,6 +858,8 @@ def _atom_opt_int(atom: dict[str, Any], default: int) -> int:
 
 
 def _scene_name_from_label_atom(lad: dict[str, Any], atom: dict[str, Any]) -> str:
+    from . import const as C
+
     labels = lad.get("label_list", []) if isinstance(lad, dict) else []
     idx = _atom_opt_int(atom, -1)
     if atom.get("type") == C.LA_T["Z_LABEL"]:
@@ -926,12 +935,16 @@ def _binding_symbol_id(path: str, kind: str, identity: str) -> str:
 
 @lru_cache(maxsize=32)
 def _unexpanded_tokens(text: str, inc: bool) -> dict[str, Any] | None:
+    from .LA import source_tokens
+
     return _silent_stdout_call(source_tokens, _analysis_source_text(text), inc)
 
 
 def _compiler_source_tokens_by_line(
     result: AnalysisResult,
 ) -> dict[int, list[SourceToken]]:
+    from . import const as C
+
     if result._source_tokens_by_line is not None:
         return result._source_tokens_by_line
     out: dict[int, list[SourceToken]] = {}
@@ -953,7 +966,9 @@ def _compiler_source_tokens_by_line(
     if not isinstance(spans, list) or not isinstance(atoms, list):
         result._source_tokens_by_line = out
         return out
-    keyword_types = {C.LA_T[name] for name in COMPILER_KEYWORDS.values()}
+    from .LA import KEYWORDS
+
+    keyword_types = {C.LA_T[name] for name in KEYWORDS.values()}
     label_types = {C.LA_T[name] for name in ("LABEL", "Z_LABEL") if name in C.LA_T}
     for index, span in enumerate(spans):
         if not isinstance(span, dict) or int(span.get("source_id", 0)) != 0:
@@ -1041,6 +1056,8 @@ def _collect_scene_symbols(
     dict[str, DefinitionRecord],
     list[DefinitionRecord],
 ]:
+    from . import const as C
+
     lad = result.lad
     bindings = (result.mad or {}).get("bindings") or {}
     local_defs: dict[str, list[DefinitionRecord]] = {}
@@ -1235,6 +1252,12 @@ def _analyze_ss_document(
     run_bs: bool = True,
     read_flags: bool = False,
 ) -> AnalysisResult:
+    from .BS import BS, copy_ia_data
+    from .CA import CharacterAnalizer
+    from .LA import la_analize
+    from .MA import MA
+    from .SA import SA
+
     result = AnalysisResult(path=abs_path, text=text, project=project)
     iad = copy_ia_data(project.iad)
     pcad: dict[str, Any] = {}
@@ -1388,7 +1411,6 @@ def analyze_document(
 
 
 _SCAN_WORKER_PROJECT: ProjectContext | None = None
-_SCAN_WORKER_NATIVE_PROJECT: Any = None
 
 
 def _scan_worker_count() -> int:
@@ -1402,17 +1424,16 @@ def _scan_worker_count() -> int:
     return worker_count
 
 
-def _init_scan_worker(
-    project: ProjectContext, native_config: dict[str, Any] | None = None
-) -> None:
-    global _SCAN_WORKER_PROJECT, _SCAN_WORKER_NATIVE_PROJECT
+def _init_scan_worker(project: ProjectContext) -> None:
+    from .CA import build_replace_tree
+
+    global _SCAN_WORKER_PROJECT
     gc.enable()
     if project.iad is not None:
         project.iad["replace_tree"] = build_replace_tree(
             project.iad["macro_defs"].values()
         )
     _SCAN_WORKER_PROJECT = project
-    _SCAN_WORKER_NATIVE_PROJECT = _build_native_lsp_project(native_config)
 
 
 def _scan_worker_project() -> ProjectContext:
@@ -1423,6 +1444,8 @@ def _scan_worker_project() -> ProjectContext:
 
 
 def _command_records(result: AnalysisResult) -> list[DefinitionRecord]:
+    from . import const as C
+
     return [
         rec
         for bucket in result.local_definitions.values()
@@ -1444,6 +1467,8 @@ def _link_scan_result(result: AnalysisResult) -> LinkScanResult:
 
 
 def _native_lsp_project_config(project: ProjectContext) -> dict[str, Any] | None:
+    from .native_ops import is_native_available
+
     if not is_native_available() or project.build_error is not None:
         return None
     try:
@@ -1461,6 +1486,8 @@ def _native_lsp_project_config(project: ProjectContext) -> dict[str, Any] | None
 
 
 def _build_native_lsp_project(native_config: dict[str, Any] | None) -> Any:
+    from .native_ops import build_lsp_project_native
+
     if not native_config:
         return None
     try:
@@ -1489,6 +1516,8 @@ def _native_definition_record(
 def _native_scan_document_result(
     native_project: Any, path: str, text: str, run_bs: bool, read_flags: bool = False
 ) -> dict[str, Any] | None:
+    from .native_ops import scan_lsp_document_native
+
     if native_project is None or not path.lower().endswith(".ss"):
         return None
     try:
@@ -1581,9 +1610,7 @@ def _link_scan_worker(
     job: tuple[str, str],
 ) -> tuple[bool, list[DefinitionRecord], dict, list[str]]:
     path, text = job
-    failed, commands, occurrences, unmapped = _native_link_scan_result(
-        _SCAN_WORKER_NATIVE_PROJECT, path, text
-    ) or _link_scan_result(
+    failed, commands, occurrences, unmapped = _link_scan_result(
         _silent_stdout_call(
             analyze_document, path, text, project=_scan_worker_project(), run_bs=False
         )
@@ -1657,6 +1684,8 @@ def _definition_symbol_id(record: DefinitionRecord) -> str:
     if record.symbol_id:
         return record.symbol_id
     if record.kind in ("command", "property"):
+        from . import const as C
+
         local = record.scope in ("scene-local", C.FM_SCENE)
         kind = ("local_" if local else "") + record.kind
         return _binding_symbol_id(record.path, kind, record.name)
@@ -1709,6 +1738,8 @@ def _append_definition_location(
 
 
 def _collect_occurrences(result: AnalysisResult) -> list[SymbolOccurrence]:
+    from . import const as C
+
     out = []
     seen = set()
 
@@ -1857,6 +1888,8 @@ def occurrences_for_result(result: AnalysisResult) -> list[SymbolOccurrence]:
 
 
 def _occurrence_position(item: SymbolOccurrence) -> tuple[str, int, int, int]:
+    from .path_policy import windows_filename_key
+
     return (
         windows_filename_key(item.path),
         item.line,
@@ -1890,6 +1923,8 @@ def _index_occurrences(
 
 
 def _collect_ss_string_semantics(result: AnalysisResult) -> list[StringSemanticRange]:
+    from . import const as C
+
     from . import textmap as tm
 
     text = result.text
@@ -2145,15 +2180,14 @@ def semantic_tokens_for_result(
     return data
 
 
-def _occurrence_locations(
+def _occurrence_ranges(
     occurrences: Iterable[SymbolOccurrence],
     position_encoding: str,
     text_for_path: Any,
-    uri_for_path: Any,
-) -> list[dict[str, Any]]:
+) -> list[tuple[str, dict[str, Any]]]:
     unique: list[SymbolOccurrence] = []
     seen: set[tuple[str, int, int, int]] = set()
-    files: dict[str, tuple[str, str, tuple[str, ...]]] = {}
+    files: dict[str, tuple[str, tuple[str, ...]]] = {}
     columns: dict[tuple[str, int], set[int]] = {}
     for occurrence in occurrences:
         file = files.get(occurrence.path)
@@ -2161,11 +2195,10 @@ def _occurrence_locations(
             text = text_for_path(occurrence.path)
             file = (
                 os.path.abspath(occurrence.path),
-                uri_for_path(occurrence.path),
                 _split_lines_cached(text),
             )
             files[occurrence.path] = file
-        path, _, _ = file
+        path, _ = file
         key = (path, occurrence.line, occurrence.start_char, occurrence.end_char)
         if key in seen:
             continue
@@ -2176,7 +2209,7 @@ def _occurrence_locations(
         )
     positions = {}
     for (path, line), points in columns.items():
-        lines = files[path][2]
+        lines = files[path][1]
         line_text = lines[line] if 0 <= line < len(lines) else ""
         positions[path, line] = _line_lsp_positions(
             line_text, points, position_encoding
@@ -2185,14 +2218,14 @@ def _occurrence_locations(
     for occurrence in unique:
         line_positions = positions[occurrence.path, occurrence.line]
         out.append(
-            {
-                "uri": files[occurrence.path][1],
-                "range": _range(
+            (
+                occurrence.path,
+                _range(
                     occurrence.line,
                     line_positions[occurrence.start_char],
                     line_positions[occurrence.end_char],
                 ),
-            }
+            )
         )
     return out
 
@@ -2277,7 +2310,12 @@ def document_symbols_to_lsp(
     return out
 
 
+@cache
 def _builtin_records() -> dict[str, list[DefinitionRecord]]:
+    from . import const as C
+
+    from .MA import FormTable
+
     out: dict[str, list[DefinitionRecord]] = {}
     ft = FormTable()
     ft.create_system_form_table()
@@ -2350,13 +2388,24 @@ def _matching_definitions(
         yield from definitions[key]
 
 
-BUILTIN_RECORDS = _builtin_records()
-BUILTIN_SYMBOLS = _index_definition_symbols(
-    chain.from_iterable(BUILTIN_RECORDS.values())
-)
-BUILTIN_COMPLETION_KEYS = _completion_key_index(BUILTIN_RECORDS)
-FORM_NAMES = sorted({str(k) for k in C._FORM_CODE.keys()})
-KEYWORDS = sorted(COMPILER_KEYWORDS)
+@cache
+def _builtin_symbols() -> dict[str, list[DefinitionRecord]]:
+    return _index_definition_symbols(chain.from_iterable(_builtin_records().values()))
+
+
+@cache
+def _completion_tables() -> tuple[list[str], list[tuple[str, int]], list[str]]:
+    from . import const as C
+
+    from .LA import KEYWORDS
+
+    return (
+        sorted(KEYWORDS),
+        _completion_key_index(_builtin_records()),
+        sorted(C._FORM_CODE),
+    )
+
+
 DIRECTIVES = sorted(DIRECTIVE_DOCS)
 
 
@@ -2439,19 +2488,21 @@ def completion_items(
             if label.startswith(prefix):
                 add(label, COMPLETION_KIND_KEYWORD, DIRECTIVE_DOCS.get(label, ""))
         return items
-    for name in KEYWORDS:
+    keywords, builtin_keys, form_names = _completion_tables()
+    for name in keywords:
         if not prefix or name.startswith(prefix):
             add(name, COMPLETION_KIND_KEYWORD, KEYWORD_DOCS.get(name, ""))
     for name in DIRECTIVES:
         if not prefix or name.startswith(prefix):
             add(name, COMPLETION_KIND_KEYWORD, DIRECTIVE_DOCS.get(name, ""))
-    for name in FORM_NAMES:
+    form_docs = _form_docs()
+    for name in form_names:
         if not prefix or ascii_lower(name).startswith(prefix):
-            add(name, COMPLETION_KIND_TYPE_PARAMETER, FORM_DOCS.get(name, ""))
+            add(name, COMPLETION_KIND_TYPE_PARAMETER, form_docs.get(name, ""))
     for rec in chain(
         result.project.completion_definitions(prefix),
         _matching_definitions(local_defs, prefix),
-        _matching_definitions(BUILTIN_RECORDS, prefix, BUILTIN_COMPLETION_KEYS),
+        _matching_definitions(_builtin_records(), prefix, builtin_keys),
     ):
         kind = (
             COMPLETION_KIND_FUNCTION
@@ -2500,12 +2551,13 @@ def hover_for_position(
                 "value": f"**Preprocessor directive** `{token}`\n\n{DIRECTIVE_DOCS[key]}",
             },
         }
-    if occurrence is None and token_kind == "type" and key in FORM_DOCS:
+    form_docs = _form_docs()
+    if occurrence is None and token_kind == "type" and key in form_docs:
         return {
             "range": rng,
             "contents": {
                 "kind": "markdown",
-                "value": f"**Type/form** `{token}`\n\n{FORM_DOCS[key]}",
+                "value": f"**Type/form** `{token}`\n\n{form_docs[key]}",
             },
         }
     if occurrence is None:
@@ -2515,7 +2567,7 @@ def hover_for_position(
     candidates = [
         *local,
         *result.project.definitions_for_symbol(symbol_id),
-        *BUILTIN_SYMBOLS.get(symbol_id, ()),
+        *_builtin_symbols().get(symbol_id, ()),
         *labels,
     ]
     if candidates:
@@ -2548,9 +2600,15 @@ def definition_locations_for_occurrence(
     seen = set()
     symbol_id = occurrence.symbol_id
     local, labels = result.document_definitions_for_symbol(symbol_id)
-    for record in chain(
-        local, result.project.definitions_for_symbol(symbol_id), labels
-    ):
+    project = result.project
+    if project._source_texts is None:
+        project._source_texts = dict(project.source_files.values())
+
+    def definition_text(path):
+        text = project._source_texts.get(path)
+        return text_for_path(path) if text is None else text
+
+    for record in chain(local, project.definitions_for_symbol(symbol_id), labels):
         _append_definition_location(
             locations,
             seen,
@@ -2559,14 +2617,14 @@ def definition_locations_for_occurrence(
             current_path=result.path,
             current_text=result.text,
             position_encoding=position_encoding,
-            text_for_path=text_for_path,
+            text_for_path=definition_text,
             uri_for_path=uri_for_path,
         )
     return locations
 
 
 TEXT_DOCUMENT_SYNC_FULL = 1
-LSP_INDEX_CACHE_VERSION = 36
+LSP_INDEX_CACHE_VERSION = 40
 DEFAULT_COMPLETION_KIND_VALUE_SET = set(range(1, COMPLETION_KIND_TYPE_PARAMETER + 1))
 
 
@@ -2602,6 +2660,11 @@ class DirectoryLinkDiagnosticsEntry:
     occurrences: dict[str, list[SymbolOccurrence]]
     diagnostics: dict[str, list[SourceDiagnostic]]
     revision: int = 0
+    cached_diagnostics: dict[str, list[SourceDiagnostic]] = field(default_factory=dict)
+    cached_cursor_symbols: dict[str, list[tuple[int, int, int, str]]] = field(
+        default_factory=dict
+    )
+    cached_source_texts: dict[str, str] = field(default_factory=dict)
     occurrence_cache_path: str | None = None
     cached_occurrence_digests: dict[str, str] = field(default_factory=dict)
     occurrence_sources: dict[str, dict[str, list[SymbolOccurrence]]] = field(
@@ -2617,6 +2680,9 @@ class DirectoryLinkDiagnosticsEntry:
     _diagnostics_by_identity: dict[str, list[SourceDiagnostic]] | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    reference_ranges: OrderedDict[
+        tuple[str, str, bool], list[tuple[str, dict[str, Any]]]
+    ] = field(default_factory=OrderedDict, init=False, repr=False, compare=False)
 
     def diagnostics_for_path(self, path: str) -> list[SourceDiagnostic]:
         path = os.path.abspath(path)
@@ -2636,27 +2702,19 @@ class DirectoryLinkDiagnosticsEntry:
         self.file_order = {path: index for index, path in enumerate(self.file_commands)}
         changed_symbols = set()
         for path in changed_paths:
-            for symbol in {
-                _definition_symbol_id(rec) for rec in previous_commands.get(path, ())
-            }:
-                sources = self.command_sources.get(symbol)
-                if sources is not None:
-                    del sources[path]
-                    if not sources:
-                        del self.command_sources[symbol]
-            for index, record in enumerate(self.file_commands.get(path, ())):
-                symbol = _definition_symbol_id(record)
-                if symbol.startswith("cmd:"):
-                    self.command_sources.setdefault(symbol, {}).setdefault(
-                        path, []
-                    ).append((index, record))
-            old_symbols = {
-                item.symbol_id for item in previous_occurrences.get(path, ())
-            }
+            old_commands = previous_commands.get(path, ())
+            new_commands = self.file_commands.get(path, ())
+            if old_commands != new_commands:
+                self.update_command_sources(path, old_commands, new_commands)
+            old_occurrences = previous_occurrences.get(path, ())
+            new_occurrences = self.file_occurrences.get(path, ())
+            if old_occurrences == new_occurrences:
+                continue
+            old_symbols = {item.symbol_id for item in old_occurrences}
             for symbol in old_symbols:
                 del self.occurrence_sources[symbol][path]
             changed_symbols.update(old_symbols)
-            for item in self.file_occurrences.get(path, ()):
+            for item in new_occurrences:
                 self.occurrence_sources.setdefault(item.symbol_id, {}).setdefault(
                     path, []
                 ).append(item)
@@ -2664,16 +2722,49 @@ class DirectoryLinkDiagnosticsEntry:
         if not changed_symbols:
             return
         for symbol in changed_symbols:
-            sources = self.occurrence_sources[symbol]
-            if not sources:
+            if not self.occurrence_sources[symbol]:
                 del self.occurrence_sources[symbol]
-                del self.occurrences[symbol]
-                continue
-            ordered_paths = sorted(sources, key=self.file_order.__getitem__)
-            self.occurrences[symbol] = _index_occurrences(
-                sources[path] for path in ordered_paths
-            )[symbol]
+            self.occurrences.pop(symbol, None)
         self.include_occurrences = None
+
+    def occurrences_for(self, symbol: str) -> list[SymbolOccurrence]:
+        cached = self.occurrences.get(symbol)
+        if cached is not None:
+            return cached
+        sources = self.occurrence_sources.get(symbol)
+        if not sources:
+            return []
+        found = []
+        seen = set()
+        for path in sorted(sources, key=self.file_order.__getitem__):
+            for item in sources[path]:
+                marker = (
+                    item.path,
+                    item.line,
+                    item.start_char,
+                    item.end_char,
+                    item.definition,
+                )
+                if marker not in seen:
+                    seen.add(marker)
+                    found.append(item)
+        found.sort(key=_occurrence_position)
+        self.occurrences[symbol] = found
+        return found
+
+    def update_command_sources(self, path, old_commands, new_commands):
+        for symbol in {_definition_symbol_id(rec) for rec in old_commands}:
+            sources = self.command_sources.get(symbol)
+            if sources is not None:
+                del sources[path]
+                if not sources:
+                    del self.command_sources[symbol]
+        for index, record in enumerate(new_commands):
+            symbol = _definition_symbol_id(record)
+            if symbol.startswith("cmd:"):
+                self.command_sources.setdefault(symbol, {}).setdefault(path, []).append(
+                    (index, record)
+                )
 
 
 def _definition_record_to_cache(record: DefinitionRecord) -> dict[str, Any]:
@@ -2814,10 +2905,9 @@ def _pack_occurrences(items: list[SymbolOccurrence], *, disk: bool = False) -> d
             (symbol, _cache_file_name_from_path(path), *rest)
             for symbol, path, *rest in symbols
         ]
-        data = base64.b64encode(positions).decode("ascii") if wide is None else wide
     else:
         groups = list(symbols)
-        data = bytes(positions) if wide is None else wide
+    data = bytes(positions) if wide is None else wide
     return {"symbols": groups, "positions": data}
 
 
@@ -2844,17 +2934,18 @@ def _unpack_occurrences(
             symbol, file, *rest = group
             resolved.append((symbol, _cache_record_path(file, directory, paths), *rest))
         groups = resolved
-        if isinstance(positions, str):
-            positions = base64.b64decode(positions, validate=True)
-        elif not isinstance(positions, list) or not all(
-            isinstance(row, list)
-            and len(row) == 4
-            and all(type(value) is int for value in row)
-            and row[0] >= 0
-            for row in positions
+        if not isinstance(positions, memoryview) and (
+            not isinstance(positions, list)
+            or not all(
+                isinstance(row, list)
+                and len(row) == 4
+                and all(type(value) is int for value in row)
+                and row[0] >= 0
+                for row in positions
+            )
         ):
             raise ValueError("occurrence positions")
-    if isinstance(positions, bytes):
+    if isinstance(positions, (bytes, memoryview)):
         if len(positions) % _OCCURRENCE_POSITION.size:
             raise ValueError("occurrence positions")
         positions = _OCCURRENCE_POSITION.iter_unpack(positions)
@@ -2908,6 +2999,8 @@ def _lsp_index_cache_root() -> str:
 
 
 def _lsp_index_directory_signature(directory: str) -> str:
+    from .common import content_digest
+
     key_src = os.path.abspath(directory or ".")
     return content_digest(key_src.encode("utf-8", "surrogatepass"))
 
@@ -2921,12 +3014,14 @@ def _lsp_index_cache_key(
         "package": str(package_version() or ""),
         "const": _lsp_index_const_signature(),
         "directory": _lsp_index_directory_signature(directory),
-        "inc": dict(inputs.get("inc", {})),
+        "inc": sorted(inputs.get("inc", {})),
         "ss": sorted(inputs.get("ss", {})),
     }
 
 
 def _lsp_index_cache_path(cache_key: dict[str, Any]) -> str:
+    from .common import content_digest
+
     key_src = json.dumps(
         cache_key,
         ensure_ascii=False,
@@ -2934,10 +3029,12 @@ def _lsp_index_cache_path(cache_key: dict[str, Any]) -> str:
         separators=(",", ":"),
     )
     key = content_digest(key_src.encode("utf-8", "surrogatepass"))
-    return os.path.join(_lsp_index_cache_root(), key + ".json")
+    return os.path.join(_lsp_index_cache_root(), key + ".sqlite3")
 
 
 def _lsp_index_const_signature() -> dict[str, Any]:
+    from . import const as C
+
     return {
         "profile": C.CONST_PROFILE,
         "sha512": C.CONST_SHA512,
@@ -2945,6 +3042,8 @@ def _lsp_index_const_signature() -> dict[str, Any]:
 
 
 def _source_digest(text: str) -> str:
+    from .common import content_digest
+
     return content_digest(text.encode("utf-8", "surrogatepass"))
 
 
@@ -2956,35 +3055,75 @@ def _project_inc_digests(project: ProjectContext) -> dict[str, str]:
 
 
 def _lsp_index_cache_inputs(
-    directory: str,
-) -> tuple[dict[str, dict[str, str]], dict[str, tuple[Any, ...]]] | None:
+    inc_paths: list[str], scene_paths: list[str]
+) -> (
+    tuple[dict[str, dict[str, str]], dict[str, tuple[Any, ...]], dict[str, str]] | None
+):
     inputs: dict[str, dict[str, str]] = {"inc": {}, "ss": {}}
     signatures: dict[str, tuple[Any, ...]] = {}
+    texts: dict[str, str] = {}
+
+    def observe(path):
+        state = _file_state(path)
+        if state is None:
+            raise FileNotFoundError(path)
+        text = _read_disk_text(path)
+        if state != _file_state(path):
+            raise ValueError(path)
+        return _source_digest(text), state, text
+
+    paths = inc_paths + scene_paths
     try:
-        for group in inputs:
-            for path in _sorted_dir_paths(directory, {}, "." + group):
-                state = _file_state(path)
-                if state is None:
-                    return None
-                digest = _source_digest(_read_disk_text(path))
-                if state != _file_state(path):
-                    return None
-                inputs[group][os.path.basename(path)] = digest
-                signatures[path] = ("file", state)
-    except FilenameCaseCollisionError:
-        raise
+        if len(paths) >= 32:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(
+                max_workers=min(8, os.cpu_count() or 1)
+            ) as executor:
+                observed = list(executor.map(observe, paths))
+        else:
+            observed = map(observe, paths)
+        for path, (digest, state, text) in zip(paths, observed, strict=True):
+            group = "inc" if path.lower().endswith(".inc") else "ss"
+            inputs[group][os.path.basename(path)] = digest
+            signatures[path] = ("file", state)
+            texts[path] = text
     except (OSError, ValueError):
         return None
-    return inputs, signatures
+    return inputs, signatures, texts
 
 
-def _read_lsp_index_cache_header(path: str, cache_key: dict[str, Any]) -> dict | None:
+def _read_lsp_index_cache(path, cache_key, *, document=None):
     try:
-        with open_read(path) as f:
-            data = json.load(f)
-    except (OSError, ValueError):
+        from sqlite3 import Error, connect
+    except ImportError:
         return None
-    return data if isinstance(data, dict) and data.get("cache") == cache_key else None
+
+    try:
+        uri = Path(path).absolute().as_uri() + "?mode=ro"
+        with closing(connect(uri, uri=True, timeout=0.1)) as db, db:
+            db.execute("BEGIN")
+            row = db.execute("SELECT data FROM metadata WHERE id = 1").fetchone()
+            if row is None:
+                return None
+            data = json.loads(row[0])
+            if not isinstance(data, dict) or data.get("cache") != cache_key:
+                return None
+            if document is not None:
+                payload = data.get("link")
+                reports = (
+                    payload.get("document_diagnostics")
+                    if isinstance(payload, dict)
+                    else None
+                )
+                if (
+                    not isinstance(reports, dict)
+                    or os.path.basename(document) not in reports
+                ):
+                    return None
+            return data, dict(db.execute("SELECT name, data FROM occurrences"))
+    except (Error, TypeError, ValueError):
+        return None
 
 
 def _normalize_lsp_cache_inputs(value: Any) -> dict[str, dict[str, str]] | None:
@@ -3027,22 +3166,6 @@ def _cache_file_unchanged_in_inputs(
     return bool(old_digest) and old_digest == current_digest
 
 
-def _occurrence_cache_path(cache_path: str, name: str) -> str:
-    key = content_digest(name.encode("utf-8", "surrogatepass"))
-    return os.path.join(cache_path + ".files", key + ".json")
-
-
-def _write_lsp_index_cache(path: str, data: dict[str, Any]) -> None:
-    staged = path + f".{uuid4().hex}.tmp"
-    try:
-        with open(staged, "x", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
-        os.replace(staged, path)
-    finally:
-        with suppress(FileNotFoundError):
-            os.unlink(staged)
-
-
 @dataclass(slots=True)
 class ReadSaveSnapshot:
     state: tuple[int, ...] | None
@@ -3060,7 +3183,13 @@ class ScanProgressState:
 
 
 class SSLanguageServer:
-    def __init__(self, *, serial: bool = False, read_sav: str = "") -> None:
+    def __init__(
+        self,
+        *,
+        serial: bool = False,
+        read_sav: str = "",
+        const_profile: int | None = None,
+    ) -> None:
         self._stdin = sys.stdin.buffer
         self._stdout, detached_stdout = _protocol_stdout_buffer()
         if detached_stdout:
@@ -3077,13 +3206,17 @@ class SSLanguageServer:
         self.documents: dict[str, DocumentState] = {}
         self.open_document_locations: dict[str, tuple[str, str]] = {}
         self.project_cache: dict[str, ProjectCacheEntry] = {}
-        self.native_lsp_project_cache: dict[
-            str, tuple[tuple[Any, ...], Any, dict[str, Any] | None]
+        self.directory_path_cache: dict[
+            tuple[str, str], tuple[tuple[int, ...], list[str]]
         ] = {}
+        self.native_lsp_project_cache: dict[str, tuple[tuple[Any, ...], Any]] = {}
         self.link_diagnostics_cache: dict[str, DirectoryLinkDiagnosticsEntry] = {}
         self.initialize_seen = False
         self.shutdown_requested = False
         self.serial = bool(serial)
+        self.const_profile = const_profile
+        self.profile_loaded = False
+        self.scan_executor = None
         self.read_sav = os.path.abspath(read_sav) if read_sav else ""
         self.read_sav_cache: ReadSaveSnapshot | None = None
         self.client_capabilities: dict[str, Any] = {}
@@ -3472,8 +3605,11 @@ class SSLanguageServer:
         self.raise_if_request_cancelled()
         if state is None:
             return
+        previous = state.current * 100 // state.total
         state.current = min(state.total, state.current + 1)
-        percentage = 100 if state.total <= 0 else int(state.current * 100 / state.total)
+        percentage = state.current * 100 // state.total
+        if percentage == previous:
+            return
         self.send_progress(
             state.token,
             {
@@ -3526,6 +3662,8 @@ class SSLanguageServer:
     def _checked_document(
         self, key: str, path: str, uri: str | None = None
     ) -> DocumentState | None:
+        from .path_policy import FilenameCaseCollisionError, validate_input_paths
+
         doc = self.documents.get(key)
         if doc is not None and doc.path != path:
             if not doc.opened and not doc.overlay_active:
@@ -3549,6 +3687,8 @@ class SSLanguageServer:
         return doc
 
     def text_for_path(self, path: str) -> str:
+        from .path_policy import windows_filename_key
+
         doc = self.document_for_path(path)
         if doc is None:
             return _read_text(path)
@@ -3558,11 +3698,17 @@ class SSLanguageServer:
             )
         return doc.text if doc is not None else ""
 
-    def uri_for_path(self, path: str) -> str:
-        doc = self.document_for_path(path)
+    def uri_for_path(self, path: str, *, canonical=False) -> str:
+        from .path_policy import windows_filename_key
+
+        doc = (
+            self._checked_document("file:" + windows_filename_key(path), path)
+            if canonical
+            else self.document_for_path(path)
+        )
         if doc is not None and doc.uri:
             return doc.uri
-        return path_to_uri(path)
+        return Path(path).as_uri() if canonical else path_to_uri(path)
 
     def get_or_load_document(
         self, uri: str, *, location: tuple[str, str] | None = None
@@ -3571,14 +3717,12 @@ class SSLanguageServer:
             location or self.open_document_locations.get(uri) or _document_location(uri)
         )
         doc = self._checked_document(key, path, uri)
+        if doc is not None and (doc.opened or doc.overlay_active):
+            return doc
         state = _file_state(path)
         if state is None:
-            if doc is not None and (doc.opened or doc.overlay_active):
-                return doc
             return None
         if doc is not None:
-            if doc.opened or doc.overlay_active:
-                return doc
             if doc.file_state == state:
                 doc.text = doc.disk_text
                 return doc
@@ -3606,6 +3750,8 @@ class SSLanguageServer:
     def overlays_for_dir(
         self, directory: str, suffix: str | None = None
     ) -> dict[str, str]:
+        from .path_policy import same_read_path
+
         out: dict[str, str] = {}
         directory = os.path.abspath(directory)
         for doc in self.opened_documents():
@@ -3637,6 +3783,8 @@ class SSLanguageServer:
     def path_source_signature(
         self, path: str, *, canonical: bool = False
     ) -> tuple[Any, ...]:
+        from .path_policy import windows_filename_key
+
         doc = (
             self._checked_document("file:" + windows_filename_key(path), path)
             if canonical
@@ -3667,8 +3815,10 @@ class SSLanguageServer:
     def load_persistent_link_diagnostics(
         self,
         directory: str,
-        project_entry: ProjectCacheEntry,
+        project_signature: tuple[Any, ...],
         paths: list[str],
+        *,
+        document: str | None = None,
     ) -> DirectoryLinkDiagnosticsEntry | None:
         self.begin_work_done_progress(
             "SiglusSS: Loading workspace index",
@@ -3677,31 +3827,38 @@ class SSLanguageServer:
         )
         if not os.path.isdir(_lsp_index_cache_root()):
             return None
-        inc_digests = _project_inc_digests(project_entry.project)
+        if any(item[1] != "file" for item in project_signature):
+            return None
+        disk_scene_paths = self.cached_directory_paths(directory, ".ss")
+        if disk_scene_paths is None:
+            disk_scene_paths = _sorted_dir_paths(directory, {}, ".ss")
         lookup_inputs = {
-            "inc": inc_digests,
+            "inc": dict.fromkeys(
+                (os.path.basename(path) for path, *_ in project_signature), ""
+            ),
             "ss": dict.fromkeys(
-                (
-                    os.path.basename(path)
-                    for path in _sorted_dir_paths(directory, {}, ".ss")
-                ),
-                "",
+                (os.path.basename(path) for path in disk_scene_paths), ""
             ),
         }
         self.report_work_done_progress("Reading cached workspace symbols...", 10)
         cache_key = _lsp_index_cache_key(directory, lookup_inputs)
         cache_path = _lsp_index_cache_path(cache_key)
-        data = _read_lsp_index_cache_header(cache_path, cache_key)
-        if data is None:
+        cached = _read_lsp_index_cache(cache_path, cache_key, document=document)
+        if cached is None:
             return None
-        snapshot = _lsp_index_cache_inputs(directory)
+        data, tables = cached
+        snapshot = _lsp_index_cache_inputs(
+            [path for path, *_ in project_signature], disk_scene_paths
+        )
         if snapshot is None:
             return None
-        inputs, disk_signatures = snapshot
-        if (
-            inputs["inc"] != inc_digests
-            or inputs["ss"].keys() != lookup_inputs["ss"].keys()
+        inputs, disk_signatures, disk_texts = snapshot
+        if any(
+            disk_signatures.get(path) != (source, state)
+            for path, source, state in project_signature
         ):
+            return None
+        if inputs["inc"].keys() != lookup_inputs["inc"].keys():
             return None
         payload = data.get("link")
         if not isinstance(payload, dict):
@@ -3709,7 +3866,9 @@ class SSLanguageServer:
         payload_inputs = _normalize_lsp_cache_inputs(payload.get("inputs"))
         if payload_inputs is None:
             return None
-        if payload_inputs["inc"] != inputs["inc"]:
+        if payload_inputs["inc"] != inputs["inc"] or (
+            document is not None and payload_inputs != inputs
+        ):
             return None
         ordered_paths = [os.path.abspath(path) for path in paths]
         current_path_by_name: dict[str, str] = {}
@@ -3792,14 +3951,23 @@ class SSLanguageServer:
                 group = os.path.splitext(name)[1].lower()[1:]
                 digest = inputs[group][name]
                 try:
-                    with open_read(_occurrence_cache_path(cache_path, name)) as f:
-                        table = json.load(f)
+                    raw = tables[name]
+                    if len(raw) < 4:
+                        continue
+                    header_end = 4 + int.from_bytes(raw[:4], "little")
+                    if header_end > len(raw):
+                        continue
+                    table = json.loads(raw[4:header_end])
                     if not isinstance(table, dict) or table.get("digest") != digest:
+                        continue
+                    if table["positions"] is None:
+                        table["positions"] = memoryview(raw)[header_end:]
+                    elif header_end != len(raw):
                         continue
                     occurrences = _unpack_occurrences(
                         table, source_directory, record_paths
                     )
-                except (OSError, TypeError, ValueError):
+                except (KeyError, TypeError, ValueError):
                     continue
                 file_occurrences[path] = occurrences
                 file_commands[path] = [
@@ -3823,9 +3991,40 @@ class SSLanguageServer:
             revision = payload.get("revision")
             if isinstance(revision, bool) or not isinstance(revision, int):
                 return None
-            self.report_work_done_progress("Loaded cached workspace symbols.", 95)
+            cached_diagnostics = {}
+            reports = payload.get("document_diagnostics", {})
+            if not isinstance(reports, dict):
+                return None
+            for name, items in reports.items():
+                path = current_path_by_name.get(name)
+                if path in file_signatures:
+                    cached_diagnostics[path] = [
+                        _source_diagnostic_from_cache(item, path)
+                        for item in _cache_dict_list(items)
+                    ]
+            if document is not None and (
+                document not in cached_diagnostics or len(file_signatures) != len(paths)
+            ):
+                return None
+            cursor_symbols = {}
+            raw_symbols = payload.get("cursor_symbols", {})
+            if not isinstance(raw_symbols, dict):
+                return None
+            for name, items in raw_symbols.items():
+                path = current_path_by_name.get(name)
+                if path not in cached_diagnostics:
+                    continue
+                if not isinstance(items, list) or any(
+                    not isinstance(item, list)
+                    or len(item) != 4
+                    or any(type(value) is not int for value in item[:3])
+                    or not isinstance(item[3], str)
+                    for item in items
+                ):
+                    return None
+                cursor_symbols[path] = [tuple(item) for item in items]
             entry = DirectoryLinkDiagnosticsEntry(
-                project_signature=project_entry.signature,
+                project_signature=project_signature,
                 file_signatures=file_signatures,
                 file_digests=file_digests,
                 file_commands=file_commands,
@@ -3835,10 +4034,14 @@ class SSLanguageServer:
                 occurrences={},
                 diagnostics=diagnostics,
                 revision=revision,
+                cached_diagnostics=cached_diagnostics,
+                cached_cursor_symbols=cursor_symbols,
+                cached_source_texts=disk_texts if document is not None else {},
                 occurrence_cache_path=cache_path,
                 cached_occurrence_digests=file_digests.copy(),
             )
             entry.update_indexes({}, {}, file_occurrences)
+            self.report_work_done_progress("Loaded cached workspace symbols.", 95)
             return entry
         except (TypeError, ValueError):
             return None
@@ -3866,8 +4069,43 @@ class SSLanguageServer:
             else {}
         )
         name_by_path = {path: _cache_file_name_from_path(path) for path in paths}
+        document_diagnostics = {}
+        cursor_symbols = {}
+        for doc in self.opened_documents():
+            if doc.path not in name_by_path or not doc.path.lower().endswith(".ss"):
+                continue
+            state = self.document_source_signature(doc)
+            if state != entry.file_signatures[doc.path]:
+                continue
+            signature = entry.project_signature, state
+            if doc.native_analysis_signature == (doc.path, *signature):
+                analysis = doc.native_analysis
+            else:
+                analysis = None
+            if analysis is None and doc.base_analysis_signature == signature:
+                analysis = doc.base_analysis
+            if analysis is not None and not any(
+                item.severity == SEVERITY_ERROR for item in analysis.diagnostics
+            ):
+                name = name_by_path[doc.path]
+                document_diagnostics[name] = [
+                    _source_diagnostic_to_cache(item) for item in analysis.diagnostics
+                ]
+                base = self.analyze_base(
+                    doc, project_entry=self.project_cache[directory]
+                )
+                if not base.diagnostics:
+                    identity = _path_identity(doc.path)
+                    cursor_symbols[name] = [
+                        (item.line, item.start_char, item.end_char, item.symbol_id)
+                        for item in occurrences_for_result(base)
+                        if item.path == doc.path
+                        or _path_identity(item.path) == identity
+                    ]
         payload = {
             "inputs": inputs,
+            "document_diagnostics": document_diagnostics,
+            "cursor_symbols": cursor_symbols,
             "paths": [name_by_path[path] for path in paths],
             "revision": entry.revision,
             "file_commands": {
@@ -3894,18 +4132,57 @@ class SSLanguageServer:
             },
         }
         try:
-            os.makedirs(cache_path + ".files", exist_ok=True)
-            for path in paths:
-                digest = entry.file_digests[path]
-                if cached.get(path) == digest:
-                    continue
-                table = _pack_occurrences(entry.file_occurrences[path], disk=True)
-                table["digest"] = digest
-                _write_lsp_index_cache(
-                    _occurrence_cache_path(cache_path, name_by_path[path]), table
+            from sqlite3 import Error, connect
+        except ImportError:
+            return
+
+        try:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            with closing(connect(cache_path, timeout=0.1)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS metadata (id INTEGER PRIMARY KEY, data TEXT)"
                 )
-            _write_lsp_index_cache(cache_path, {"cache": cache_key, "link": payload})
-        except (OSError, ValueError):
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS occurrences "
+                    "(name TEXT PRIMARY KEY, digest TEXT, data BLOB) WITHOUT ROWID"
+                )
+                disk_digests = dict(db.execute("SELECT name, digest FROM occurrences"))
+                for path in paths:
+                    name = name_by_path[path]
+                    digest = entry.file_digests[path]
+                    if cached.get(path) == digest == disk_digests.get(name):
+                        continue
+                    table = _pack_occurrences(entry.file_occurrences[path], disk=True)
+                    table["digest"] = digest
+                    positions = table["positions"]
+                    if isinstance(positions, bytes):
+                        table["positions"] = None
+                    header = json.dumps(
+                        table, ensure_ascii=False, separators=(",", ":")
+                    ).encode("utf-8")
+                    raw = len(header).to_bytes(4, "little") + header
+                    if isinstance(positions, bytes):
+                        raw += positions
+                    db.execute(
+                        "INSERT OR REPLACE INTO occurrences VALUES (?, ?, ?)",
+                        (name, digest, raw),
+                    )
+                db.executemany(
+                    "DELETE FROM occurrences WHERE name = ?",
+                    [(name,) for name in disk_digests.keys() - name_by_path.values()],
+                )
+                db.execute(
+                    "INSERT OR REPLACE INTO metadata VALUES (1, ?)",
+                    (
+                        json.dumps(
+                            {"cache": cache_key, "link": payload},
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ),
+                    ),
+                )
+        except (Error, OSError, ValueError):
             return
         entry.occurrence_cache_path = cache_path
         entry.cached_occurrence_digests = entry.file_digests.copy()
@@ -3913,7 +4190,15 @@ class SSLanguageServer:
     def project_for_directory(self, directory: str) -> ProjectCacheEntry:
         directory = os.path.abspath(directory or ".")
         overlays = self.overlays_for_dir(directory, ".inc")
-        signature = _project_input_signature(directory, overlays)
+        inc_paths = (
+            self.cached_directory_paths(directory, ".inc") if not overlays else None
+        )
+        signature = _project_input_signature(directory, overlays, inc_paths)
+        if inc_paths is not None and any(
+            state == "missing" for _, state, *_ in signature
+        ):
+            self.directory_path_cache.pop((directory, ".inc"), None)
+            signature = _project_input_signature(directory, overlays)
         entry = self.project_cache.get(directory)
         if entry is not None and entry.signature == signature:
             self.report_work_done_progress("Using cached .inc context.", 15)
@@ -3923,36 +4208,102 @@ class SSLanguageServer:
             "Loading .inc context...",
             5,
         )
-        entry = ProjectCacheEntry(
-            signature=signature,
-            project=_silent_stdout_call(_build_project_context, directory, overlays),
+        project = _silent_stdout_call(
+            _build_project_context, directory, overlays, [item[0] for item in signature]
         )
+        if entry is not None:
+            link = self.link_diagnostics_cache.get(directory)
+            if link is not None and link.project_signature == entry.signature:
+                self.reuse_link_index(link, entry.project, project, signature)
+        entry = ProjectCacheEntry(signature=signature, project=project)
         self.project_cache[directory] = entry
         self.report_work_done_progress("Loaded .inc context.", 20)
         return entry
 
+    def cached_directory_paths(self, directory: str, suffix: str) -> list[str] | None:
+        from .path_policy import read_directory
+
+        key = directory, suffix
+        try:
+            stat = os.stat(directory)
+            state = stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns
+            cached = self.directory_path_cache.get(key)
+            if cached is not None and cached[0] == state:
+                return cached[1]
+            _, entries = read_directory(directory)
+        except OSError:
+            self.directory_path_cache.pop(key, None)
+            return None
+        paths = _sorted_dir_paths(directory, {}, suffix, entries)
+        if all(
+            entry.is_file(follow_symlinks=False)
+            for entry in entries
+            if entry.name.lower().endswith(suffix)
+        ):
+            self.directory_path_cache[key] = state, paths
+        else:
+            self.directory_path_cache.pop(key, None)
+        return paths
+
+    def reuse_link_index(self, link, previous, project, signature):
+        if previous.iad is None or project.iad is None:
+            return
+        if previous.source_files.keys() != project.source_files.keys() or any(
+            previous_path != path or previous_text.rstrip("\n") != text.rstrip("\n")
+            for (previous_path, previous_text), (path, text) in zip(
+                previous.source_files.values(),
+                project.source_files.values(),
+                strict=True,
+            )
+        ):
+            return
+        if (
+            previous.definitions != project.definitions
+            or any(
+                previous.inc_iad2_by_path[path].get(field)
+                != project.inc_iad2_by_path[path].get(field)
+                for path in project.inc_iad2_by_path
+                for field in ("replace_uses", "directive_tokens")
+            )
+            or previous.iad["macro_defs"] != project.iad["macro_defs"]
+            or previous.iad["property_list"] != project.iad["property_list"]
+            or previous.iad["commands"] != project.iad["commands"]
+        ):
+            return
+        sources = dict(project.source_files.values())
+        for path, *state in signature:
+            if path in link.file_signatures:
+                link.file_signatures[path] = tuple(state)
+                link.file_digests[path] = _source_digest(sources[path])
+        link.project_signature = signature
+
     def native_lsp_project_for_directory(
         self, directory: str, project_entry: ProjectCacheEntry
-    ) -> tuple[Any, dict[str, Any] | None]:
+    ) -> Any:
         directory = os.path.abspath(directory or ".")
         cached = self.native_lsp_project_cache.get(directory)
         if cached is not None and cached[0] == project_entry.signature:
             self.report_work_done_progress("Using cached Rust scanner context.", 25)
-            return cached[1], cached[2]
+            return cached[1]
         self.report_work_done_progress("Preparing Rust scanner context...", 25)
-        native_config = _native_lsp_project_config(project_entry.project)
-        native_project = _build_native_lsp_project(native_config)
+        native_project = _build_native_lsp_project(
+            _native_lsp_project_config(project_entry.project)
+        )
         self.native_lsp_project_cache[directory] = (
             project_entry.signature,
             native_project,
-            native_config,
         )
         self.report_work_done_progress("Rust scanner context ready.", 30)
-        return native_project, native_config
+        return native_project
 
     def scene_paths(self, directory: str) -> list[str]:
         directory = os.path.abspath(directory or ".")
-        return _sorted_dir_paths(directory, self.overlays_for_dir(directory), ".ss")
+        overlays = self.overlays_for_dir(directory)
+        if not any(path.lower().endswith(".ss") for path in overlays):
+            paths = self.cached_directory_paths(directory, ".ss")
+            if paths is not None:
+                return paths
+        return _sorted_dir_paths(directory, overlays, ".ss")
 
     def analyze_base(
         self, doc: DocumentState, *, project_entry: ProjectCacheEntry | None = None
@@ -4009,7 +4360,7 @@ class SSLanguageServer:
                     if symbol in seen:
                         continue
                     seen.add(symbol)
-                    for item in entry.occurrences[symbol]:
+                    for item in entry.occurrences_for(symbol):
                         path = item.path
                         if path not in buckets:
                             buckets[path] = (
@@ -4053,7 +4404,6 @@ class SSLanguageServer:
         self,
         project_entry: ProjectCacheEntry,
         native_project: Any,
-        native_config: dict[str, Any] | None,
         docs: list[tuple[str, DocumentState]],
         progress: ScanProgressState | None,
     ) -> dict[str, Any]:
@@ -4062,21 +4412,49 @@ class SSLanguageServer:
         worker_count = 1 if self.serial else min(len(docs), _scan_worker_count())
         if worker_count > 1:
             from concurrent.futures.process import BrokenProcessPool
-            from .parallel import parallel_process_completed_map
+            from .parallel import parallel_completed_map
+
+            jobs = [(doc.path, doc.text) for _, doc in docs]
+            if native_project is not None:
+                if self.scan_executor is None:
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    self.scan_executor = ThreadPoolExecutor(
+                        max_workers=min(16, _scan_worker_count() * 2)
+                    )
+                native_results = parallel_completed_map(
+                    lambda job: _native_link_scan_result(native_project, *job),
+                    jobs,
+                    max_workers=min(16, worker_count * 2),
+                    on_result=lambda _job, result: (
+                        self.report_scan_progress(progress)
+                        if result is not None
+                        else None
+                    ),
+                    on_poll=self.raise_if_request_cancelled,
+                    thread_executor=self.scan_executor,
+                )
+                out = {}
+                for (path, doc), result in zip(docs, native_results, strict=True):
+                    if result is None:
+                        self.raise_if_request_cancelled()
+                        result = self.scan_one_document(None, project_entry, doc)
+                        self.report_scan_progress(progress)
+                    out[path] = result
+                return out
 
             project = project_entry.project
             if project.iad is not None:
                 iad = project.iad.copy()
                 del iad["replace_tree"]
                 project = replace(project, iad=iad)
-            jobs = [(doc.path, doc.text) for _, doc in docs]
             try:
-                results = parallel_process_completed_map(
+                results = parallel_completed_map(
                     _link_scan_worker,
                     jobs,
                     max_workers=worker_count,
                     initializer=_init_scan_worker,
-                    initargs=(project, native_config),
+                    initargs=(project,),
                     on_result=lambda _job, _result: self.report_scan_progress(progress),
                     on_poll=self.raise_if_request_cancelled,
                 )
@@ -4100,6 +4478,8 @@ class SSLanguageServer:
     def link_diagnostics_for_directory(
         self, directory: str, *, project_entry: ProjectCacheEntry | None = None
     ) -> DirectoryLinkDiagnosticsEntry:
+        from .path_policy import windows_filename_key
+
         directory = os.path.abspath(directory or ".")
         if project_entry is None:
             project_entry = self.project_for_directory(directory)
@@ -4109,7 +4489,7 @@ class SSLanguageServer:
         entry = self.link_diagnostics_cache.get(directory)
         if entry is None or entry.project_signature != project_entry.signature:
             cached_entry = self.load_persistent_link_diagnostics(
-                directory, project_entry, paths
+                directory, project_entry.signature, paths
             )
             if cached_entry is not None:
                 entry = cached_entry
@@ -4132,9 +4512,8 @@ class SSLanguageServer:
         assert entry is not None
         removed_paths = entry.file_has_diagnostics.keys() - set(paths)
         inc_changed = rebuild_all or any(
-            entry.file_signatures.get(path)
-            != self.path_source_signature(path, canonical=True)
-            for path in inc_paths
+            entry.file_signatures.get(path) != tuple(state)
+            for path, *state in project_entry.signature
         )
         if inc_changed:
             dirty_paths = list(paths)
@@ -4158,6 +4537,8 @@ class SSLanguageServer:
                 file_has_diagnostics=entry.file_has_diagnostics.copy(),
                 file_occurrences=entry.file_occurrences.copy(),
                 file_unmapped_bindings=entry.file_unmapped_bindings.copy(),
+                cached_source_texts={},
+                cached_cursor_symbols={},
             )
         for path in removed_paths:
             entry.file_signatures.pop(path, None)
@@ -4166,9 +4547,7 @@ class SSLanguageServer:
             entry.file_has_diagnostics.pop(path, None)
             entry.file_occurrences.pop(path, None)
             entry.file_unmapped_bindings.pop(path, None)
-        native_project, native_config = self.native_lsp_project_for_directory(
-            directory, project_entry
-        )
+        native_project = self.native_lsp_project_for_directory(directory, project_entry)
         progress = self.begin_scan_progress(len(dirty_paths))
         try:
             scan_docs: list[tuple[str, DocumentState]] = []
@@ -4193,7 +4572,6 @@ class SSLanguageServer:
             scan_results = self.scan_documents(
                 project_entry,
                 native_project,
-                native_config,
                 scan_docs,
                 progress,
             )
@@ -4217,6 +4595,8 @@ class SSLanguageServer:
         diagnostics: dict[str, list[SourceDiagnostic]] = {}
         command_names = project_entry.project.link_command_names
         if command_names and not any(entry.file_has_diagnostics.values()):
+            from .linker import command_link_errors
+
             symbols = list(command_names)
             defined_ids = []
             duplicates = []
@@ -4268,7 +4648,9 @@ class SSLanguageServer:
         directory = os.path.abspath(os.path.dirname(doc.path) or ".")
         if project_entry is None:
             project_entry = self.project_for_directory(directory)
-        base = self.analyze_base(doc, project_entry=project_entry)
+        base = self.native_scene_analysis(doc, project_entry=project_entry)
+        if base is None:
+            base = self.analyze_base(doc, project_entry=project_entry)
         if (
             not doc.path.lower().endswith(".ss")
             or not base.project.link_command_names
@@ -4305,9 +4687,59 @@ class SSLanguageServer:
             for d in result.diagnostics
         ]
 
+    def restored_link_entry(
+        self, doc: DocumentState, *, load: bool = False
+    ) -> DirectoryLinkDiagnosticsEntry | None:
+        if not doc.path.lower().endswith(".ss") or doc.overlay_active:
+            return None
+        directory = os.path.dirname(doc.path) or "."
+        if directory in self.project_cache or self.overlays_for_dir(directory):
+            return None
+        entry = self.link_diagnostics_cache.get(directory)
+        if entry is None and not load:
+            return None
+        with _defer_index_gc():
+            inc_paths = self.cached_directory_paths(directory, ".inc")
+            signature = _project_input_signature(directory, {}, inc_paths)
+            paths = [item[0] for item in signature] + self.scene_paths(directory)
+            if entry is None:
+                entry = self.load_persistent_link_diagnostics(
+                    directory, signature, paths, document=doc.path
+                )
+                if entry is None:
+                    return None
+                self.link_diagnostics_cache[directory] = entry
+            elif (
+                entry.project_signature != signature
+                or entry.file_signatures.keys() != set(paths)
+                or any(
+                    entry.file_signatures[path]
+                    != self.path_source_signature(path, canonical=True)
+                    for path in paths
+                )
+            ):
+                return None
+        return entry
+
+    def restore_document_diagnostics(
+        self, doc: DocumentState
+    ) -> list[dict[str, Any]] | None:
+        entry = self.restored_link_entry(doc, load=True)
+        if entry is None:
+            return None
+        current = entry.cached_diagnostics.get(doc.path)
+        if current is None:
+            return None
+        return [
+            diagnostic_to_lsp(doc.text, item, self.position_encoding)
+            for item in chain(current, entry.diagnostics_for_path(doc.path))
+        ]
+
     def document_diagnostic_report(self, doc: DocumentState) -> dict[str, Any]:
-        result = self.analyze(doc)
-        return {"kind": "full", "items": self.lsp_diagnostics_for_result(result)}
+        items = self.restore_document_diagnostics(doc)
+        if items is None:
+            items = self.lsp_diagnostics_for_result(self.analyze(doc))
+        return {"kind": "full", "items": items}
 
     def publish_diagnostics(
         self,
@@ -4319,19 +4751,26 @@ class SSLanguageServer:
     ) -> None:
         if self.pull_diagnostics_enabled or not doc.opened:
             return
-        result = self.analyze(
-            doc,
-            refresh_link=refresh_link,
-            project_entry=project_entry,
-            get_link_entry=get_link_entry,
+        items = (
+            self.restore_document_diagnostics(doc)
+            if refresh_link and project_entry is None
+            else None
         )
+        if items is None:
+            result = self.analyze(
+                doc,
+                refresh_link=refresh_link,
+                project_entry=project_entry,
+                get_link_entry=get_link_entry,
+            )
+            items = self.lsp_diagnostics_for_result(result)
         self.write_message(
             {
                 "jsonrpc": "2.0",
                 "method": "textDocument/publishDiagnostics",
                 "params": {
                     "uri": doc.uri,
-                    "diagnostics": self.lsp_diagnostics_for_result(result),
+                    "diagnostics": items,
                 },
             }
         )
@@ -4343,6 +4782,8 @@ class SSLanguageServer:
         clear_base: bool = False,
         refresh_link: bool = True,
     ) -> None:
+        from .path_policy import same_read_path
+
         directory = os.path.abspath(directory or ".")
         docs = [
             doc
@@ -4376,9 +4817,11 @@ class SSLanguageServer:
             )
 
     def command_implementation_locations(
-        self, directory: str, symbol_id: str
+        self, directory: str, symbol_id: str, project_entry: ProjectCacheEntry
     ) -> list[dict[str, Any]]:
-        entry = self.link_diagnostics_for_directory(directory)
+        entry = self.link_diagnostics_for_directory(
+            directory, project_entry=project_entry
+        )
         locations: list[dict[str, Any]] = []
         seen: set[tuple[str, int, int, int]] = set()
         sources = entry.command_sources.get(symbol_id, {})
@@ -4395,9 +4838,16 @@ class SSLanguageServer:
                 )
         return locations
 
-    def native_scene_analysis(self, doc: DocumentState) -> AnalysisResult | None:
+    def native_scene_analysis(
+        self, doc: DocumentState, *, project_entry: ProjectCacheEntry | None = None
+    ) -> AnalysisResult | None:
+        from .native_ops import is_native_available
+
+        if not is_native_available() or not doc.path.lower().endswith(".ss"):
+            return None
         directory = os.path.abspath(os.path.dirname(doc.path) or ".")
-        project_entry = self.project_for_directory(directory)
+        if project_entry is None:
+            project_entry = self.project_for_directory(directory)
         signature = (
             doc.path,
             project_entry.signature,
@@ -4405,9 +4855,7 @@ class SSLanguageServer:
         )
         if doc.native_analysis_signature == signature:
             return doc.native_analysis
-        native_project, _native_config = self.native_lsp_project_for_directory(
-            directory, project_entry
-        )
+        native_project = self.native_lsp_project_for_directory(directory, project_entry)
         self.report_work_done_progress("Loading current-file symbols with Rust...", 50)
         result = _native_scene_analysis_result(
             native_project,
@@ -4860,6 +5308,8 @@ class SSLanguageServer:
         self.respond(msg_id, result=hover)
 
     def read_save_snapshot(self, verify: bool) -> ReadSaveSnapshot:
+        from .common import content_digest, read_bytes
+
         state = _file_state(self.read_sav)
         cached = self.read_sav_cache
         if (
@@ -4875,6 +5325,8 @@ class SSLanguageServer:
         if cached is not None and blob == cached.blob:
             cached.state = state
             return cached
+        from . import sav
+
         snapshot = ReadSaveSnapshot(
             state, blob, content_digest(blob), sav.parse_read_sav(blob)
         )
@@ -4891,6 +5343,7 @@ class SSLanguageServer:
         known_save: str | None = None,
         verify_save: bool = False,
     ) -> dict[str, Any]:
+
         scene = ascii_lower(os.path.splitext(os.path.basename(doc.path))[0])
         report = {
             "uri": doc.uri,
@@ -4924,6 +5377,8 @@ class SSLanguageServer:
             report["status"] = "analysisError"
             return report
         report["flagCount"] = len(flag_ranges)
+        from . import sav
+
         status, flags = sav.match_read_flags(info, scene, len(flag_ranges))
         report["status"] = status
         if flags is not None:
@@ -4934,6 +5389,8 @@ class SSLanguageServer:
         report["readCount"] = read_count
         report["unreadCount"] = len(flags) - read_count
         if analysis.read_flag_mapping_id is None:
+            from uuid import uuid4
+
             analysis.read_flag_mapping_id = uuid4().hex
         report["mappingId"] = analysis.read_flag_mapping_id
         report["saveRevision"] = snapshot.revision
@@ -4944,7 +5401,9 @@ class SSLanguageServer:
             return report
         if known_mapping == analysis.read_flag_mapping_id:
             if known_save != snapshot.revision:
-                report["states"] = base64.b64encode(flags).decode("ascii")
+                from base64 import b64encode
+
+                report["states"] = b64encode(flags).decode("ascii")
             return report
         source_lines = _split_lines_cached(doc.text)
         columns_by_line: dict[int, list[int]] = {}
@@ -5008,6 +5467,8 @@ class SSLanguageServer:
     def handle_set_read_flags(
         self, msg_id: Any, params: dict[str, Any], *, batch: bool
     ) -> None:
+        from .common import content_digest, open_atomic_output
+
         uri = self.text_document_uri_from_params(msg_id, params)
         if uri is None:
             return
@@ -5045,6 +5506,8 @@ class SSLanguageServer:
                 assert snapshot is not None
                 scene = report["scene"]
                 try:
+                    from . import sav
+
                     updated, read_delta = sav.set_read_flags(
                         snapshot.blob, snapshot.info, scene, set(indices), read
                     )
@@ -5084,7 +5547,11 @@ class SSLanguageServer:
             return
         line, character = position
         self.report_work_done_progress("Analyzing symbol at cursor...", 20)
-        result = self.analyze_symbols(doc, (line, character))
+        directory = os.path.dirname(doc.path) or "."
+        project_entry = self.project_for_directory(directory)
+        result = self.analyze_symbols(
+            doc, (line, character), project_entry=project_entry
+        )
         occurrence = occurrence_at_position(
             result, line, character, self.position_encoding
         )
@@ -5096,7 +5563,7 @@ class SSLanguageServer:
                 "Searching workspace command definitions...", 75
             )
             defs = self.command_implementation_locations(
-                os.path.dirname(doc.path) or ".", occurrence.symbol_id
+                directory, occurrence.symbol_id, project_entry
             )
             if defs:
                 self.report_work_done_progress("Definition ready.", 95)
@@ -5154,32 +5621,67 @@ class SSLanguageServer:
         line, character = position
         self.report_work_done_progress("Analyzing symbol at cursor...", 20)
         directory = os.path.dirname(doc.path) or "."
-        project_entry = self.project_for_directory(directory)
-        result = self.analyze_symbols(
-            doc, (line, character), project_entry=project_entry
+        text_for_path = self.text_for_path
+        entry = self.restored_link_entry(doc)
+        cached = (
+            entry.cached_cursor_symbols.get(doc.path) if entry is not None else None
         )
-        occurrence = occurrence_at_position(
-            result,
-            line,
-            character,
-            self.position_encoding,
-        )
-        if occurrence is None:
-            self.respond(msg_id, result=[])
-            return
-        self.report_work_done_progress("Loading workspace references...", 75)
-        entry = self.link_diagnostics_for_directory(
-            directory, project_entry=project_entry
-        )
-        refs = entry.occurrences.get(occurrence.symbol_id, [])
-        if not include_declaration:
-            refs = [item for item in refs if not item.definition]
+        if cached is not None:
+            assert entry is not None
+            column = _lsp_character_to_char(
+                _line_text_at(doc.text, line), character, self.position_encoding
+            )
+            symbol = None
+            for item_line, start, end, item_symbol in cached:
+                if item_line != line:
+                    continue
+                if start <= column < end:
+                    symbol = item_symbol
+                    break
+                if column == end and end > start:
+                    symbol = item_symbol
+            if symbol is None:
+                self.respond(msg_id, result=[])
+                return
+
+            def text_for_path(path):
+                text = entry.cached_source_texts.get(path)
+                return self.text_for_path(path) if text is None else text
+        else:
+            project_entry = self.project_for_directory(directory)
+            result = self.analyze_symbols(
+                doc, (line, character), project_entry=project_entry
+            )
+            occurrence = occurrence_at_position(
+                result, line, character, self.position_encoding
+            )
+            if occurrence is None:
+                self.respond(msg_id, result=[])
+                return
+            symbol = occurrence.symbol_id
+            self.report_work_done_progress("Loading workspace references...", 75)
+            entry = self.link_diagnostics_for_directory(
+                directory, project_entry=project_entry
+            )
+        key = symbol, self.position_encoding, include_declaration
+        ranges = entry.reference_ranges.get(key)
+        if ranges is None:
+            refs = entry.occurrences_for(symbol)
+            if not include_declaration:
+                refs = [item for item in refs if not item.definition]
+            ranges = _occurrence_ranges(refs, self.position_encoding, text_for_path)
+            entry.reference_ranges[key] = ranges
+            if len(entry.reference_ranges) > 16:
+                entry.reference_ranges.popitem(last=False)
+        else:
+            entry.reference_ranges.move_to_end(key)
+        uris = {
+            path: self.uri_for_path(path, canonical=True)
+            for path in dict.fromkeys(path for path, _ in ranges)
+        }
         self.report_work_done_progress("References ready.", 95)
         self.respond(
-            msg_id,
-            result=_occurrence_locations(
-                refs, self.position_encoding, self.text_for_path, self.uri_for_path
-            ),
+            msg_id, result=[{"uri": uris[path], "range": span} for path, span in ranges]
         )
 
     def handle_prepare_rename(self, msg_id: Any, params: dict[str, Any]) -> None:
@@ -5266,7 +5768,7 @@ class SSLanguageServer:
         self.report_work_done_progress("Loading rename locations...", 75)
         directory = os.path.abspath(os.path.dirname(doc.path))
         entry = self.link_diagnostics_for_directory(directory)
-        matches = entry.occurrences.get(occurrence.symbol_id, [])
+        matches = entry.occurrences_for(occurrence.symbol_id)
         error = self.validate_rename(directory, entry, occurrence, new_name, matches)
         if error:
             self.respond(
@@ -5275,11 +5777,12 @@ class SSLanguageServer:
             return
         self.report_work_done_progress("Building workspace edit...", 85)
         changes: dict[str, list[dict[str, Any]]] = {}
-        for location in _occurrence_locations(
-            matches, self.position_encoding, self.text_for_path, self.uri_for_path
+        uri_for_path = cache(self.uri_for_path)
+        for path, span in _occurrence_ranges(
+            matches, self.position_encoding, self.text_for_path
         ):
-            changes.setdefault(location["uri"], []).append(
-                {"range": location["range"], "newText": new_name}
+            changes.setdefault(uri_for_path(path), []).append(
+                {"range": span, "newText": new_name}
             )
         workspace_edit: dict[str, Any] = {"changes": changes}
         workspace = _dict_member(self.client_capabilities, "workspace")
@@ -5353,6 +5856,9 @@ class SSLanguageServer:
         new_name: str,
         matches: list[SymbolOccurrence],
     ) -> str | None:
+        from .BS import copy_ia_data
+        from .CA import CharacterAnalizer
+
         project = self.project_for_directory(directory).project
         paths = _sorted_dir_paths(
             directory, self.overlays_for_dir(directory), ".inc"
@@ -5374,7 +5880,11 @@ class SSLanguageServer:
                 "The replacement name is invalid or its declaration cannot be located."
             )
         positions = {_occurrence_position(item) for item in matches}
-        before = [item for items in entry.occurrences.values() for item in items]
+        before = [
+            item
+            for symbol in entry.occurrence_sources
+            for item in entry.occurrences_for(symbol)
+        ]
         if any(
             _occurrence_position(item) in positions
             and item.symbol_id != occurrence.symbol_id
@@ -5499,8 +6009,9 @@ class SSLanguageServer:
                 if expected_declarations != list(new_declarations):
                     return "The replacement name changes compiled declarations."
         project_entry = ProjectCacheEntry(entry.project_signature, project_after)
-        native_config = _native_lsp_project_config(project_after)
-        native_project = _build_native_lsp_project(native_config)
+        native_project = _build_native_lsp_project(
+            _native_lsp_project_config(project_after)
+        )
         scan_paths = paths if inc_changed else list(edits)
         docs = [
             (path, DocumentState(path_to_uri(path), path, texts[path]))
@@ -5509,9 +6020,7 @@ class SSLanguageServer:
         self.report_work_done_progress(
             "Checking renamed source with the compiler...", 80
         )
-        results = self.scan_documents(
-            project_entry, native_project, native_config, docs, None
-        )
+        results = self.scan_documents(project_entry, native_project, docs, None)
         if any(result[0] for result in results.values()):
             return "The replacement name causes a compiler error."
         self.raise_if_request_cancelled()
@@ -5578,7 +6087,7 @@ class SSLanguageServer:
         if len(new_ids) != 1:
             return "The replacement name does not preserve the symbol declaration."
         new_id = next(iter(new_ids))
-        if new_id != occurrence.symbol_id and new_id in entry.occurrences:
+        if new_id != occurrence.symbol_id and new_id in entry.occurrence_sources:
             return "The replacement name collides with an existing symbol."
         expected = set()
         for index, item in enumerate(before):
@@ -5640,20 +6149,20 @@ class SSLanguageServer:
             self.report_work_done_progress("Checking workspace macro usage...", 80)
             entry = self.link_diagnostics_for_directory(directory)
             for symbol in global_macros:
-                occurrences = entry.occurrences.get(symbol)
+                occurrences = entry.occurrences_for(symbol)
                 if occurrences and all(item.definition for item in occurrences):
                     unused_macro_symbol_ids.add(symbol)
+        key = self.position_encoding, frozenset(unused_macro_symbol_ids)
+        cached = result.semantic_tokens
+        if cached is None or cached[:2] != key:
+            tokens = semantic_tokens_for_result(
+                result,
+                unused_macro_symbol_ids=unused_macro_symbol_ids,
+                position_encoding=self.position_encoding,
+            )
+            cached = result.semantic_tokens = (*key, tokens)
         self.report_work_done_progress("Publishing semantic highlighting...", 95)
-        self.respond(
-            msg_id,
-            result={
-                "data": semantic_tokens_for_result(
-                    result,
-                    unused_macro_symbol_ids=unused_macro_symbol_ids,
-                    position_encoding=self.position_encoding,
-                )
-            },
-        )
+        self.respond(msg_id, result={"data": cached[2]})
 
     def handle_document_symbol(self, msg_id: Any, params: dict[str, Any]) -> None:
         uri = self.text_document_uri_from_params(msg_id, params)
@@ -5854,6 +6363,11 @@ class SSLanguageServer:
             "siglus/setReadFlags",
         }
         if method in methods_with_object_params:
+            if not self.profile_loaded:
+                from . import const as C
+
+                C.set_profile(self.const_profile)
+                self.profile_loaded = True
             params = self.coerce_params_object(msg_id, has_id, raw_params)
             if params is None:
                 return
@@ -5969,40 +6483,46 @@ class SSLanguageServer:
             try:
                 try:
                     self.handle_message(message)
-                except SystemExit as exc:
-                    raise exc
-                except FilenameCaseCollisionError as exc:
-                    self.log_stderr(str(exc))
-                    if "id" in message:
-                        self.respond(
-                            message["id"],
-                            error={"code": JSONRPC_INVALID_PARAMS, "message": str(exc)},
-                        )
-                    else:
-                        self.write_message(
-                            {
-                                "jsonrpc": "2.0",
-                                "method": "window/showMessage",
-                                "params": {"type": 1, "message": str(exc)},
-                            }
-                        )
                 except Exception as exc:
-                    self.log_stderr(traceback.format_exc())
-                    msg_id = message.get("id")
-                    if msg_id is not None:
-                        self.respond(
-                            msg_id,
-                            error={
-                                "code": JSONRPC_INTERNAL_ERROR,
-                                "message": f"Internal error: {exc}",
-                            },
-                        )
+                    from .path_policy import FilenameCaseCollisionError
+
+                    if isinstance(exc, FilenameCaseCollisionError):
+                        self.log_stderr(str(exc))
+                        if "id" in message:
+                            self.respond(
+                                message["id"],
+                                error={
+                                    "code": JSONRPC_INVALID_PARAMS,
+                                    "message": str(exc),
+                                },
+                            )
+                        else:
+                            self.write_message(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "method": "window/showMessage",
+                                    "params": {"type": 1, "message": str(exc)},
+                                }
+                            )
+                    else:
+                        import traceback
+
+                        self.log_stderr(traceback.format_exc())
+                        msg_id = message.get("id")
+                        if msg_id is not None:
+                            self.respond(
+                                msg_id,
+                                error={
+                                    "code": JSONRPC_INTERNAL_ERROR,
+                                    "message": f"Internal error: {exc}",
+                                },
+                            )
             finally:
                 self.finish_message_request(message)
         return 0
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list[str], *, const_profile: int | None = None) -> int:
     argv = list(argv)
     argv, positional_args = split_end_of_options(argv)
     serial = False
@@ -6031,5 +6551,11 @@ def main(argv: list[str]) -> int:
     if positional_args:
         sys.stderr.write(f"Unknown argument: {positional_args[0]}\n")
         return 2
-    server = SSLanguageServer(serial=serial, read_sav=read_sav)
-    return server.run()
+    server = SSLanguageServer(
+        serial=serial, read_sav=read_sav, const_profile=const_profile
+    )
+    try:
+        return server.run()
+    finally:
+        if server.scan_executor is not None:
+            server.scan_executor.shutdown(wait=False, cancel_futures=True)

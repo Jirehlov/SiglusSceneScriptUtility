@@ -381,6 +381,14 @@ def main():
         sys.stderr.write(
             f"{_prog()}: warning: --string-xor-multiplier has no effect for this operation\n"
         )
+    if mode == "-lsp":
+        from . import lsp as lsp_server
+
+        _runtime._INITIAL_CONST_PROFILE = const_profile
+        try:
+            return lsp_server.main(argv[1:], const_profile=const_profile)
+        finally:
+            _runtime._INITIAL_CONST_PROFILE = None
     _runtime._INITIAL_CONST_PROFILE = const_profile
     try:
         from . import const as C
@@ -402,10 +410,6 @@ def main():
                 f"{_prog()}: error: --tmp cannot be used with --const-profile\n"
             )
             return 2
-    if mode == "-lsp":
-        from . import lsp as lsp_server
-
-        return lsp_server.main(argv[1:])
     module_name = MODE_MODULES.get(mode)
     if module_name is not None:
         return _run_mode(module_name, argv[1:], const_profile=const_profile)

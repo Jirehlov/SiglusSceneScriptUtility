@@ -12,7 +12,7 @@ use super::pack::{IncPropertyPack, PackHeaderLayout, PackInput, build_pack_bytes
 use super::sa::SyntaxAnalyzer;
 use super::scene_dat::{MsvcRand, SceneDatInput, ScnHeaderLayout, build_scn_dat, checked_i32};
 use super::source_angou::encrypt_source;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
@@ -59,6 +59,25 @@ struct SceneTask<'a> {
     display_name: &'a str,
     status_display_name: &'a str,
     path: PathBuf,
+}
+
+enum CompileJob<'a> {
+    Scene(&'a SceneTask<'a>),
+    EmbedSource(usize),
+}
+
+enum CompileJobResult<'a> {
+    Scene {
+        task: &'a SceneTask<'a>,
+        warnings: Vec<String>,
+        result: Result<Box<FinalizedScene>, String>,
+        compression: Option<(Instant, Instant)>,
+    },
+    EmbeddedSource {
+        index: usize,
+        result: Result<Vec<u8>, String>,
+        duration: (Instant, Instant),
+    },
 }
 
 struct PreparedScene {
@@ -109,10 +128,7 @@ impl SceneBytes {
 }
 
 struct FinalizedScene {
-    stem: String,
-    bytes: SceneBytes,
-    command_labels: Vec<(i32, i32)>,
-    read_flag_count: usize,
+    data: SceneData,
     source_stats: SourceStats,
     scene_macro_counts: MacroStats,
     used_global_macros: HashSet<String>,
@@ -825,6 +841,7 @@ fn visit_statement_stats(
                     .strings
                     .get(*string_index)
                     .filter(|value| !value.is_empty())
+                    && !stats.unique_speakers.contains(name.as_str())
                 {
                     stats.unique_speakers.insert(name.clone());
                 }
@@ -844,6 +861,7 @@ fn visit_expression_stats(
 ) {
     let mut pending = vec![(root, 0usize)];
     let mut max_depth = 0usize;
+    let mut named_args = 0;
     while let Some((node, depth)) = pending.pop() {
         match &node.payload {
             AstPayload::Assign { operator, .. } => {
@@ -867,7 +885,7 @@ fn visit_expression_stats(
                 inc_operator_counter::<false>(&mut stats.binary_op_kinds, codes, *operator, false);
             }
             AstPayload::Goto { target, args, .. } => {
-                inc_counter(&mut stats.expressions, "named_args", args.named_count);
+                named_args += args.named_count;
                 if target.atom_type == codes.la.z_label {
                     z_refs.push(target.opt);
                 } else if target.atom_type == codes.la.label {
@@ -878,13 +896,10 @@ fn visit_expression_stats(
                 label_refs.push(atom.opt);
             }
             AstPayload::ElementExpression { elements, .. } => {
-                for element in elements {
-                    inc_counter(
-                        &mut stats.expressions,
-                        "named_args",
-                        element.args.named_count,
-                    );
-                }
+                named_args += elements
+                    .iter()
+                    .map(|item| item.args.named_count)
+                    .sum::<usize>();
             }
             _ => {}
         }
@@ -916,6 +931,7 @@ fn visit_expression_stats(
                 .visit_children(|child| pending.push((child, child_depth)));
         }
     }
+    stats.expressions.insert("named_args", named_args);
     max_counter(&mut stats.expressions, "max_depth", max_depth);
 }
 
@@ -1165,6 +1181,15 @@ fn build_original_source_chunks(
             chunks[index] = encrypt_source(raw, name, &config.constants.source_angou)?;
         }
     }
+    let result = finish_original_source_chunks(config, chunks)?;
+    record_stage_time(stage_times, "OS", start);
+    Ok(result)
+}
+
+fn finish_original_source_chunks(
+    config: &CompileConfig,
+    mut chunks: Vec<Vec<u8>>,
+) -> Result<(i32, Vec<Vec<u8>>), String> {
     let mut sizes = Vec::with_capacity(chunks.len() * 4);
     for chunk in &chunks {
         let size = u32::try_from(chunk.len()).map_err(|_| "original source chunk is too large")?;
@@ -1173,7 +1198,6 @@ fn build_original_source_chunks(
     let header = encrypt_source(&sizes, "__DummyName__", &config.constants.source_angou)?;
     let header_size = checked_i32("original_source_header_size", header.len())?;
     chunks.insert(0, header);
-    record_stage_time(stage_times, "OS", start);
     Ok((header_size, chunks))
 }
 
@@ -1298,7 +1322,7 @@ fn prepare_scene<const FULL_STATS: bool>(
         log_stage(log, "SA", display_name)?;
     }
     let stage_start = Instant::now();
-    let mut syntax = SyntaxAnalyzer::new(&lex, &lex.unknown_list, &ia_data.codes);
+    let mut syntax = SyntaxAnalyzer::new(&lex, &lex.unknown_list, &base_ia.codes);
     let syntax_result = syntax.analyze(&mut ia_data);
     for (atom, message) in &syntax.warnings {
         let warning = format!("warning: {}", scene_error(message, display_name, atom.line));
@@ -1445,14 +1469,17 @@ fn finalize_scene<const FULL_STATS: bool>(
             .extend(prepared.scene.str_list);
     }
     Ok(FinalizedScene {
-        stem: prepared.stem,
-        bytes: SceneBytes::Dat(if config.options.check {
-            Vec::new()
-        } else {
-            dat
-        }),
-        command_labels: prepared.scene.cmd_label_list,
-        read_flag_count: prepared.scene.read_flag_list.len(),
+        data: SceneData {
+            stem: prepared.stem,
+            bytes: SceneBytes::Dat(if config.options.check {
+                Vec::new()
+            } else {
+                dat
+            }),
+            command_labels: prepared.scene.cmd_label_list,
+            read_flag_count: prepared.scene.read_flag_list.len(),
+            compiled: true,
+        },
         source_stats: prepared.source_stats,
         scene_macro_counts: prepared.scene_macro_counts,
         used_global_macros: prepared.used_global_macros,
@@ -1468,14 +1495,14 @@ fn pack_scene_data(dat: &[u8], code: &[u8]) -> Result<Vec<u8>, String> {
 fn link_compiled_scenes<'a, const FULL_STATS: bool>(
     config: &CompileConfig,
     workers: usize,
-    compiled: &mut Vec<(&'a str, FinalizedScene)>,
+    mut visit: impl FnMut(&'a str, FinalizedScene) + Send,
     produce: impl FnOnce(
         &mut dyn FnMut(&'a str, FinalizedScene) -> Result<(), String>,
     ) -> Result<(), String>,
 ) -> Result<Option<f64>, String> {
     if workers == 0 {
         produce(&mut |key, scene| {
-            compiled.push((key, scene));
+            visit(key, scene);
             Ok(())
         })?;
         return Ok(None);
@@ -1490,7 +1517,10 @@ fn link_compiled_scenes<'a, const FULL_STATS: bool>(
                 || (),
                 |(), (key, mut scene)| {
                     let started = Instant::now();
-                    scene.bytes = scene.bytes.pack::<FULL_STATS>(config, &scene.stem)?;
+                    scene.data.bytes = scene
+                        .data
+                        .bytes
+                        .pack::<FULL_STATS>(config, &scene.data.stem)?;
                     Ok::<_, String>((key, scene, started, Instant::now()))
                 },
                 |result| {
@@ -1499,7 +1529,7 @@ fn link_compiled_scenes<'a, const FULL_STATS: bool>(
                         Some((first, last)) => (first.min(started), last.max(finished)),
                         None => (started, finished),
                     });
-                    compiled.push((key, scene));
+                    visit(key, scene);
                     Ok(())
                 },
             )?;
@@ -1594,27 +1624,62 @@ fn compile_project_inner<const FULL_STATS: bool>(
             path: source_path(input_dir, name),
         })
         .collect::<Vec<_>>();
-    let mut compiled = Vec::new();
+    let mut compiled = HashMap::with_capacity(compile_targets.len());
+    let mut aggregate_source_stats = SourceStats::default();
+    let mut aggregate_scene_macro_counts = if FULL_STATS {
+        empty_macro_stats()
+    } else {
+        MacroStats::default()
+    };
+    let mut used_global_macros = HashSet::new();
+    let visit = |key, scene: FinalizedScene| {
+        if FULL_STATS {
+            merge_source_stats(&mut aggregate_source_stats, scene.source_stats);
+            merge_macro_stats(&mut aggregate_scene_macro_counts, &scene.scene_macro_counts);
+            used_global_macros.extend(scene.used_global_macros);
+        }
+        compiled.insert(key, scene.data);
+    };
+    let mut packed_sources = None;
     let mut shuffle_seeds = Vec::new();
     let code = config.constants.easy_angou_code.as_slice();
     let prepack = use_lzss && link_workers > 1 && compile_targets.len() > 1;
     let concurrent_lzss_elapsed = if compile_workers > 1 && compile_targets.len() > 1 {
         let stage_start = Instant::now();
-        let mut compile_tasks = tasks
+        let combine_workers =
+            prepack && compile_workers == link_workers && config.options.max_workers.is_none();
+        let sources = &config.context.original_sources;
+        let mut jobs = tasks
             .iter()
             .filter(|task| compile_targets.contains(&task.key))
+            .map(CompileJob::Scene)
             .collect::<Vec<_>>();
-        compile_tasks.sort_by_cached_key(|task| {
-            std::cmp::Reverse(
-                config
+        let total = jobs.len();
+        if combine_workers && sources.iter().any(|(_, _, packed)| !packed) {
+            let mut chunks = vec![Vec::new(); sources.len()];
+            for (index, (_, data, packed)) in sources.iter().enumerate() {
+                if *packed {
+                    chunks[index] = data.clone();
+                } else {
+                    jobs.push(CompileJob::EmbedSource(index));
+                }
+            }
+            stdout.push_line(format!(
+                "[PARALLEL] Encrypting {} source files during compilation...",
+                jobs.len() - total
+            ))?;
+            packed_sources = Some(chunks);
+        }
+        jobs.sort_by_cached_key(|job| {
+            std::cmp::Reverse(match job {
+                CompileJob::Scene(task) => config
                     .context
                     .source_texts
                     .get(task.name)
-                    .map_or(0, String::len),
-            )
+                    .map_or(0, |text| text.len().saturating_mul(3)),
+                CompileJob::EmbedSource(index) => sources[*index].1.len(),
+            })
         });
-        let combine_workers =
-            prepack && compile_workers == link_workers && config.options.max_workers.is_none();
         let workers = if combine_workers {
             compile_workers + link_workers
         } else {
@@ -1628,147 +1693,157 @@ fn compile_project_inner<const FULL_STATS: bool>(
             };
         stdout.push_line(format!(
             "[PARALLEL] Compiling {} files with {} workers...",
-            compile_tasks.len(),
-            workers
+            total, workers
         ))?;
-        let total = compile_tasks.len();
         let mut completed_count = 0usize;
         let mut compression_window: Option<(Instant, Instant)> = None;
-        let pipeline_elapsed = link_compiled_scenes::<FULL_STATS>(
-            config,
-            concurrent_link_workers,
-            &mut compiled,
-            |emit| {
+        let mut source_window: Option<(Instant, Instant)> = None;
+        let pipeline_elapsed =
+            link_compiled_scenes::<FULL_STATS>(config, concurrent_link_workers, visit, |emit| {
                 parallel_visit_unordered_with_state(
-                    compile_tasks,
+                    jobs,
                     workers,
                     || MsvcRand::new(1),
-                    |worker_rand, task| {
-                        let key = task.key.as_str();
-                        let status = task.status_display_name;
-                        let mut warnings = Vec::new();
-                        let result = match prepare_scene::<FULL_STATS>(
-                            config,
-                            task,
-                            &base_ia,
-                            None,
-                            None,
-                            &mut warnings,
-                        ) {
-                            Ok(scene) => finalize_scene::<FULL_STATS>(config, scene, worker_rand)
-                                .and_then(|mut scene| {
-                                    let compression = if combine_workers {
-                                        let start = Instant::now();
-                                        scene.bytes =
-                                            scene.bytes.pack::<FULL_STATS>(config, &scene.stem)?;
-                                        Some((start, Instant::now()))
-                                    } else {
-                                        None
-                                    };
-                                    Ok((scene, compression))
-                                }),
-                            Err(message) => Err(message),
-                        };
-                        (key, status, warnings, result)
-                    },
-                    |(key, status, warnings, result)| {
-                        for warning in warnings {
-                            stdout.push_warning(&warning)?;
-                        }
-                        completed_count += 1;
-                        match result {
-                            Ok((scene, compression)) => {
-                                if let Some((start, end)) = compression {
-                                    compression_window = Some(match compression_window {
-                                        Some((first, last)) => (first.min(start), last.max(end)),
-                                        None => (start, end),
-                                    });
+                    |worker_rand, job| match job {
+                        CompileJob::Scene(task) => {
+                            let mut warnings = Vec::new();
+                            let mut compression = None;
+                            let result = prepare_scene::<FULL_STATS>(
+                                config,
+                                task,
+                                &base_ia,
+                                None,
+                                None,
+                                &mut warnings,
+                            )
+                            .and_then(|scene| {
+                                finalize_scene::<FULL_STATS>(config, scene, worker_rand)
+                            })
+                            .and_then(|mut scene| {
+                                if combine_workers {
+                                    let started = Instant::now();
+                                    scene.data.bytes = scene
+                                        .data
+                                        .bytes
+                                        .pack::<FULL_STATS>(config, &scene.data.stem)?;
+                                    compression = Some((started, Instant::now()));
                                 }
-                                stdout.push_line(format!(
-                                    "  [{}/{}] OK: {}",
-                                    completed_count, total, status
-                                ))?;
-                                emit(key, scene)
+                                Ok(Box::new(scene))
+                            });
+                            CompileJobResult::Scene {
+                                task,
+                                warnings,
+                                result,
+                                compression,
                             }
-                            Err(message) => {
-                                stdout.push_line(format!(
-                                    "  [{}/{}] FAIL: {}",
-                                    completed_count, total, status
-                                ))?;
-                                stdout.push_line(format!("  ERROR in {status}: {message}"))?;
-                                Err(message)
+                        }
+                        CompileJob::EmbedSource(index) => {
+                            let (name, raw, _) = &sources[index];
+                            let started = Instant::now();
+                            let result = encrypt_source(raw, name, &config.constants.source_angou);
+                            CompileJobResult::EmbeddedSource {
+                                index,
+                                result,
+                                duration: (started, Instant::now()),
                             }
+                        }
+                    },
+                    |result| match result {
+                        CompileJobResult::Scene {
+                            task,
+                            warnings,
+                            result,
+                            compression,
+                        } => {
+                            for warning in warnings {
+                                stdout.push_warning(&warning)?;
+                            }
+                            completed_count += 1;
+                            let status = task.status_display_name;
+                            match result {
+                                Ok(scene) => {
+                                    if let Some((start, end)) = compression {
+                                        compression_window = Some(match compression_window {
+                                            Some((first, last)) => {
+                                                (first.min(start), last.max(end))
+                                            }
+                                            None => (start, end),
+                                        });
+                                    }
+                                    stdout.push_line(format!(
+                                        "  [{}/{}] OK: {}",
+                                        completed_count, total, status
+                                    ))?;
+                                    emit(task.key.as_str(), *scene)
+                                }
+                                Err(message) => {
+                                    stdout.push_line(format!(
+                                        "  [{}/{}] FAIL: {}",
+                                        completed_count, total, status
+                                    ))?;
+                                    stdout.push_line(format!("  ERROR in {status}: {message}"))?;
+                                    Err(message)
+                                }
+                            }
+                        }
+                        CompileJobResult::EmbeddedSource {
+                            index,
+                            result,
+                            duration: (start, end),
+                        } => {
+                            packed_sources.as_mut().unwrap()[index] = result?;
+                            source_window = Some(match source_window {
+                                Some((first, last)) => (first.min(start), last.max(end)),
+                                None => (start, end),
+                            });
+                            stdout.push_line(format!("  OS: {}", sources[index].0))
                         }
                     },
                 )?;
                 stdout.push_line(format!("[PARALLEL] Compilation complete: {} files", total))?;
+                if let Some((start, end)) = source_window {
+                    stage_times.push(("OS".into(), (end - start).as_secs_f64()));
+                }
                 record_stage_time(stage_times, "Compiling", stage_start);
                 Ok(())
-            },
-        )?;
+            })?;
         compression_window
             .map(|(first, last)| (last - first).as_secs_f64())
             .or(pipeline_elapsed)
     } else {
         let concurrent_link_workers = if prepack { link_workers - 1 } else { 0 };
-        link_compiled_scenes::<FULL_STATS>(
-            config,
-            concurrent_link_workers,
-            &mut compiled,
-            |emit| {
-                for task in tasks
-                    .iter()
-                    .filter(|task| compile_targets.contains(&task.key))
-                {
-                    let scene = prepare_scene::<FULL_STATS>(
-                        config,
-                        task,
-                        &base_ia,
-                        Some(&mut *stdout),
-                        Some(stage_times),
-                        &mut Vec::new(),
-                    )?;
-                    let scene = finalize_scene::<FULL_STATS>(config, scene, &mut rand)?;
-                    if config.cache.save_shuffle_seeds {
-                        shuffle_seeds.push((task.key.clone(), rand.state));
-                    }
-                    emit(task.key.as_str(), scene)?;
+        link_compiled_scenes::<FULL_STATS>(config, concurrent_link_workers, visit, |emit| {
+            for task in tasks
+                .iter()
+                .filter(|task| compile_targets.contains(&task.key))
+            {
+                let scene = prepare_scene::<FULL_STATS>(
+                    config,
+                    task,
+                    &base_ia,
+                    Some(&mut *stdout),
+                    Some(stage_times),
+                    &mut Vec::new(),
+                )?;
+                let scene = finalize_scene::<FULL_STATS>(config, scene, &mut rand)?;
+                if config.cache.save_shuffle_seeds {
+                    shuffle_seeds.push((task.key.clone(), rand.state));
                 }
-                Ok(())
-            },
-        )?
-    };
-    let mut compiled_map = compiled
-        .into_iter()
-        .collect::<std::collections::HashMap<_, _>>();
-    let mut scene_records = Vec::with_capacity(tasks.len());
-    let mut aggregate_source_stats = SourceStats::default();
-    let mut aggregate_scene_macro_counts = if FULL_STATS {
-        empty_macro_stats()
-    } else {
-        MacroStats::default()
-    };
-    let mut used_global_macros = HashSet::new();
-    for task in &tasks {
-        let record = if let Some(scene) = compiled_map.remove(task.key.as_str()) {
-            if FULL_STATS {
-                merge_source_stats(&mut aggregate_source_stats, scene.source_stats);
-                merge_macro_stats(&mut aggregate_scene_macro_counts, &scene.scene_macro_counts);
-                used_global_macros.extend(scene.used_global_macros);
+                emit(task.key.as_str(), scene)?;
             }
+            Ok(())
+        })?
+    };
+    let mut scene_records = Vec::with_capacity(tasks.len());
+    for task in &tasks {
+        let record = if let Some(scene) = compiled.remove(task.key.as_str()) {
             if !config.tmp_dir.is_empty()
                 && let SceneBytes::Dat(dat) = &scene.bytes
             {
                 let dat_path = bs_dir.join(format!("{}.dat", scene.stem));
                 fs::write(&dat_path, dat).map_err(|error| format_path_error(&dat_path, error))?;
             }
-            SceneData {
-                stem: scene.stem,
-                bytes: scene.bytes,
-                command_labels: scene.command_labels,
-                read_flag_count: scene.read_flag_count,
-                compiled: true,
-            }
+            scene
         } else {
             let stem = scene_stem(task.name);
             let key = stem.to_ascii_lowercase();
@@ -1980,8 +2055,10 @@ fn compile_project_inner<const FULL_STATS: bool>(
         (scene.stem.to_ascii_lowercase(), encoded)
     });
     let (scene_names, scene_data): (Vec<_>, Vec<_>) = encoded_scenes.into_iter().unzip();
-    let (original_source_header_size, original_source_chunks) =
-        build_original_source_chunks(config, stdout, stage_times)?;
+    let (original_source_header_size, original_source_chunks) = match packed_sources {
+        Some(chunks) => finish_original_source_chunks(config, chunks)?,
+        None => build_original_source_chunks(config, stdout, stage_times)?,
+    };
     let pack_input = PackInput {
         inc_prop_list: base_ia
             .property_list

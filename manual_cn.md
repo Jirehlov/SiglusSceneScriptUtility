@@ -220,7 +220,7 @@ siglus-ssu -c --test-shuffle [seed0] [--csv <seed_csv>] <input_dir> <output_pck 
 | `--no-angou` | 禁用 LZSS 压缩、外层 XOR 加密和原始源码嵌入，不关闭场景字符串 XOR。不能与 `--tmp` 同用。 |
 | `--no-lzss` | 禁用 LZSS 压缩和原始源码嵌入，保留脚本加密。不能与 `--tmp` 同用。 |
 | `--serial` | 依次编译场景脚本。打包可以使用多个工作线程。 |
-| `--max-workers N` | 限制并行编译场景的工作数，须为正整数。默认每阶段用可用 CPU 数的一半，限制为 1–16。Windows 上的 Python 后端最多用 61 个工作进程。`--serial` 优先。 |
+| `--max-workers N` | 限制并行编译场景的工作数，须为正整数。各阶段的默认工作数为可用 CPU 数的一半，范围为 1–16。省略此选项时，Rust 后端可合用编译和打包的工作线程。Windows 上的 Python 后端最多用 61 个工作进程。`--serial` 优先。 |
 | `--set-shuffle SEED` | 设置字符串表乱序种子。接受 `0`–`0xFFFFFFFF` 的十进制或十六进制数值，默认 `1`，并启用 `--serial`。不能与 `--tmp` 同用。 |
 | `--tmp <tmp_dir>` | 复用指定目录进行增量编译。串行构建从首个变化的场景开始重新编译，以保持字符串表顺序。并发构建需要各用一个缓存目录。不能与 `--debug`、`--dat-repack`、`--no-angou`、`--no-lzss`、`--set-shuffle`、`--test-shuffle`、`--csv`、`--gei` 或全局 `--const-profile` 同用。 |
 | `--test-shuffle [seed0]` | 从 `seed0`（默认 `0`）搜索至 `0xFFFFFFFF`，找到任意一条与 `<test_dir>` 中全部参考 DAT 的字符串索引匹配的连续种子链。程序按固定的 Windows 文件名大小写映射查找同名 DAT，优先选用拼写完全一致的文件。可选种子后必须保留三个路径参数。省略种子时，可用 `--set-shuffle` 的值作为搜索起点。不能与 `--tmp` 或 `--gei` 同用。 |

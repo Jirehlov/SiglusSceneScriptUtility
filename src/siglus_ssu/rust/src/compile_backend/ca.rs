@@ -414,6 +414,20 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         input: &File1Result,
         ia_data: &IaData,
     ) -> Result<File2Result, ()> {
+        let text = input.text.as_str();
+        if !["#ifdef", "#else", "#endif", "#inc_"]
+            .iter()
+            .any(|directive| text.contains(directive))
+        {
+            self.current_line = 1 + text.bytes().filter(|byte| *byte == b'\n').count();
+            return Ok(File2Result {
+                scene_text: input.text.clone(),
+                inc_text: String::new(),
+                stats: PreprocessStats::default(),
+                scene_source_map: input.source_map.clone(),
+                inc_source_map: Vec::new(),
+            });
+        }
         let chars: Vec<char> = input.text.chars().chain(std::iter::once('\0')).collect();
         let mut out = String::new();
         let mut inc = String::new();
@@ -1009,6 +1023,11 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
 
     pub fn analyze_line(&mut self, input: &str, replace_tree: &ReplaceTree) -> Result<String, ()> {
         self.current_line = 1;
+        if replace_tree.root.children.is_none() && replace_tree.root.value.is_none() {
+            let input = input.split('\0').next().unwrap_or_default();
+            self.current_line += input.bytes().filter(|byte| *byte == b'\n').count();
+            return Ok(input.to_owned());
+        }
         self.expand_text(input, replace_tree, None, None, None)
             .map(|expanded| expanded.text)
     }

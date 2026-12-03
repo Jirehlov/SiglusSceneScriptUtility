@@ -13,6 +13,7 @@ from .native_ops import (
     build_decompile_hints_native,
     decompile_source_native,
     disassemble_scn_bytes_native,
+    disassemble_scene_dat_native,
     is_native_available,
 )
 from .common import (
@@ -246,15 +247,40 @@ def dat_disassembly_bundle(
     annotation_budget=None,
     with_trace=True,
     koe_filter=(),
+    validated=False,
 ):
     try:
         payload_trace = trace_profile == "payload"
-        bounds = _scn_payload_bounds(blob)
-        if bounds is None:
+        if len(blob) < C.SCN_HDR_SIZE:
             return None
-        sections, meta = dat_sections(blob, with_raw_names=emit_text or payload_trace)
-        h = meta.get("header") or {}
-        so, ss = bounds
+        if (
+            not emit_text
+            and with_trace
+            and trace_profile == "decompile"
+            and is_native_available()
+        ):
+            header = parse_i32_header_checked(blob, C.SCN_HDR_FIELDS, C.SCN_HDR_SIZE)
+            if not header or not (validated or scn_structure_valid(blob)):
+                return None
+            trace, complete = disassemble_scene_dat_native(
+                blob, header, pack_context, annotation_budget
+            )
+            return {
+                "dat_path": dat_path,
+                "scene_no": scene_no,
+                "scene_name": scene_name,
+                "trace": trace,
+                "dis": None,
+                "complete": complete,
+            }
+        sections, meta = dat_sections(
+            blob, with_raw_names=emit_text or payload_trace, with_sections=emit_text
+        )
+        h = meta["header"]
+        so = h["scn_ofs"]
+        ss = h["scn_size"]
+        if so < 0 or ss < 0 or so + ss > len(blob):
+            return None
         scn = blob[so : so + ss]
         str_idx = meta["str_index_list"]
         str_blob_end = meta["str_blob_end"]
@@ -299,7 +325,10 @@ def dat_disassembly_bundle(
         if koe_filter:
             parameters["koe_filter"] = koe_filter
         result = disassemble_scn_bytes_native(
-            parameters, annotation_budget, parse_status
+            parameters,
+            annotation_budget,
+            parse_status,
+            meta if trace_profile == "decompile" and with_trace else None,
         )
         if result is None:
             from .disam import disassemble_scn_bytes
@@ -328,7 +357,8 @@ def dat_disassembly_bundle(
             "dat_path": dat_path,
             "trace": trace,
             "dis": dis,
-            "complete": parse_status["complete"] and scn_structure_valid(blob),
+            "complete": parse_status["complete"]
+            and (validated or scn_structure_valid(blob)),
         }
     except Exception:
         return None
@@ -486,10 +516,9 @@ def _write_decompiled_ss(dat_path, bundle, out_dir, hints):
         else:
             from .decompiler import _Decompiler
 
-            source = _Decompiler(bundle, hints=hints).decompile()
-        return write_unique_bytes(
-            out_path, source.replace("\n", "\r\n").encode("utf-8")
-        )
+            text = _Decompiler(bundle, hints=hints).decompile()
+            source = text.replace("\n", "\r\n").encode("utf-8")
+        return write_unique_bytes(out_path, source, sync=False)
     except Exception as exc:
         sys.stderr.write(f"decompile: {dat_path}: {exc}\n")
         return None
@@ -519,10 +548,11 @@ def process_dat_output_items(
                 yield work(*args)
             return
         pending = deque()
+        queue_limit = (2 if emit_text else 4) * workers
         queued_bytes = 0
         for size, args in jobs:
             while pending and (
-                len(pending) >= 2 * workers or queued_bytes + size > 16 * 1024 * 1024
+                len(pending) >= queue_limit or queued_bytes + size > 16 * 1024 * 1024
             ):
                 future, used = pending.popleft()
                 queued_bytes -= used
@@ -548,7 +578,10 @@ def process_dat_output_items(
     def disassemble(item, budget, pack_bytes):
         if publish_dat is not None:
             try:
-                item["dat_path"] = publish_dat(item)
+                path = publish_dat(item)
+                if path is None:
+                    return None, None, None, 0
+                item["dat_path"] = path
             except OSError as exc:
                 sys.stderr.write(f"Failed to write {item['dat_path']}: {exc}\n")
                 return item, None, None, 0
@@ -564,6 +597,7 @@ def process_dat_output_items(
             trace_profile="decompile" if decompile else None,
             annotation_budget=budget,
             emit_text=emit_text,
+            validated=publish_dat is not None,
         )
         if bundle is None:
             return item, None, None, 0
@@ -596,6 +630,8 @@ def process_dat_output_items(
                 stats, "disassembly_seconds", time.perf_counter() - started
             )
             item, bundle, out_path, ended = result
+            if item is None:
+                continue
             stats["ended_unexpectedly"] += ended
             dat_path = item["dat_path"]
             if not out_path:
@@ -621,10 +657,10 @@ def process_dat_output_items(
             annotation_budget = yield bundle
 
     def decompile_jobs(cached_bundles):
-        for item in ready_items:
+        for item in sorted(ready_items, key=lambda value: value["size"], reverse=True):
             dat_path = item["dat_path"]
             write_status(f"Decompiling {os.path.basename(dat_path)} ...")
-            yield item["size"], (item, cached_bundles.pop(dat_path, None))
+            yield item, cached_bundles.pop(dat_path, None)
 
     def render(item, bundle):
         dat_path = item["dat_path"]
@@ -680,9 +716,12 @@ def process_dat_output_items(
             else:
                 started = time.perf_counter()
                 jobs = decompile_jobs(hints.pop("cached_bundles", {}))
-                failed_paths.extend(
-                    path for path in ordered_results(executor, render, jobs) if path
-                )
+                if executor is None:
+                    rendered = (render(*job) for job in jobs)
+                else:
+                    futures = [executor.submit(render, *job) for job in jobs]
+                    rendered = (future.result() for future in futures)
+                failed_paths.extend(path for path in rendered if path)
                 add_elapsed_seconds(
                     stats, "decompile_seconds", time.perf_counter() - started
                 )
@@ -710,23 +749,6 @@ def _write_dat_disassembly(dat_path, blob, out_dir, stats):
         return out_path
     except Exception:
         return None
-
-
-def _scn_payload_bounds(blob):
-    if (
-        not isinstance(blob, (bytes, bytearray, memoryview))
-        or len(blob) < C.SCN_HDR_SIZE
-    ):
-        return None
-    try:
-        h, _, _, _, _, _ = build_sections(blob, C.SCN_HDR_FIELDS, C.SCN_HDR_SIZE)
-        so = h.get("scn_ofs", 0)
-        ss = h.get("scn_size", 0)
-    except Exception:
-        return None
-    if so < 0 or ss < 0 or (so + ss) > len(blob):
-        return None
-    return so, ss
 
 
 def scn_structure_valid(blob):
@@ -951,7 +973,7 @@ def compare_scn_payload(
     return "real_diff"
 
 
-def dat_sections(blob, *, with_raw_names=True):
+def dat_sections(blob, *, with_raw_names=True, with_sections=True):
     n = len(blob)
 
     def _validate_header_size(hs, n, default):
@@ -960,7 +982,11 @@ def dat_sections(blob, *, with_raw_names=True):
         return hs
 
     h, hs, used, secs, sec, sec_fixed = build_sections(
-        blob, C.SCN_HDR_FIELDS, C.SCN_HDR_SIZE, _validate_header_size
+        blob,
+        C.SCN_HDR_FIELDS,
+        C.SCN_HDR_SIZE,
+        _validate_header_size,
+        collect=with_sections,
     )
     sec(0, hs, "H", "scene_header")
     str_idx = read_struct_list(
@@ -1071,7 +1097,8 @@ def dat_sections(blob, *, with_raw_names=True):
         sec(h.get("call_prop_name_list_ofs", 0), cpn_end, "Q", "call_prop_name_list")
     namae_list = scn_meta.get("namae_list") or []
     read_flag_list = scn_meta.get("read_flag_list") or []
-    add_gap_sections(secs, used, n)
+    if with_sections:
+        add_gap_sections(secs, used, n)
     scn_prop_names = scn_meta.get("scn_prop_name_list") or []
     meta = {
         "header": h,

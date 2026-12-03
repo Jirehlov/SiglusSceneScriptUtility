@@ -399,7 +399,7 @@ impl<'a> SemanticAnalyzer<'a> {
             &self.codes.forms.scene,
             &self.codes.forms.global,
         ] {
-            if let Some(info) = self.ia_data.form_table.get(&parent.name, first_name) {
+            if let Some(info) = self.ia_data.form_table.get(parent.code, first_name) {
                 return Ok(Some((parent.name.as_str(), resolved(info, parent.code))));
             }
         }
@@ -454,7 +454,7 @@ impl<'a> SemanticAnalyzer<'a> {
         element: &mut ElementPart<'src>,
     ) -> Result<Arc<ElementInfo>, ()> {
         let name = element.name.expect("named element");
-        let Some(info) = self.ia_data.form_table.get(parent, name).cloned() else {
+        let Some(info) = self.ia_data.form_table.get(parent_form, name).cloned() else {
             return self.fail(
                 "TNMSERR_MA_ELEMENT_UNKNOWN",
                 element.line,
@@ -548,7 +548,7 @@ impl<'a> SemanticAnalyzer<'a> {
         let Some(index) = element.array_index.as_mut() else {
             return self.fail("TNMSERR_MA_ELEMENT_ILLEGAL_ARRAY", element.line, None);
         };
-        let Some(info) = self.ia_data.form_table.get(parent, "array").cloned() else {
+        let Some(info) = self.ia_data.form_table.get(parent_form, "array").cloned() else {
             return self.fail("TNMSERR_MA_ELEMENT_ILLEGAL_ARRAY", element.line, None);
         };
         let mut index_selection = false;
@@ -939,7 +939,7 @@ impl<'a, 'data: 'a> SemanticSession<'a, 'data> {
                     .analyzer
                     .ia_data
                     .form_table
-                    .get(&self.analyzer.codes.forms.call.name, &name)
+                    .get(self.analyzer.codes.forms.call.code, &name)
                     .is_none()
             {
                 self.analyzer
@@ -1654,7 +1654,7 @@ impl<'a, 'data: 'a> SemanticSession<'a, 'data> {
                 .analyzer
                 .ia_data
                 .form_table
-                .get(parent, "array")
+                .get(parent_form, "array")
                 .cloned()
             else {
                 let result =

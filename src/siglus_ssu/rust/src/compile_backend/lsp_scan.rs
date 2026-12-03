@@ -407,13 +407,13 @@ fn collect_definitions_node<'a>(
     }
 }
 
-struct SourceFiles<'a> {
-    scene: (&'a PyBackedStr, &'a [Vec<char>]),
-    includes: &'a [(PyBackedStr, Vec<Vec<char>>)],
+struct SourceFiles<'p, 's> {
+    scene: (&'p PyBackedStr, &'s [Vec<char>]),
+    includes: &'p [(PyBackedStr, Vec<Vec<char>>)],
 }
 
-impl<'a> SourceFiles<'a> {
-    fn get(&self, source_id: isize) -> Option<(&'a PyBackedStr, &'a [Vec<char>])> {
+impl<'p: 's, 's> SourceFiles<'p, 's> {
+    fn get(&self, source_id: isize) -> Option<(&'p PyBackedStr, &'s [Vec<char>])> {
         match source_id {
             0 => Some(self.scene),
             id if id > 0 => self
@@ -425,20 +425,20 @@ impl<'a> SourceFiles<'a> {
     }
 }
 
-struct CollectOccurrencesInput<'a> {
-    project: &'a NativeLspProject,
+struct CollectOccurrencesInput<'a, 'p> {
+    project: &'p NativeLspProject,
     lex: &'a LexResult,
-    source_files: &'a SourceFiles<'a>,
+    source_files: &'a SourceFiles<'p, 'a>,
     path_identity: &'a str,
     bindings: &'a HashMap<i32, super::ma::SourceBinding>,
     replace_uses: &'a [ReplaceUse],
     inc_replace_uses: &'a [ReplaceUse],
-    document_symbols: &'a [LspDefinition<'a>],
+    document_symbols: &'a [LspDefinition<'p>],
 }
 
-fn collect_occurrences<'a>(
-    input: CollectOccurrencesInput<'a>,
-) -> (Vec<LspOccurrence<'a>>, Vec<String>) {
+fn collect_occurrences<'p>(
+    input: CollectOccurrencesInput<'_, 'p>,
+) -> (Vec<LspOccurrence<'p>>, Vec<String>) {
     let mut out = Vec::new();
     let mut unmapped_bindings = Vec::new();
     let mut seen = HashSet::new();
@@ -618,7 +618,7 @@ fn collect_occurrences<'a>(
 fn add_inline_inc_definitions<'a>(
     document_symbols: &mut Vec<LspDefinition<'a>>,
     sidecar: &IncSidecar,
-    source_files: &SourceFiles<'a>,
+    source_files: &SourceFiles<'a, '_>,
     path_identity: &str,
 ) {
     for decl in &sidecar.decls {
@@ -681,28 +681,37 @@ fn scene_commands<'a, 's>(
     out
 }
 
-pub fn lsp_scan_document(
-    py: Python<'_>,
-    project: PyRef<'_, NativeLspProject>,
-    path: &PyBackedStr,
+type ReadFlagSpans = Vec<Vec<(usize, usize, usize)>>;
+
+struct ScannedScene<'a> {
+    document_symbols: Vec<LspDefinition<'a>>,
+    scene_scope: String,
+    occurrences: Vec<LspOccurrence<'a>>,
+    unmapped_bindings: Vec<String>,
+    read_flag_ranges: Option<ReadFlagSpans>,
+}
+
+fn scan_document<'a>(
+    project: &'a NativeLspProject,
+    path: &'a PyBackedStr,
     path_identity: &str,
     text: &str,
     run_bs: bool,
     read_flags: bool,
-) -> PyResult<Py<PyDict>> {
+) -> Option<ScannedScene<'a>> {
     let source_text = text.replace('\r', "");
     let mut ia_data = project.base_ia.for_scene();
     let mut ca = CharacterAnalyzer::<false>::new_with_usage_tracking(true);
     let file1 = match ca.analyze_file_1(&source_text) {
         Ok(value) => value,
         Err(()) => {
-            return diagnostic_result(py);
+            return None;
         }
     };
     let file2 = match ca.analyze_file_2_with_stats::<false>(&file1, &ia_data) {
         Ok(value) => value,
         Err(()) => {
-            return diagnostic_result(py);
+            return None;
         }
     };
     let mut scene_sidecar = IncSidecar::default();
@@ -714,10 +723,10 @@ pub fn lsp_scan_document(
         );
         let mut scratch = IaScratch::default();
         if analyzer.step1(&mut ia_data, &mut scratch).is_err() {
-            return diagnostic_result(py);
+            return None;
         }
         if analyzer.step2(&mut ia_data, &scratch).is_err() {
-            return diagnostic_result(py);
+            return None;
         }
         scene_sidecar = analyzer.sidecar_data;
     }
@@ -729,7 +738,7 @@ pub fn lsp_scan_document(
     ) {
         Ok(value) => value,
         Err(()) => {
-            return diagnostic_result(py);
+            return None;
         }
     };
     let mut lex = match lex_scene_text::<true>(
@@ -740,14 +749,18 @@ pub fn lsp_scan_document(
     ) {
         Ok(value) => value,
         Err(_) => {
-            return diagnostic_result(py);
+            return None;
         }
     };
-    let mut syntax = SyntaxAnalyzer::new(&lex, &lex.unknown_list, &ia_data.codes);
+    let codes = ia_data.codes.clone();
+    let mut syntax = SyntaxAnalyzer::new(&lex, &lex.unknown_list, &codes);
     let root = match syntax.analyze(&mut ia_data) {
         Ok(value) => value,
-        Err(()) => return diagnostic_result(py),
+        Err(()) => return None,
     };
+    if run_bs && !syntax.warnings.is_empty() {
+        return None;
+    }
     let (root, call_property_names, bindings) = {
         let mut semantic =
             SemanticAnalyzer::new(&mut ia_data, &mut lex.str_list, &project.base_ia.codes);
@@ -758,7 +771,7 @@ pub fn lsp_scan_document(
                 semantic.call_property_names,
                 semantic.bindings.take().unwrap(),
             ),
-            Err(()) => return diagnostic_result(py),
+            Err(()) => return None,
         }
     };
     let mut read_flag_atoms = read_flags.then(Vec::new);
@@ -773,7 +786,7 @@ pub fn lsp_scan_document(
         )
         .is_err()
     {
-        return diagnostic_result(py);
+        return None;
     }
     let mut document_symbols = Vec::new();
     let scene_scope = ia_data.codes.forms.scene.name.as_str();
@@ -823,16 +836,11 @@ pub fn lsp_scan_document(
             record.symbol_id = label_symbol_id(path_identity, &record.name);
         }
     }
-    let commands = if run_bs {
-        Vec::new()
-    } else {
-        scene_commands(&document_symbols, scene_scope)
-    };
     let (occurrences, unmapped_bindings) = if run_bs {
         (Vec::new(), Vec::new())
     } else {
         collect_occurrences(CollectOccurrencesInput {
-            project: &project,
+            project,
             lex: &lex,
             source_files: &source_files,
             path_identity,
@@ -841,6 +849,42 @@ pub fn lsp_scan_document(
             inc_replace_uses: &scene_sidecar.replace_uses,
             document_symbols: &document_symbols,
         })
+    };
+    let read_flag_ranges = read_flag_atoms.map(|atoms| {
+        let spans = lex.read_flag_span_list.as_ref().unwrap();
+        atoms
+            .into_iter()
+            .map(|id| spans.get(id as usize).cloned().unwrap_or_default())
+            .collect::<Vec<_>>()
+    });
+    Some(ScannedScene {
+        document_symbols,
+        scene_scope: scene_scope.to_owned(),
+        occurrences,
+        unmapped_bindings,
+        read_flag_ranges,
+    })
+}
+
+pub fn lsp_scan_document(
+    py: Python<'_>,
+    project: PyRef<'_, NativeLspProject>,
+    path: &PyBackedStr,
+    path_identity: &str,
+    text: &str,
+    run_bs: bool,
+    read_flags: bool,
+) -> PyResult<Py<PyDict>> {
+    let project = &*project;
+    let Some(scene) =
+        py.detach(|| scan_document(project, path, path_identity, text, run_bs, read_flags))
+    else {
+        return diagnostic_result(py);
+    };
+    let commands = if run_bs {
+        Vec::new()
+    } else {
+        scene_commands(&scene.document_symbols, &scene.scene_scope)
     };
     let out = PyDict::new(py);
     out.set_item("handled", true)?;
@@ -851,7 +895,7 @@ pub fn lsp_scan_document(
     }
     out.set_item("commands", py_commands)?;
     let py_occurrences = PyList::empty(py);
-    for occurrence in &occurrences {
+    for occurrence in &scene.occurrences {
         py_occurrences.append((
             &occurrence.symbol_id,
             occurrence.path,
@@ -866,21 +910,14 @@ pub fn lsp_scan_document(
         ))?;
     }
     out.set_item("occurrences", py_occurrences)?;
-    out.set_item("unmapped_bindings", unmapped_bindings)?;
+    out.set_item("unmapped_bindings", scene.unmapped_bindings)?;
     let py_document_symbols = PyList::empty(py);
     if run_bs {
-        for record in &document_symbols {
+        for record in &scene.document_symbols {
             py_document_symbols.append(record_to_py(py, record)?)?;
         }
     }
     out.set_item("document_symbols", py_document_symbols)?;
-    let read_flag_ranges = read_flag_atoms.map(|atoms| {
-        let spans = lex.read_flag_span_list.as_ref().unwrap();
-        atoms
-            .into_iter()
-            .map(|id| spans.get(id as usize).cloned().unwrap_or_default())
-            .collect::<Vec<_>>()
-    });
-    out.set_item("read_flag_ranges", read_flag_ranges)?;
+    out.set_item("read_flag_ranges", scene.read_flag_ranges)?;
     Ok(out.unbind())
 }

@@ -54,49 +54,51 @@ def scan_lsp_document_native(
 
 
 def _native_compile_constants_config():
-    from .MA import FormTable
+    from .common import system_element_definitions
 
-    form_table = FormTable()
-    form_table.create_system_form_table()
     system_elements = []
     selection_command_codes = []
-    for parent, form_info in form_table.form_map_by_name.items():
-        for element in (form_info.get("element_map_by_name") or {}).values():
-            arg_map = []
-            for list_id, arg_list in sorted(
-                (element.get("arg_map") or {}).items(), key=lambda item: int(item[0])
-            ):
-                args_snapshot = []
-                for index, arg in enumerate(arg_list["arg_list"]):
-                    args_snapshot.append(
-                        {
-                            "id": int(arg.get("id", index) or index),
-                            "name": str(arg.get("name", "") or ""),
-                            "form": str(arg.get("form", C.FM_INT) or C.FM_INT),
-                            "def_int": int(arg.get("def_int", 0) or 0),
-                            "def_exist": bool(arg.get("def_exist", False)),
-                            "preserve_int_reference": bool(
-                                arg.get("preserve_int_reference", False)
-                            ),
-                        }
-                    )
-                arg_map.append({"id": int(list_id), "args": args_snapshot})
-            element_code = int(element.get("code", 0) or 0)
-            system_elements.append(
-                {
-                    "parent": str(parent),
-                    "kind": int(element.get("type", C.ET_PROPERTY) or 0),
-                    "code": element_code,
-                    "name": str(element.get("name", "") or ""),
-                    "form": str(element.get("form", C.FM_INT) or C.FM_INT),
-                    "arg_map": arg_map,
-                    "origin": str(element.get("origin", "sys") or "sys"),
-                }
-            )
-            if C.is_global_sel_command(parent, element_code):
-                selection_command_codes.append(
-                    [int(C._FORM_CODE.get(parent, 0) or 0), element_code]
+    seen = set()
+    for parent, element in system_element_definitions():
+        key = parent, element["name"]
+        if key in seen:
+            continue
+        seen.add(key)
+        arg_map = []
+        for list_id, arg_list in sorted(
+            (element.get("arg_map") or {}).items(), key=lambda item: int(item[0])
+        ):
+            args_snapshot = []
+            for index, arg in enumerate(arg_list["arg_list"]):
+                args_snapshot.append(
+                    {
+                        "id": int(arg.get("id", index) or index),
+                        "name": str(arg.get("name", "") or ""),
+                        "form": str(arg.get("form", C.FM_INT) or C.FM_INT),
+                        "def_int": int(arg.get("def_int", 0) or 0),
+                        "def_exist": bool(arg.get("def_exist", False)),
+                        "preserve_int_reference": bool(
+                            arg.get("preserve_int_reference", False)
+                        ),
+                    }
                 )
+            arg_map.append({"id": int(list_id), "args": args_snapshot})
+        element_code = int(element.get("code", 0) or 0)
+        system_elements.append(
+            {
+                "parent": str(parent),
+                "kind": int(element.get("type", C.ET_PROPERTY) or 0),
+                "code": element_code,
+                "name": str(element.get("name", "") or ""),
+                "form": str(element.get("form", C.FM_INT) or C.FM_INT),
+                "arg_map": arg_map,
+                "origin": str(element.get("origin", "sys") or "sys"),
+            }
+        )
+        if C.is_global_sel_command(parent, element_code):
+            selection_command_codes.append(
+                [int(C._FORM_CODE.get(parent, 0) or 0), element_code]
+            )
     return {
         "form_code": C._FORM_CODE,
         "form_names": {
@@ -216,14 +218,38 @@ def _disam_native_config():
     )
 
 
-def disassemble_scn_bytes_native(parameters, annotation_budget, parse_status):
+def disassemble_scn_bytes_native(
+    parameters, annotation_budget, parse_status, meta=None
+):
     if not is_native_available():
         return None
+    native_parameters = {**parameters, "annotation_budget": annotation_budget}
+    if meta is not None:
+        native_parameters["decompile_meta"] = {
+            key: meta[key]
+            for key in (
+                "scn_prop_defs",
+                "scn_cmd_list",
+                "scn_cmd_names",
+                "cmd_label_list",
+            )
+        }
     result = native_accel.disassemble_scn_bytes(
-        _disam_native_config(), {**parameters, "annotation_budget": annotation_budget}
+        _disam_native_config(), native_parameters
     )
     parse_status.update(result["status"])
     return result["result"]
+
+
+def disassemble_scene_dat_native(blob, fields, context, budget):
+    return native_accel.disassemble_scene_dat(
+        _disam_native_config(),
+        blob,
+        fields,
+        context,
+        budget,
+        _runtime._SCENE_STRING_XOR_MULTIPLIER,
+    )
 
 
 def build_decompile_hints_native(bundles):

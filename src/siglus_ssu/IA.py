@@ -1,3 +1,5 @@
+import re
+
 from . import const as C
 from .CA import (
     CharacterAnalizer,
@@ -16,6 +18,9 @@ from .common import (
     scan_text_comments,
     to_i32,
 )
+
+
+_AFTER_DELIMITER = re.compile(r"[#\n]")
 
 
 class IncAnalyzer:
@@ -476,71 +481,82 @@ class IncAnalyzer:
         i, line, ok = self._skip(i, line)
         if not ok:
             return "", i, line, 1
+        find_delimiter = _AFTER_DELIMITER.search if isinstance(t, str) else None
         while i < n:
-            if t.startswith("##", i):
-                after.append("#")
-                if self.sidecar:
-                    after_source_map.append(source_at(i))
-                i += 2
+            c = t[i]
+            if find_delimiter is not None and c not in "#\n":
+                match = find_delimiter(t, i + 1)
+                end = match.start() if match is not None else n
+                if ifs[d] not in (2, 3):
+                    after.append(t[i:end])
+                    if self.sidecar:
+                        after_source_map.extend(self.source_map[i:end])
+                i = end
                 continue
-            if t.startswith("#ifdef", i):
-                self.ca.record_directive(t, i, i + 6, self.source_map)
-                i += 6
-                i, line, ok = self._skip(i, line)
-                if not ok:
-                    self.err(line, "Missing word after #ifdef.")
-                    return None, i, line, 0
-                i, w, ok2 = self._get_word_ex(i)
-                if not ok2:
-                    self.err(line, "Missing word after #ifdef.")
-                    return None, i, line, 0
-                d += 1
-                if d >= 16:
-                    self.err(line, "if depth overflow")
-                    return None, i, line, 0
-                mark_named_usage(self.iad, w)
-                if self.sidecar:
-                    self.iad2.setdefault("condition_names", []).append(w)
-                ifs[d] = 1 if has_declared_name(self.iad, w) else 2
-                continue
-            if t.startswith("#elseifdef", i):
-                self.ca.record_directive(t, i, i + 10, self.source_map)
-                i += 10
-                if ifs[d] > 0:
+            if c == "#":
+                if t.startswith("##", i):
+                    after.append("#")
+                    if self.sidecar:
+                        after_source_map.append(source_at(i))
+                    i += 2
+                    continue
+                if t.startswith("#ifdef", i):
+                    self.ca.record_directive(t, i, i + 6, self.source_map)
+                    i += 6
                     i, line, ok = self._skip(i, line)
                     if not ok:
-                        self.err(line, "Missing word after #elseifdef.")
+                        self.err(line, "Missing word after #ifdef.")
                         return None, i, line, 0
                     i, w, ok2 = self._get_word_ex(i)
                     if not ok2:
-                        self.err(line, "Missing word after #elseifdef.")
+                        self.err(line, "Missing word after #ifdef.")
+                        return None, i, line, 0
+                    d += 1
+                    if d >= 16:
+                        self.err(line, "if depth overflow")
                         return None, i, line, 0
                     mark_named_usage(self.iad, w)
                     if self.sidecar:
                         self.iad2.setdefault("condition_names", []).append(w)
-                    ifs[d] = next_elseif_ifdef_state(
-                        ifs[d], has_declared_name(self.iad, w)
-                    )
+                    ifs[d] = 1 if has_declared_name(self.iad, w) else 2
                     continue
-                self.err(line, "#elseifdef does not have a matching #if.")
-                return None, i, line, 0
-            if t.startswith("#else", i):
-                self.ca.record_directive(t, i, i + 5, self.source_map)
-                i += 5
-                if ifs[d] > 0:
-                    ifs[d] = next_else_ifdef_state(ifs[d])
-                    continue
-                self.err(line, "#else does not have a matching #if.")
-                return None, i, line, 0
-            if t.startswith("#endif", i):
-                self.ca.record_directive(t, i, i + 6, self.source_map)
-                i += 6
-                if ifs[d] > 0:
-                    d -= 1
-                    continue
-                self.err(line, "#endif does not have a matching #if.")
-                return None, i, line, 0
-            c = t[i]
+                if t.startswith("#elseifdef", i):
+                    self.ca.record_directive(t, i, i + 10, self.source_map)
+                    i += 10
+                    if ifs[d] > 0:
+                        i, line, ok = self._skip(i, line)
+                        if not ok:
+                            self.err(line, "Missing word after #elseifdef.")
+                            return None, i, line, 0
+                        i, w, ok2 = self._get_word_ex(i)
+                        if not ok2:
+                            self.err(line, "Missing word after #elseifdef.")
+                            return None, i, line, 0
+                        mark_named_usage(self.iad, w)
+                        if self.sidecar:
+                            self.iad2.setdefault("condition_names", []).append(w)
+                        ifs[d] = next_elseif_ifdef_state(
+                            ifs[d], has_declared_name(self.iad, w)
+                        )
+                        continue
+                    self.err(line, "#elseifdef does not have a matching #if.")
+                    return None, i, line, 0
+                if t.startswith("#else", i):
+                    self.ca.record_directive(t, i, i + 5, self.source_map)
+                    i += 5
+                    if ifs[d] > 0:
+                        ifs[d] = next_else_ifdef_state(ifs[d])
+                        continue
+                    self.err(line, "#else does not have a matching #if.")
+                    return None, i, line, 0
+                if t.startswith("#endif", i):
+                    self.ca.record_directive(t, i, i + 6, self.source_map)
+                    i += 6
+                    if ifs[d] > 0:
+                        d -= 1
+                        continue
+                    self.err(line, "#endif does not have a matching #if.")
+                    return None, i, line, 0
             if c == "\n":
                 after.append(" ")
                 if self.sidecar:
@@ -599,11 +615,17 @@ class IncAnalyzer:
             )
         else:
             span_line, start_char, end_char, source_id = name_line, 0, 0, -1
-        j = i2
-        while j < n and t[j] != "#":
-            if t[j] == "\n":
-                line2 += 1
-            j += 1
+        if isinstance(t, str):
+            j = t.find("#", i2)
+            if j < 0:
+                j = n
+            line2 += t.count("\n", i2, j)
+        else:
+            j = i2
+            while j < n and t[j] != "#":
+                if t[j] == "\n":
+                    line2 += 1
+                j += 1
         if self.sidecar:
             self._last_after_source_map = self.source_map[st:j]
         return (

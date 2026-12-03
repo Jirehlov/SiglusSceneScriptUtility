@@ -3,7 +3,7 @@ use super::ast::{
     Argument, ArgumentList, AstNode, AstPayload, ElementNameAtom, ElementPart, FormSpec, GotoKind,
     IfBranch, NameAtom, Parameter, SwitchCase,
 };
-use super::codes::{LexCodes, OperatorCodes, RuntimeCodes};
+use super::codes::RuntimeCodes;
 use super::form_table::{ArgInfo, ArgList, ElementInfo, ElementKind, create_elm_code};
 use super::ia::{CommandArg, IaData, IncCommand};
 use super::la::{Atom, LexResult};
@@ -22,15 +22,8 @@ struct LabelState {
     exists: bool,
 }
 
-struct SyntaxCodes {
-    la: LexCodes,
-    op: OperatorCodes,
-    logical_and_precedence: i32,
-    unary_precedence: i32,
-}
-
 pub struct SyntaxAnalyzer<'lex, 'src> {
-    codes: SyntaxCodes,
+    codes: &'lex RuntimeCodes,
     atoms: &'lex [Atom],
     string_count: usize,
     unknowns: &'src [String],
@@ -43,15 +36,10 @@ pub struct SyntaxAnalyzer<'lex, 'src> {
 }
 
 impl<'lex, 'src> SyntaxAnalyzer<'lex, 'src> {
-    pub fn new(lex: &'lex LexResult, unknowns: &'src [String], codes: &RuntimeCodes) -> Self {
+    pub fn new(lex: &'lex LexResult, unknowns: &'src [String], codes: &'lex RuntimeCodes) -> Self {
         let z_label_count = codes.la.z_label_count;
         Self {
-            codes: SyntaxCodes {
-                la: codes.la.clone(),
-                op: codes.op.clone(),
-                logical_and_precedence: codes.logical_and_precedence,
-                unary_precedence: codes.unary_precedence,
-            },
+            codes,
             atoms: &lex.atom_list,
             string_count: lex.str_list.len(),
             unknowns,
@@ -260,52 +248,11 @@ impl<'lex, 'src> SyntaxAnalyzer<'lex, 'src> {
     }
 
     fn binary_operator(&self, index: usize) -> Option<(usize, i32, i32)> {
-        let atom_type = self.atom_type(index);
-        if atom_type == self.codes.la.logical_or {
-            Some((index + 1, self.codes.op.logical_or, 1))
-        } else if atom_type == self.codes.la.logical_and {
-            Some((
-                index + 1,
-                self.codes.op.logical_and,
-                self.codes.logical_and_precedence,
-            ))
-        } else if atom_type == self.codes.la.or {
-            Some((index + 1, self.codes.op.or, 3))
-        } else if atom_type == self.codes.la.hat {
-            Some((index + 1, self.codes.op.hat, 4))
-        } else if atom_type == self.codes.la.and {
-            Some((index + 1, self.codes.op.and, 5))
-        } else if atom_type == self.codes.la.equal {
-            Some((index + 1, self.codes.op.equal, 6))
-        } else if atom_type == self.codes.la.not_equal {
-            Some((index + 1, self.codes.op.not_equal, 6))
-        } else if atom_type == self.codes.la.greater {
-            Some((index + 1, self.codes.op.greater, 7))
-        } else if atom_type == self.codes.la.greater_equal {
-            Some((index + 1, self.codes.op.greater_equal, 7))
-        } else if atom_type == self.codes.la.less {
-            Some((index + 1, self.codes.op.less, 7))
-        } else if atom_type == self.codes.la.less_equal {
-            Some((index + 1, self.codes.op.less_equal, 7))
-        } else if atom_type == self.codes.la.sl {
-            Some((index + 1, self.codes.op.sl, 8))
-        } else if atom_type == self.codes.la.sr {
-            Some((index + 1, self.codes.op.sr, 8))
-        } else if atom_type == self.codes.la.sr3 {
-            Some((index + 1, self.codes.op.sr3, 8))
-        } else if atom_type == self.codes.la.plus {
-            Some((index + 1, self.codes.op.plus, 9))
-        } else if atom_type == self.codes.la.minus {
-            Some((index + 1, self.codes.op.minus, 9))
-        } else if atom_type == self.codes.la.multiple {
-            Some((index + 1, self.codes.op.multiple, 10))
-        } else if atom_type == self.codes.la.divide {
-            Some((index + 1, self.codes.op.divide, 10))
-        } else if atom_type == self.codes.la.percent {
-            Some((index + 1, self.codes.op.remainder, 10))
-        } else {
-            None
-        }
+        let (operator, precedence) = (*self
+            .codes
+            .binary_operators
+            .get(self.atom_type(index) as usize)?)?;
+        Some((index + 1, operator, precedence))
     }
 
     fn assign_operator(&self, index: usize) -> Option<(usize, i32)> {
@@ -1915,6 +1862,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
         top: bool,
     ) -> (ParseResult<ElementPart<'src>>, Box<Self>) {
         let result = {
+            let mut index = index;
             if !top {
                 if let Some((next, _open)) =
                     self.syntax.accept(index, self.syntax.codes.la.open_bracket)
@@ -1962,10 +1910,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                     );
                 }
                 if let Some((next, _dot)) = self.syntax.accept(index, self.syntax.codes.la.dot) {
-                    return (
-                        parse_step!(@queued self, executor, parse_element(index = next, top = true)),
-                        self,
-                    );
+                    index = next;
                 }
             }
             let Some((pos, name_atom)) = self.syntax.accept(index, self.syntax.codes.la.unknown)

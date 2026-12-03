@@ -720,6 +720,7 @@ def iter_pck_scene_dat_items(
     wanted_scene_names=None,
     with_pack_context=True,
     headers_only=False,
+    defer_decode=False,
 ):
     if not looks_like_siglus_pck(blob):
         return
@@ -753,8 +754,11 @@ def iter_pck_scene_dat_items(
             continue
         rel = _safe_relpath(nm + ".dat") or (nm + ".dat")
         start = data_start + offset
-        decoded = _decode_scene_blob(
-            scene_data[start : start + size], hdr, exe_el, header_only=headers_only
+        encoded = scene_data[start : start + size]
+        decoded = (
+            encoded
+            if defer_decode
+            else _decode_scene_blob(encoded, hdr, exe_el, header_only=headers_only)
         )
         yield {
             "scene_no": scn_no,
@@ -1831,7 +1835,7 @@ def _write_extracted_file(
             with reserve_lock or nullcontext():
                 path = _reserve_extracted_path(directory, name, next_suffixes)
         try:
-            with open_atomic_output(path, exclusive=True) as output:
+            with open_atomic_output(path, exclusive=True, sync=False) as output:
                 output.write(data)
         except FileExistsError:
             if not os.path.lexists(path):
@@ -2092,7 +2096,14 @@ def extract_pck(
         reserve_lock = Lock()
 
     def publish_scene(item):
-        nonlocal ok_cnt
+        nonlocal ok_cnt, fail_cnt
+        blob = _decode_scene_blob(item["blob"], hdr, scene_exe_el)
+        if not blob or not scn_structure_valid(blob):
+            sys.stderr.write(f"Failed: {item['output_name']} (scene decode failed)\n")
+            with reserve_lock:
+                fail_cnt += 1
+            return None
+        item["blob"] = blob
         path = _write_extracted_file(
             out_dir,
             item["output_name"],
@@ -2114,6 +2125,7 @@ def extract_pck(
             scene_exe_el=scene_exe_el,
             scene_directory=scene_directory,
             with_pack_context=dat_txt or decompile,
+            defer_decode=decompile,
         ):
             nm = str(item.get("scene_name") or "")
             rel = str(
@@ -2121,24 +2133,21 @@ def extract_pck(
             )
             out_name = os.path.basename(rel) or rel
             blob = item.get("blob")
-            if not blob or not scn_structure_valid(blob):
-                sys.stderr.write(f"Failed: {out_name} (scene decode failed)\n")
-                fail_cnt += 1
-                continue
-            out_dat = bytes(blob)
             if decompile:
                 with reserve_lock:
                     out_path = _reserve_extracted_path(out_dir, out_name, output_names)
             else:
-                out_path = _write_extracted_file(
-                    out_dir, out_name, out_dat, output_names
-                )
+                if not blob or not scn_structure_valid(blob):
+                    sys.stderr.write(f"Failed: {out_name} (scene decode failed)\n")
+                    fail_cnt += 1
+                    continue
+                out_path = _write_extracted_file(out_dir, out_name, blob, output_names)
                 ok_cnt += 1
             if D:
                 yield {
                     "dat_path": out_path,
                     "output_name": out_name,
-                    "blob": out_dat,
+                    "blob": blob,
                     "out_dir": out_dir,
                     "pack_context": item.get("pack_context"),
                     "scene_no": item.get("scene_no"),

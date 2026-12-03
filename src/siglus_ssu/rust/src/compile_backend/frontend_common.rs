@@ -90,8 +90,7 @@ pub fn scan_text_comments(
     text: &str,
     options: &TextCommentOptions,
 ) -> Result<TextCommentResult, TextCommentError> {
-    let mut chars: Vec<char> = text.chars().collect();
-    chars.extend(std::iter::repeat_n('\0', 256));
+    let mut chars = text.chars().take_while(|ch| *ch != '\0').peekable();
     let mut out = String::with_capacity(text.len());
     let mut state = 0i32;
     let mut line = 1usize;
@@ -99,8 +98,7 @@ pub fn scan_text_comments(
     let mut block_line = 1usize;
     let mut source_map = options.with_map.then(Vec::new);
     let mut i = 0usize;
-    while chars[i] != '\0' {
-        let ch = chars[i];
+    while let Some(ch) = chars.next() {
         let mut out_ch = ch;
         let source_line = line;
         let source_column = column;
@@ -186,7 +184,8 @@ pub fn scan_text_comments(
             column += 1;
             continue;
         } else if state == 7 {
-            if ch == '*' && chars.get(i + 1) == Some(&'/') {
+            if ch == '*' && chars.peek() == Some(&'/') {
+                chars.next();
                 state = 0;
                 i += 2;
                 column += 2;
@@ -204,12 +203,13 @@ pub fn scan_text_comments(
             i += 1;
             column += 1;
             continue;
-        } else if ch == '/' && chars.get(i + 1) == Some(&'/') {
+        } else if ch == '/' && chars.peek() == Some(&'/') {
+            chars.next();
             state = 6;
             i += 2;
             column += 2;
             continue;
-        } else if ch == '/' && chars.get(i + 1) == Some(&'*') {
+        } else if ch == '/' && chars.peek() == Some(&'*') {
             block_line = line;
             state = 7;
             i += 1;
