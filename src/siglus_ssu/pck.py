@@ -2045,7 +2045,7 @@ def extract_pck(
         )
         if dat_txt or decompile:
             sys.stderr.write(
-                "warning: scene disassembly and decompilation require decrypted scenes.\n"
+                "error: scene disassembly and decompilation require decrypted scenes.\n"
             )
         if decompile:
             source_entries = read_original_sources()
@@ -2087,7 +2087,7 @@ def extract_pck(
                 out_dir, out_name, view[start : start + size], output_names
             )
         sys.stdout.write(f"Extracted encrypted scene files: {len(data_entries):d}\n")
-        return int(source_failed)
+        return 1 if source_failed or dat_txt or decompile else 0
     D = None
     disam_stats = None
     disam_fail_cnt = 0

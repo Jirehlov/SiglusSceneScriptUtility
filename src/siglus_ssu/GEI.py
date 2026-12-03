@@ -95,6 +95,7 @@ def read_gameexe_dat(path, data, *, explicit_angou="", read_paths=None):
         explicit_angou=explicit_angou,
         base_dir=os.path.dirname(os.path.abspath(path)) if encrypted else "",
         read_paths=read_paths,
+        selected_inputs=(path,),
     )
     if encrypted:
         decoded = None

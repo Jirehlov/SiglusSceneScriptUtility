@@ -34,27 +34,27 @@ _LOC_IMPORT_ALIASES = {
 }
 
 
-def _derive_key_from_file(p: str) -> bytes:
+def _derive_key_from_file(p: str, input_path: str) -> bytes:
     try:
         p = resolve_read_path(str(p or ""), kind="file")
     except (FileNotFoundError, NotADirectoryError):
         return b""
     try:
-        for src in iter_exe_el_sources(explicit_angou=p):
+        for src in iter_exe_el_sources(explicit_angou=p, selected_inputs=(input_path,)):
             return src["exe_el"]
     except ValueError:
         return b""
     return b""
 
 
-def parse_input_key(arg: str) -> bytes:
+def parse_input_key(arg: str, input_path: str) -> bytes:
     s = str(arg or "").strip()
     low = s.casefold()
     if low.startswith("key="):
         return parse_exe_el_key_text(s.split("=", 1)[1])
     if low.startswith("angou="):
         return angou_to_exe_el(s.split("=", 1)[1])
-    return _derive_key_from_file(arg)
+    return _derive_key_from_file(arg, input_path)
 
 
 def _default_out_path(in_exe: str, tag: str, upper: bool = True) -> str:
@@ -1400,7 +1400,7 @@ def main(argv):
     warnings = []
     if args.altkey:
         if args.key:
-            key_bytes = parse_input_key(args.key)
+            key_bytes = parse_input_key(args.key, in_path)
             key_source = {
                 "exe_el": key_bytes,
                 "kind": "input_key_file",

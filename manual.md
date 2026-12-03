@@ -289,12 +289,12 @@ siglus-ssu -x --gei <Gameexe.dat | input_dir> [output_dir] [--angou <path|angou=
 | `[output_dir]` | Base output directory. Defaults to the input file's directory, or the input directory itself. PCK extraction creates a timestamped subdirectory. |
 | `--disam` | Also write `<scene>.dat.txt` disassembly. Cannot be combined with `--gei`. |
 | `--decompile` | With a complete scene PCK, reconstruct `decompiled/<scene>.ss` and, when needed, `decompiled/__decompiled.inc`. Add `--disam` for listings. |
-| `--angou VALUE` | Specify a [decryption key source](#decryption-keys). |
+| `--angou VALUE` | Specify a [decryption key source](#decryption-keys). An explicit key file is checked for filename case collisions with the other selected input files. |
 | `--gei` | Restore `Gameexe.ini` from `Gameexe.dat` or its parent directory. Directory lookup uses the fixed Windows filename case mapping and warns about case-colliding candidates. If the output already exists, use `Gameexe_1.ini` and so on. |
 
 PCK extraction prints the timestamped subdirectory after `Output:`. It adds numeric suffixes to resolve output collisions and reports filenames the output filesystem cannot represent. Edit embedded sources in that directory and pass it to `-c`.
 
-PCK extraction warns about invalid key sources and continues looking for a usable key. If no key can decrypt the scenes, it extracts any embedded sources and saves the encrypted scene bytes as `<scene>.enc`. Scene disassembly and decompilation require decrypted DATs.
+PCK extraction warns about invalid key sources and continues looking for a usable key. If no key can decrypt the scenes, it extracts any embedded sources and saves the encrypted scene bytes as `<scene>.enc`. Scene disassembly and decompilation require decrypted DATs. If no usable key is available, extraction with either option returns exit status `1` after saving the available files.
 
 If a scene and its embedded key file are both named `暗号.dat`, the key goes in `.siglus-ssu-keys/`. Compilation and repacking can read the key from there.
 
@@ -760,9 +760,9 @@ Trimming fails if decoding fails or the selected loop region contains no audio s
 
 #### OVK Naming
 
-Extraction writes `<basename>.ogg` for one entry, or `<basename>_<entry_no>.ogg` for multiple entries. Creating or extracting OWP and OVK requires complete Ogg streams. OVK extraction reads all entries before publishing files. A changed index stops publication for that archive. The tool rolls back the archive's outputs if publishing fails.
+Extraction uses `<basename>_<entry_no>.ogg` for a multi-entry OVK with strictly increasing entry numbers. For a single-entry OVK or a table with repeated or out-of-order entry numbers, the tool writes `<basename>.ovk.<position>.<entry_no>.ogg` for every entry. Positions start at 1. For example, `z0502.ovk.102.593.ogg` contains entry 593 from position 102. Creating or extracting OWP and OVK requires complete Ogg streams. OVK extraction reads all entries before publishing files. A changed index stops publication for that archive. The tool rolls back the archive's outputs if publishing fails.
 
-Creation groups at least two `<basename>_<N>.ogg` files into `<basename>.ovk`. Other files, including a lone numbered file, become individual OWP files. OVK creation and loop playback require a constant sample rate across the links of chained Ogg audio. Loop playback also requires the same codec and channel count across links, and the same bit depth for FLAC. For Vorbis, Opus, Speex, and FLAC, sample counts start at each link's audio origin.
+Creation groups files named `<basename>.ovk.<position>.<entry_no>.ogg` into `<basename>.ovk`. It writes the rows in position order, preserving entry numbers including repeats. Positions must be unique within an archive. A single file with this naming pattern can create a one-entry OVK, including when passed as the input file. With directory input, the tool also groups at least two `<basename>_<N>.ogg` files into `<basename>.ovk` in entry-number order. Other files become individual OWP files. Archives named `z%04d.ovk` require entry numbers in `0`–`99999`. The command reports the source file and number for an out-of-range entry and skips the affected archive. OVK creation and loop playback require a constant sample rate across the links of chained Ogg audio. Loop playback also requires the same codec and channel count across links, and the same bit depth for FLAC. For Vorbis, Opus, Speex, and FLAC, sample counts start at each link's audio origin.
 
 #### Loop Playback
 
@@ -874,7 +874,7 @@ siglus-ssu -p --loc (0 | 1) <input_exe> [-o output_exe] [--inplace]
 | Parameter | Description |
 |---|---|
 | `<input_exe>` | Engine executable. Symbolic-link input and output paths are rejected. |
-| `<input_key>` | For `--altkey`: a `key.txt`, `暗号.dat`, `SiglusEngine*.exe`, or `Scene.pck` file, or a `key=bytes` / `angou=text` literal. Directories are not accepted. The key file cannot also be the output. |
+| `<input_key>` | For `--altkey`: a `key.txt`, `暗号.dat`, `SiglusEngine*.exe`, or `Scene.pck` file, or a `key=bytes` / `angou=text` literal. Directories are not accepted. The key file is checked for filename case collisions with the input executable and cannot also be the output. |
 | `-o`, `--output` | Choose the output executable. Defaults use `_alt.exe`, `_CJK.exe`, `_CJKPATH.exe`, `_LOC0.exe`, or `_LOC1.exe`; JSON uses `_<CONFIG>.exe` and reverting uses `_ORIGINAL.exe`. |
 | `--inplace` | Overwrite the input; cannot be combined with `-o`. |
 | `--lang cjk` | Set CJK font charset, locale `chinese`, and language code `zh`, keeping game file/save paths unchanged. |

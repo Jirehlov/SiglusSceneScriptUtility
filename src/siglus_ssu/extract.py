@@ -31,13 +31,6 @@ def _disassemble_dat_dir(
 
     input_dir = os.path.abspath(input_dir)
     output_dir = os.path.abspath(output_dir)
-    exe_el_candidates = list(
-        iter_exe_el_sources(
-            explicit_angou=explicit_angou,
-            base_dir=input_dir,
-            warn_key_errors=True,
-        )
-    )
     try:
         dat_paths = iter_files_by_ext(input_dir, [".dat"], recursive=False)
     except Exception as e:
@@ -46,6 +39,14 @@ def _disassemble_dat_dir(
     if not dat_paths:
         sys.stderr.write("No .dat files found\n")
         return 1
+    exe_el_candidates = list(
+        iter_exe_el_sources(
+            explicit_angou=explicit_angou,
+            base_dir=input_dir,
+            selected_inputs=dat_paths,
+            warn_key_errors=True,
+        )
+    )
     skip_cnt = 0
     items = []
     disam_stats = new_disam_stats()
@@ -103,29 +104,20 @@ def main(argv):
         return 2
     if positional_args is not None:
         args.extend(positional_args)
-    if not args:
+    if len(args) not in (1, 2):
         return 2
-    if explicit_angou and not gei:
-        sources = iter_exe_el_sources(
-            explicit_angou=explicit_angou, warn_key_errors=True
-        )
-        if next(sources, None) is None:
-            explicit_angou = ""
+    out_dir = args[1] if len(args) == 2 else None
+    try:
+        in_path = resolve_read_path(args[0])
+    except (FileNotFoundError, NotADirectoryError):
+        return 2
+    is_dir = os.path.isdir(in_path)
     if gei:
         from . import GEI
 
-        if len(args) == 1:
-            in_path = args[0]
+        if out_dir is None:
             out_dir = _default_output_dir(in_path)
-        elif len(args) == 2:
-            in_path, out_dir = args
-        else:
-            return 2
-        try:
-            in_path = resolve_read_path(in_path)
-        except (FileNotFoundError, NotADirectoryError):
-            return 2
-        if os.path.isdir(in_path):
+        if is_dir:
             in_path = find_named_path(in_path, "Gameexe.dat")
             if not in_path:
                 return 2
@@ -141,18 +133,6 @@ def main(argv):
             return 1
         sys.stdout.write(f"Wrote: {out_path}\n")
         return 0
-    if len(args) == 1:
-        in_path = args[0]
-        out_dir = None
-    elif len(args) == 2:
-        in_path, out_dir = args
-    else:
-        return 2
-    try:
-        in_path = resolve_read_path(in_path)
-    except (FileNotFoundError, NotADirectoryError):
-        return 2
-    is_dir = os.path.isdir(in_path)
     if decompile and (
         is_dir or (in_path.lower().endswith(".dat") and os.path.isfile(in_path))
     ):
@@ -172,6 +152,14 @@ def main(argv):
             )
         sys.stderr.write("Directory input requires --disam or --gei\n")
         return 2
+    if explicit_angou:
+        sources = iter_exe_el_sources(
+            explicit_angou=explicit_angou,
+            selected_inputs=(in_path,),
+            warn_key_errors=True,
+        )
+        if next(sources, None) is None:
+            explicit_angou = ""
     return pck.extract_pck(
         in_path,
         out_dir,

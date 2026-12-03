@@ -406,21 +406,12 @@ def encode_ogg_to_owp_bytes(ogg_bytes: bytes) -> bytes:
 
 
 def encode_oggs_to_ovk_bytes(entries: List[Tuple[int, bytes]]) -> bytes:
-    if not entries:
-        return struct.pack("<I", 0)
-    ordered = sorted(((int(no), ogg) for (no, ogg) in entries), key=lambda x: x[0])
-    seen = set()
-    for no, _ in ordered:
-        if no in seen:
-            raise ValueError(f"OVK encode failed: duplicate entry_no={no}")
-        seen.add(no)
-
-    cnt = len(ordered)
+    cnt = len(entries)
     header_size = 4 + _OVK_ENTRY_STRUCT.size * cnt
     table = bytearray()
     parts = [struct.pack("<I", cnt), table]
     off = header_size
-    for no, ogg in ordered:
+    for no, ogg in entries:
         size = len(ogg)
         try:
             _, samples, pre_skip = ogg_sample_info(ogg)
@@ -442,6 +433,7 @@ class OVKEntry:
     sample_count: int = 0
 
 
+KOE_ENTRIES_PER_SCENE = 100000
 _OVK_ENTRY_STRUCT = struct.Struct("<IIii")
 
 

@@ -3732,7 +3732,7 @@ def _index_ovk(voice_dir: str):
         ovk_entry_map[full] = {int(e.entry_no): e for e in table}
         for e in table:
             entry_count += 1
-            koe_no = scene_no * 100000 + int(e.entry_no)
+            koe_no = scene_no * sound.KOE_ENTRIES_PER_SCENE + int(e.entry_no)
             entries.setdefault(koe_no, {})
     return (
         scene_map,
@@ -3909,7 +3909,7 @@ def main(argv):
 
     def read_audio(koe_no):
         nonlocal current_ovk
-        scene_no, entry_no = divmod(koe_no, 100000)
+        scene_no, entry_no = divmod(koe_no, sound.KOE_ENTRIES_PER_SCENE)
         ovk_path = scene_map[scene_no]
         entry = ovk_entry_map[ovk_path][entry_no]
         if current_ovk is None or current_ovk[0] != ovk_path:

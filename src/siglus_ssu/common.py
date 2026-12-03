@@ -16,6 +16,7 @@ from zlib import crc32
 import siglus_ssu as _runtime
 from . import command_name, const as C
 from .path_policy import (
+    FilenameCaseCollisionError,
     check_output_inputs,
     open_read,
     read_directory,
@@ -2536,6 +2537,7 @@ def iter_exe_el_sources(
     input_source_entries=None,
     read_paths=None,
     *,
+    selected_inputs=(),
     warn_key_errors=False,
 ):
     seen = set()
@@ -2723,6 +2725,7 @@ def iter_exe_el_sources(
                 if os.path.isdir(p):
                     found = add_dir(p, "explicit_dir", explicit_source=True)
                 else:
+                    validate_input_paths((*selected_inputs, p), allow_same_file=True)
                     found = add_file(p)
                 if not found:
                     raise ValueError(
@@ -2731,7 +2734,7 @@ def iter_exe_el_sources(
                 stop_parent_after_explicit_path = True
                 yield from found
         except (OSError, ValueError) as exc:
-            if not warn_key_errors:
+            if not warn_key_errors or isinstance(exc, FilenameCaseCollisionError):
                 raise
             sys.stderr.write(f"warning: {exc}\n")
     ip = str(input_path or "")

@@ -8,6 +8,7 @@ import time
 import unicodedata
 from contextlib import suppress
 from dataclasses import dataclass
+from itertools import pairwise
 
 try:
     import psutil
@@ -161,7 +162,7 @@ def _ovk_koe_no_label(key, scene_no: int | None) -> str:
     entry_no, _occurrence = key
     if scene_no is None:
         return "-"
-    return str(int(scene_no) * 100000 + int(entry_no))
+    return str(int(scene_no) * sound.KOE_ENTRIES_PER_SCENE + int(entry_no))
 
 
 def _ovk_compare_entries(path: str) -> list[_OvkCompareEntry]:
@@ -1585,22 +1586,33 @@ def main(argv) -> int:
             return rc
         tasks = []
         groups = {}
-        suffix_re = re.compile(r"^(?P<base>.+)_(?P<no>-?\d+)$")
+        suffix_re = re.compile(r"(?P<base>.+)_(?P<no>-?\d+)")
+        indexed_re = re.compile(
+            r"(?P<base>.+)\.ovk\.(?P<position>[0-9]+)\.(?P<no>-?[0-9]+)",
+            re.ASCII | re.IGNORECASE,
+        )
         for src_path in files:
             rel_dir = (
                 os.path.dirname(os.path.relpath(src_path, inp)) if src_is_dir else ""
             )
             base = os.path.splitext(os.path.basename(src_path))[0]
-            match = suffix_re.fullmatch(base) if src_is_dir else None
+            indexed = indexed_re.fullmatch(base)
+            match = indexed or (suffix_re.fullmatch(base) if src_is_dir else None)
             if match is None:
                 tasks.append(
-                    (os.path.join(out_root, rel_dir, base + ".owp"), [(0, src_path)])
+                    (
+                        os.path.join(out_root, rel_dir, base + ".owp"),
+                        [(0, src_path, None)],
+                    )
                 )
             else:
-                group = (rel_dir, match.group("base"))
-                groups.setdefault(group, []).append((int(match.group("no")), src_path))
-        for (rel_dir, base), items in sorted(groups.items()):
-            if len(items) > 1:
+                position = int(indexed["position"]) if indexed else None
+                group = (rel_dir, match["base"], position is not None)
+                groups.setdefault(group, []).append(
+                    (int(match["no"]), src_path, position)
+                )
+        for (rel_dir, base, indexed), items in sorted(groups.items()):
+            if indexed or len(items) > 1:
                 tasks.append((os.path.join(out_root, rel_dir, base + ".ovk"), items))
             else:
                 source = items[0][1]
@@ -1615,13 +1627,32 @@ def main(argv) -> int:
 
         def _proc(task):
             out_path, items = task
-            if len(items) == 1:
+            if out_path.endswith(".owp"):
                 data = sound.encode_ogg_to_owp_bytes(read_bytes(items[0][1]))
             else:
+                is_koe = re.fullmatch(
+                    r"z(?:[0-9]{4}|[1-9][0-9]{4,})\.ovk",
+                    windows_filename_key(os.path.basename(out_path)),
+                )
+                files_by_order = {}
+                for no, path, position in items:
+                    order = no if position is None else position
+                    if order in files_by_order:
+                        field = "entry number" if position is None else "position"
+                        raise ValueError(
+                            f"{path}: OVK {field} {order} is also used by "
+                            f"{files_by_order[order][1]}"
+                        )
+                    if is_koe and not 0 <= no < sound.KOE_ENTRIES_PER_SCENE:
+                        raise ValueError(
+                            f"{path}: KOE entry number {no} is outside "
+                            f"0..{sound.KOE_ENTRIES_PER_SCENE - 1}"
+                        )
+                    files_by_order[order] = (no, path)
                 data = sound.encode_oggs_to_ovk_bytes(
                     [
                         (no, read_bytes(path))
-                        for no, path in sorted(items, key=lambda item: item[0])
+                        for _, (no, path) in sorted(files_by_order.items())
                     ]
                 )
             with open_atomic_output(out_path) as output:
@@ -1755,8 +1786,13 @@ def main(argv) -> int:
             if entries is None:
                 suffix = ".wav" if ext == ".nwa" else ".ogg"
                 outputs = [os.path.join(out_dir, stem + suffix)]
-            elif len(entries) == 1:
-                outputs = [os.path.join(out_dir, stem + ".ogg")]
+            elif len(entries) == 1 or any(
+                first.entry_no >= second.entry_no for first, second in pairwise(entries)
+            ):
+                outputs = [
+                    os.path.join(out_dir, f"{stem}.ovk.{position}.{entry.entry_no}.ogg")
+                    for position, entry in enumerate(entries, 1)
+                ]
             else:
                 outputs = [
                     os.path.join(out_dir, f"{stem}_{entry.entry_no}.ogg")

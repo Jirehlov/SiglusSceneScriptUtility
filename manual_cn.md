@@ -289,12 +289,12 @@ siglus-ssu -x --gei <Gameexe.dat | input_dir> [output_dir] [--angou <path|angou=
 | `[output_dir]` | 输出基目录，默认为输入文件所在目录或输入目录本身。PCK 提取会创建带时间戳的子目录。 |
 | `--disam` | 额外写出 `<scene>.dat.txt` 反汇编，不能与 `--gei` 同用。 |
 | `--decompile` | 从完整的场景 PCK 重建 `decompiled/<scene>.ss`，需要时生成 `decompiled/__decompiled.inc`。加上 `--disam` 可输出反汇编清单。 |
-| `--angou VALUE` | 指定[解密密钥来源](#解密密钥)。 |
+| `--angou VALUE` | 指定[解密密钥来源](#解密密钥)。程序会检查显式指定的密钥文件与其他选中输入之间的大小写冲突。 |
 | `--gei` | 从 `Gameexe.dat` 或所在目录还原 `Gameexe.ini`。给定目录时，程序按固定的 Windows 文件名大小写映射查找，并对大小写冲突发出警告。已有同名文件时，依次尝试 `Gameexe_1.ini` 等文件名。 |
 
 提取 PCK 时，程序在 `Output:` 后打印带时间戳的子目录，为重名输出添加数字后缀，并报告目标文件系统无法表示的文件名。可在该目录编辑内嵌源码，再将目录传给 `-c` 回编。
 
-提取 PCK 时，如果密钥来源有问题，程序会发出告警并继续查找可用密钥。如果所有候选密钥都失败，程序会提取已有的内嵌源码，并将加密场景的原始字节保存为 `<scene>.enc`。反汇编和反编译需要解密后的 DAT。
+提取 PCK 时，如果密钥来源有问题，程序会发出告警并继续查找可用密钥。如果所有候选密钥都失败，程序会提取已有的内嵌源码，并将加密场景的原始字节保存为 `<scene>.enc`。反汇编和反编译需要解密后的 DAT。缺少可用密钥时，带 `--disam` 或 `--decompile` 的提取命令会在保存可提取的文件后返回退出码 `1`。
 
 如果场景和包内密钥文件都叫 `暗号.dat`，密钥会提取到 `.siglus-ssu-keys/`。编译和回包时可以从该目录读取密钥。
 
@@ -760,9 +760,9 @@ siglus-ssu -s --play <input_file.(nwa | owp | ogg) | input_dir> [Gameexe.dat | G
 
 #### OVK 命名
 
-单条目提取为 `<basename>.ogg`，多条目提取为 `<basename>_<entry_no>.ogg`。创建或提取 OWP 和 OVK 时，Ogg 流必须完整。提取 OVK 时，程序会读完归档的全部条目再写出文件。发现索引变化时，程序会停止处理该归档并保留已有的输出文件。遇到写入失败时，程序会撤销本次对该归档输出文件的更改。
+对于条目号严格递增的多条目 OVK，程序将音频写为 `<basename>_<entry_no>.ogg`。遇到单条目归档或编号重复、乱序的归档时，程序将每条音频写为 `<basename>.ovk.<position>.<entry_no>.ogg`。表位置从 1 开始编号。例如，`z0502.ovk.102.593.ogg` 对应表中编号为 593 的第 102 条记录。创建或提取 OWP 和 OVK 时，Ogg 流必须完整。提取 OVK 时，程序会读完归档的全部条目再写出文件。发现索引变化时，程序会停止处理该归档并保留已有的输出文件。遇到写入失败时，程序会撤销本次对该归档输出文件的更改。
 
-创建时，至少两个 `<basename>_<N>.ogg` 会合并为 `<basename>.ovk`。其他文件，包括只有一份的编号文件，均单独生成 OWP。创建 OVK 和循环播放时，串联 Ogg 音频的各段须使用相同采样率。循环播放还要求各段的编码和声道数一致，FLAC 还要求各段位深一致。对于 Vorbis、Opus、Speex 和 FLAC，程序从各段的实际音频起点计算采样数。
+回包时，程序将名为 `<basename>.ovk.<position>.<entry_no>.ogg` 的文件按表位置顺序写入 `<basename>.ovk`，并保留条目号，包括重复编号。同一归档内的表位置必须唯一。创建单条目 OVK 时，可以直接传入一份按上述格式命名的 Ogg 文件。给定目录时，程序也会将至少两个 `<basename>_<N>.ogg` 按条目号顺序合并为 `<basename>.ovk`。其他文件均单独生成 OWP。`z%04d.ovk` 归档中的条目编号限于 `0`–`99999`。遇到越界编号时，程序会报告输入文件和编号，并跳过该归档。创建 OVK 和循环播放时，串联 Ogg 音频的各段须使用相同采样率。循环播放还要求各段的编码和声道数一致，FLAC 还要求各段位深一致。对于 Vorbis、Opus、Speex 和 FLAC，程序从各段的实际音频起点计算采样数。
 
 #### 循环播放
 
@@ -874,7 +874,7 @@ siglus-ssu -p --loc (0 | 1) <input_exe> [-o output_exe] [--inplace]
 | 参数 | 说明 |
 |---|---|
 | `<input_exe>` | 引擎程序，不接受符号链接输入或输出路径。 |
-| `<input_key>` | 仅用于 `--altkey`，接受 `key.txt`、`暗号.dat`、`SiglusEngine*.exe`、`Scene.pck` 文件或 `key=bytes` / `angou=text` 字面量，不接受目录。输出不能指向密钥文件。 |
+| `<input_key>` | 仅用于 `--altkey`，接受 `key.txt`、`暗号.dat`、`SiglusEngine*.exe`、`Scene.pck` 文件或 `key=bytes` / `angou=text` 字面量，不接受目录。程序会检查输入 EXE 和密钥文件是否有大小写冲突。输出不能指向密钥文件。 |
 | `-o`、`--output` | 指定输出程序。默认后缀为 `_alt.exe`、`_CJK.exe`、`_CJKPATH.exe`、`_LOC0.exe` 或 `_LOC1.exe`，JSON 使用 `_<CONFIG>.exe`，还原使用 `_ORIGINAL.exe`。 |
 | `--inplace` | 覆盖输入，不能与 `-o` 同用。 |
 | `--lang cjk` | 设置 CJK 字体字符集、区域 `chinese` 和语言代码 `zh`，保留游戏文件及存档路径。 |
