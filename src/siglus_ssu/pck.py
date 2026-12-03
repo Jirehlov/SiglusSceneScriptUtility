@@ -842,6 +842,25 @@ def _write_pck_word_csv(csv_path: str, rows) -> None:
             )
 
 
+def _count_pck_dialogue(texts):
+    lines = 0
+    count = 0
+    skipped = 0
+    for text in texts:
+        if text is None:
+            skipped += 1
+        elif text:
+            lines += 1
+            count += count_text_units(text)
+    row = {"status": "ok", "lines": lines, "count": count}
+    if skipped:
+        row.update(
+            status="partial",
+            error=f"could not statically evaluate {skipped} dialogue expression(s)",
+        )
+    return row
+
+
 def _pck_cd_word_rows(
     blob: bytes,
     input_pck: str,
@@ -868,13 +887,7 @@ def _pck_cd_word_rows(
         scene_directory=scene_directory,
     ):
         stats["scene_files"] += 1
-        row = {
-            "type": "dat",
-            "path": str(item.get("relpath") or ""),
-            "status": "ok",
-            "lines": 0,
-            "count": 0,
-        }
+        row = {"type": "dat", "path": str(item.get("relpath") or "")}
         scn_blob = item.get("blob")
         if not scn_blob:
             row.update(
@@ -909,21 +922,10 @@ def _pck_cd_word_rows(
                 global_elements = scene_global_elements(
                     context.get("inc_property_defs"), context.get("inc_command_defs")
                 )
-        for _, txt in _textmap.iter_dat_string_uses(
+        uses = _textmap.iter_dat_string_uses(
             bundle, with_text=True, global_elements=global_elements
-        ):
-            if txt is None:
-                row.update(
-                    status="failed",
-                    lines=None,
-                    count=None,
-                    error="dialogue expression could not be evaluated statically",
-                )
-                break
-            if txt == "":
-                continue
-            row["lines"] += 1
-            row["count"] += count_text_units(txt)
+        )
+        row.update(_count_pck_dialogue(text for _, text in uses))
         if row["status"] == "ok":
             stats["parsed_scene_files"] += 1
         stats["cd_text_dialogue_lines"] += int(row.get("lines", 0) or 0)
@@ -997,13 +999,7 @@ def _pck_ss_word_rows(blob: bytes, hdr) -> dict:
             ss_paths, key=lambda p: str(p[1]).casefold()
         ):
             stats["ss_source_files"] += 1
-            row = {
-                "type": "ss",
-                "path": rel_display,
-                "status": "ok",
-                "lines": 0,
-                "count": 0,
-            }
+            row = {"type": "ss", "path": rel_display}
             try:
                 text, encoding, _ = decode_text_auto(raw, stop_at_dos_eof=True)
                 ctx = {
@@ -1017,15 +1013,7 @@ def _pck_ss_word_rows(blob: bytes, hdr) -> dict:
                         iad_base = _textmap.BS.build_ia_data(ctx)
                     iad_cache[key] = iad_base
                 texts = _textmap.collect_dialogue_texts(text, iad_base)
-                for txt in texts:
-                    if txt is None:
-                        raise ValueError(
-                            "dialogue expression could not be evaluated statically"
-                        )
-                    if not txt:
-                        continue
-                    row["lines"] += 1
-                    row["count"] += count_text_units(txt)
+                row.update(_count_pck_dialogue(texts))
             except Exception as exc:
                 row.update(
                     status="failed",
@@ -1112,11 +1100,11 @@ def pck_word_count(
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"analyze: failed to write word CSV: {exc}\n")
         return 1
-    failed_rows = [row for row in rows if row["status"] != "ok"]
-    for row in failed_rows:
+    incomplete_rows = [row for row in rows if row["status"] != "ok"]
+    for row in incomplete_rows:
         label = row["path"] or "original sources"
         sys.stderr.write(f"analyze: {row['type']} {label}: {row['error']}\n")
-    if failed_rows:
+    if incomplete_rows:
         sys.stderr.write(
             f"analyze: word count is incomplete; available results written to {csv_path}\n"
         )
@@ -1129,7 +1117,7 @@ def pck_word_count(
         ss_status = "unavailable"
     elif not hdr.get("original_source_header_size"):
         ss_status = "not_embedded"
-    elif ss_stats["ss_failed_files"]:
+    elif any(row["type"] == "ss" for row in incomplete_rows):
         ss_status = "partial"
     else:
         ss_status = "complete"
@@ -1176,7 +1164,7 @@ def pck_word_count(
             else int(ss_stats.get(key, 0) or 0)
         )
         print(f"  {label}={value}")
-    return 1 if failed_rows else 0
+    return 1 if incomplete_rows else 0
 
 
 def pck(blob: bytes, input_pck: str = "", explicit_angou: str = "") -> int:

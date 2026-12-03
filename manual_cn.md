@@ -326,7 +326,7 @@ siglus-ssu --const-profile 0 -a --payload /path/to/Scene.pck /path/to/rebuilt.pc
 
 ### `-a` / `--analyze` — 分析和比较文件
 
-支持分析 `.pck`、`.dat`、`.gan`、`.sav`、`.cgm` 和 `.tcr`。两个同类型文件会执行比较，不同类型文件会分别分析。分析失败时返回非零退出码。
+支持分析 `.pck`、`.dat`、`.gan`、`.sav`、`.cgm` 和 `.tcr`。两个同类型文件会执行比较，不同类型文件会分别分析。分析失败时返回非零退出码。单文件分析和比较遇到截断的 `.tcr` 文件时均返回 `1`。`.gan` 的分析和比较会去掉 G00 资源名末尾的 NUL 字节。
 
 #### 语法
 
@@ -457,12 +457,12 @@ siglus-ssu -a --word /path/to/Scene.pck /path/to/counts.csv
 |---|---|
 | `type` | `dat` 或 `ss`。 |
 | `path` | PCK 内的相对路径。 |
-| `status` | `ok`、`failed` 或 `unavailable`。 |
+| `status` | `ok`、`partial`、`failed` 或 `unavailable`。 |
 | `dialogue_lines` | 台词条目数。 |
 | `dialogue_count` | 台词单位总数。 |
-| `error` | 失败原因，无错误时为空。 |
+| `error` | 计数不完整的原因，计数完整时为空。 |
 
-失败或不可用行的计数为空，汇总仅计入成功行。部分失败时，命令会先写出结果，再返回 `1`。已声明的源码区段缺失或无法读取时，`ss_status=unavailable`、源码总数为 `N/A`。不含内嵌源码的 PCK 只生成 DAT 行，`ss_status=not_embedded`，且在全部 DAT 计数成功时返回成功。源码计数与编译一样在 DOS EOF 处停止。
+命令会跳过无法静态求值的台词，并将相应场景标为 `partial`。汇总包含 `ok` 和 `partial` 行中已统计的台词。`failed` 或 `unavailable` 行的计数为空。结果不完整时，命令会先写出结果，再返回 `1`。已声明的源码区段缺失或无法读取时，`ss_status=unavailable`、源码总数为 `N/A`。不含内嵌源码的 PCK 只生成 DAT 行，`ss_status=not_embedded`，且在全部 DAT 计数成功时返回成功。源码计数与编译一样在 DOS EOF 处停止。
 
 ---
 

@@ -326,7 +326,7 @@ Check equality using the [payload results](#payload-comparison-results).
 
 ### `-a` / `--analyze` — Analyze and Compare Files
 
-Analyzes `.pck`, `.dat`, `.gan`, `.sav`, `.cgm`, and `.tcr` files. Two files of the same type are compared; files of different types are analyzed separately. Any analysis failure produces a nonzero exit status.
+Analyzes `.pck`, `.dat`, `.gan`, `.sav`, `.cgm`, and `.tcr` files. Two files of the same type are compared; files of different types are analyzed separately. Any analysis failure produces a nonzero exit status. Both analysis and comparison return `1` for truncated `.tcr` files. GAN analysis and comparison strip trailing NUL bytes from G00 resource names.
 
 #### Syntax
 
@@ -457,12 +457,12 @@ The counter evaluates `print` text built from string literals by concatenation o
 |---|---|
 | `type` | `dat` or `ss`. |
 | `path` | Relative path inside the PCK. |
-| `status` | `ok`, `failed`, or `unavailable`. |
+| `status` | `ok`, `partial`, `failed`, or `unavailable`. |
 | `dialogue_lines` | Number of dialogue entries. |
 | `dialogue_count` | Total dialogue units. |
-| `error` | Failure reason, if any. |
+| `error` | Reason for an incomplete row, if any. |
 
-Failed or unavailable rows have empty counts; totals include successful rows only. Partial results are written before exit status `1`. A missing or unreadable declared source section produces `ss_status=unavailable` and source totals `N/A`; a PCK without embedded sources produces only DAT rows, `ss_status=not_embedded`, and succeeds if all DAT files were counted. Source counting stops at DOS EOF as in compilation.
+If a dialogue expression cannot be evaluated statically, the command skips that entry and marks the scene as `partial`. Totals include the counts from both `ok` and `partial` rows. Failed or unavailable rows have empty counts. The command writes incomplete results before returning `1`. A missing or unreadable declared source section produces `ss_status=unavailable` and source totals `N/A`; a PCK without embedded sources produces only DAT rows, `ss_status=not_embedded`, and succeeds if all DAT files were counted. Source counting stops at DOS EOF as in compilation.
 
 ---
 

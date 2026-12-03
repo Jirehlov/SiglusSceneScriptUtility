@@ -10,7 +10,6 @@ _SUB_HDR_SIZE = 64
 
 def _parse(blob):
     out = {
-        "ok": True,
         "errors": [],
         "warnings": [],
         "max": 0,
@@ -19,13 +18,11 @@ def _parse(blob):
         "curves": [],
     }
     if not blob or len(blob) < _HDR_SIZE:
-        out["ok"] = False
         out["errors"].append("too small for header")
         return out
     out["max"] = int(read_i32_le(blob, 0, default=0) or 0)
     out["cnt"] = int(read_i32_le(blob, 4, default=0) or 0)
     if out["cnt"] < 0:
-        out["ok"] = False
         out["errors"].append(f"negative cnt ({out['cnt']:d})")
         return out
     offs = struct.unpack_from(f"<{_OFFSET_COUNT:d}i", blob, 8)
@@ -39,7 +36,7 @@ def _parse(blob):
         if of == 0:
             continue
         if of < 0 or of + _SUB_HDR_SIZE + 768 > n:
-            out["warnings"].append(f"bad offset[{i:d}]={of:d}")
+            out["errors"].append(f"bad offset[{i:d}]={of:d}")
             continue
         typ = int(read_i32_le(blob, of + 0, strict=True))
         dsz = int(read_i32_le(blob, of + 4, default=0) or 0)
@@ -51,10 +48,10 @@ def _parse(blob):
         b = bytes(blob[p + 512 : p + 768])
         sat = 0
         if typ == _RGB_SAT:
-            if p + 772 <= n:
-                sat = int(read_i32_le(blob, p + 768, default=0) or 0)
-            else:
-                out["warnings"].append(f"truncated sat at {hx(p + 768)}")
+            if p + 772 > n:
+                out["errors"].append(f"truncated sat at {hx(p + 768)}")
+                continue
+            sat = int(read_i32_le(blob, p + 768, strict=True))
         elif typ != _TONE:
             out["warnings"].append(f"unknown type {typ:d} at {hx(of)}")
         curves.append(
@@ -84,9 +81,9 @@ def tcr(blob: bytes) -> int:
     print(f"offset_nonzero_0_{_OFFSET_COUNT - 1:d}: {int(nz):d}")
     for w in info.get("warnings") or []:
         print(f"warning: {w}")
-    if not info.get("ok"):
-        for e in info.get("errors") or []:
-            print(f"error: {e}")
+    for e in info["errors"]:
+        print(f"error: {e}")
+    if info["errors"] and not info["curves"]:
         return 1
     print()
     print("==== TCR Payload ====")
@@ -112,13 +109,13 @@ def tcr(blob: bytes) -> int:
         print("r: " + ",".join(str(x) for x in r))
         print("g: " + ",".join(str(x) for x in g))
         print("b: " + ",".join(str(x) for x in b))
-    return 0
+    return 1 if info["errors"] else 0
 
 
 def compare_tcr(b1: bytes, b2: bytes) -> int:
     a = _parse(b1)
     b = _parse(b2)
-    if not a["ok"] or not b["ok"] or a["warnings"] or b["warnings"]:
+    if a["errors"] or b["errors"] or a["warnings"] or b["warnings"]:
         print("TCR comparison unavailable: invalid or unsupported data.")
         for label, info in (("file1", a), ("file2", b)):
             for kind in ("errors", "warnings"):
