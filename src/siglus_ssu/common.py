@@ -1406,6 +1406,20 @@ def new_expression_state(
         stack[:] = []
         elm_points[:] = []
 
+    def _assignment_target(form, roots):
+        if form not in (fm_int, fm_str):
+            return None
+        cursor = SimpleNamespace(end=len(stack), point_count=len(elm_points))
+        value = _cursor_scalar(cursor)
+        if value is None or value["form"] != form or not cursor.point_count:
+            return None
+        end = _cursor_element(cursor)
+        if end - cursor.end in (2, 5) and _stack_int_value(stack[cursor.end]) in roots:
+            target = stack[cursor.end : end]
+            if all(item["form"] == fm_int for item in target):
+                return tuple(_stack_int_value(item) for item in target)
+        return None
+
     def _peek_assign_expr(right_form):
         cursor = SimpleNamespace(end=len(stack), point_count=len(elm_points))
         right = "[]" if right_form == fm_list else _cursor_arg(cursor, right_form)
@@ -1622,6 +1636,7 @@ def new_expression_state(
     return SimpleNamespace(
         stack=stack,
         peek_arg_list=_peek_arg_list,
+        assignment_target=_assignment_target,
         prepare_command=_prepare_command,
         apply_event=_apply_event,
     )

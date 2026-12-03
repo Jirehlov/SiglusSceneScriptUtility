@@ -90,7 +90,7 @@ def disassemble_scn_bytes(
     cd_sel_block_end = C.CD_SEL_BLOCK_END
     payload_trace = trace_profile == "payload"
     koe_trace = with_trace and trace_profile == "koe"
-    ignored, stack_ops = koe_filter or ((), b"")
+    ignored, stack_ops, roots = koe_filter or ((), b"", ())
     ignored = frozenset(ignored)
     decompile_trace = with_trace and trace_profile == "decompile"
     detailed_trace = with_trace and (payload_trace or decompile_trace)
@@ -209,6 +209,7 @@ def disassemble_scn_bytes(
     trace = [] if with_trace and not koe_trace else None
     offsets, opcodes, commands = array("I"), bytearray(), []
     effects = bytearray()
+    assignments = []
     pack_position = KOE_TRACE_SITE.pack
 
     def _trace(opname, ofs, **fields):
@@ -450,6 +451,11 @@ def disassemble_scn_bytes(
                 break
             a, b, c = struct.unpack_from("<iii", scn, i)
             i += 12
+            if (
+                koe_trace
+                and (target := expr_state.assignment_target(b, roots)) is not None
+            ):
+                assignments.append((ofs, target))
             result = _apply(opname, right_form=b)
             if render_text:
                 assign_expr = result.get("_expr")
@@ -664,7 +670,7 @@ def disassemble_scn_bytes(
     parse_status["complete"] = complete
     parse_status["command_ranges"] = command_ranges
     if koe_trace:
-        return out, (offsets.tobytes(), bytes(opcodes), effects, commands)
+        return out, (offsets.tobytes(), bytes(opcodes), effects, commands, assignments)
     if trace is not None:
         return out, trace
     return out

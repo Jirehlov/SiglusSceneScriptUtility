@@ -3542,6 +3542,29 @@ impl ExpressionState {
             (cursor.end, end)
         }
     }
+    fn assignment_target(&self, form: i64, roots: &[i64]) -> Option<&[StackValue]> {
+        if form != self.tables.int && form != self.tables.string {
+            return None;
+        }
+        let mut cursor = StackCursor {
+            end: self.stack.len(),
+            points: self.points.len(),
+        };
+        if self.scalar_cursor(&mut cursor)?.form != Some(form) || cursor.points == 0 {
+            return None;
+        }
+        let (start, end) = self.element_cursor(&mut cursor);
+        let target = &self.stack[start..end];
+        if matches!(target.len(), 2 | 5)
+            && roots.contains(&self.int_value(&target[0])?)
+            && target.iter().all(|item| item.form == Some(self.tables.int))
+        {
+            Some(target)
+        } else {
+            None
+        }
+    }
+
     fn consume_cursor(&self, arg: &Argument, cursor: &mut StackCursor) {
         if arg.form != self.tables.list {
             if self.tables.scalar.contains(&arg.form) {
@@ -4663,6 +4686,10 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
             koe_stack[code as usize] = true;
         }
     }
+    let koe_assignment_roots = native_optional_values(koe_filter.get(2).unwrap_or(&V::None))?
+        .iter()
+        .map(V::int)
+        .collect::<Result<Vec<_>, _>>()?;
     let mut ranges = OrderedMap::new();
     let scope = Rc::new(RefCell::new(CallScope {
         ranges: vec![],
@@ -4773,6 +4800,7 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
     let mut koe_offsets = Vec::new();
     let mut koe_opcodes = Vec::new();
     let mut koe_effects = Vec::new();
+    let mut koe_assignments = Vec::new();
     let mut payload_events = vec![];
     let mut rendered = String::with_capacity(if emit_text { scn.len() } else { 0 });
     let capture_text = emit_text || with_trace && (decompile || mode.payload);
@@ -4883,6 +4911,21 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
             }
             koe_offsets.extend_from_slice(&(offset as u32).to_ne_bytes());
             koe_opcodes.push(code);
+            if op == Opcode::Assign
+                && let Some(target) = event
+                    .right_form
+                    .and_then(|form| state.assignment_target(form, &koe_assignment_roots))
+            {
+                koe_assignments.push(V::list(vec![
+                    V::Int(event.offset),
+                    V::list(
+                        target
+                            .iter()
+                            .map(|item| optional_int(state.int_value(item)))
+                            .collect(),
+                    ),
+                ]));
+            }
             if let Some(command) = &command
                 && command
                     .info
@@ -5058,6 +5101,7 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
                 V::Bytes(Arc::new(koe_opcodes)),
                 V::Bytes(Arc::new(koe_effects)),
                 V::list(trace),
+                V::list(koe_assignments),
             ])
         } else {
             V::list(trace)
