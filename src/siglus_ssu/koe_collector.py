@@ -451,12 +451,14 @@ _QUIET_COMMANDS = frozenset(
         ("strlist", "get_size"),
         (
             "syscom",
-            "get_all_onoff get_auto_mode_min_wait get_auto_mode_moji_wait "
-            "get_auto_mode_onoff_flag get_auto_skip_onoff_flag get_filter_color_a "
-            "get_font_decoration get_global_extra_switch_onoff "
-            "get_hide_mwnd_onoff_flag get_koe_onoff get_message_nowait "
-            "get_message_speed get_no_mwnd_anime_onoff get_no_wipe_anime_onoff "
-            "get_save_cnt get_save_exist set_auto_mode_onoff_flag "
+            "change_save check_replay_koe copy_save end_save get_all_onoff "
+            "get_auto_mode_min_wait get_auto_mode_moji_wait get_auto_mode_onoff_flag "
+            "get_auto_skip_onoff_flag get_charakoe_onoff get_filter_color_a "
+            "get_font_decoration get_global_extra_switch_onoff get_hide_mwnd_onoff_flag "
+            "get_koe_onoff get_koemode get_message_nowait get_message_speed "
+            "get_no_mwnd_anime_onoff get_no_wipe_anime_onoff get_replay_koe_chara_no "
+            "get_save_cnt get_save_exist get_wheel_next_message_onoff save "
+            "set_auto_mode_onoff_flag "
             "set_auto_skip_onoff_flag set_bgmfade_volume_default set_font_decoration "
             "set_global_extra_switch_onoff set_global_extra_switch_onoff_default "
             "set_hide_mwnd_enable_flag set_msg_back_enable_flag set_mwnd_btn_disable "
