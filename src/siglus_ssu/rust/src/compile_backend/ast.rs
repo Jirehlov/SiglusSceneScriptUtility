@@ -205,6 +205,117 @@ impl<'src> AstNode<'src> {
     }
 }
 
+macro_rules! visit_children {
+    ($payload:expr, $visit:ident $(, $mutable:ident)?) => {
+        match $payload {
+            AstPayload::Root(values) | AstPayload::ExpressionList { values, .. } => {
+                for child in values {
+                    $visit(child);
+                }
+            }
+            AstPayload::DefProperty { form, .. } => {
+                if let Some(child) = &$($mutable)? form.index {
+                    $visit(child);
+                }
+            }
+            AstPayload::DefCommand {
+                form,
+                parameters,
+                body,
+                ..
+            } => {
+                if let Some(child) = &$($mutable)? form.index {
+                    $visit(child);
+                }
+                for parameter in parameters {
+                    if let Some(child) = &$($mutable)? parameter.form.index {
+                        $visit(child);
+                    }
+                }
+                for child in body {
+                    $visit(child);
+                }
+            }
+            AstPayload::Goto { args, .. } => {
+                for arg in &$($mutable)? args.args {
+                    $visit(&$($mutable)? arg.value);
+                }
+            }
+            AstPayload::Return { value: Some(child) } => $visit(child),
+            AstPayload::If { branches } => {
+                for branch in branches {
+                    if let Some(child) = &$($mutable)? branch.condition {
+                        $visit(child);
+                    }
+                    for child in &$($mutable)? branch.body {
+                        $visit(child);
+                    }
+                }
+            }
+            AstPayload::For {
+                init,
+                condition,
+                update,
+                body,
+            } => {
+                for child in init {
+                    $visit(child);
+                }
+                $visit(condition);
+                for child in update {
+                    $visit(child);
+                }
+                for child in body {
+                    $visit(child);
+                }
+            }
+            AstPayload::While { condition, body } => {
+                $visit(condition);
+                for child in body {
+                    $visit(child);
+                }
+            }
+            AstPayload::Switch {
+                condition,
+                cases,
+                default_body,
+            } => {
+                $visit(condition);
+                for case in cases {
+                    $visit(&$($mutable)? case.value);
+                    for child in &$($mutable)? case.body {
+                        $visit(child);
+                    }
+                }
+                if let Some(body) = default_body {
+                    for child in body {
+                        $visit(child);
+                    }
+                }
+            }
+            AstPayload::Assign { left, right, .. } | AstPayload::Binary { left, right, .. } => {
+                $visit(left);
+                $visit(right);
+            }
+            AstPayload::Command { expression, .. } | AstPayload::Paren { expression } => {
+                $visit(expression);
+            }
+            AstPayload::Unary { value, .. } => $visit(value),
+            AstPayload::ElementExpression { elements, .. } => {
+                for element in elements {
+                    for arg in &$($mutable)? element.args.args {
+                        $visit(&$($mutable)? arg.value);
+                    }
+                    if let Some(child) = &$($mutable)? element.array_index {
+                        $visit(child);
+                    }
+                }
+            }
+            _ => {}
+        }
+    };
+}
+
 impl<'src> AstPayload<'src> {
     fn is_leaf(&self) -> bool {
         matches!(
@@ -221,229 +332,42 @@ impl<'src> AstPayload<'src> {
     }
 
     pub(super) fn visit_children<'a>(&'a self, mut visit: impl FnMut(&'a AstNode<'src>)) {
+        visit_children!(self, visit);
+    }
+
+    pub(super) fn visit_statement_children<'a>(&'a self, visit: impl FnMut(&'a AstNode<'src>)) {
         match self {
-            AstPayload::Root(values) | AstPayload::ExpressionList { values, .. } => {
-                for child in values.iter() {
-                    visit(child);
-                }
+            Self::Root(body) | Self::DefCommand { body, .. } | Self::While { body, .. } => {
+                body.iter().for_each(visit);
             }
-            AstPayload::DefProperty { form, .. } => {
-                if let Some(child) = form.index.as_deref() {
-                    visit(child);
-                }
+            Self::If { branches } => {
+                branches
+                    .iter()
+                    .flat_map(|branch| &branch.body)
+                    .for_each(visit);
             }
-            AstPayload::DefCommand {
-                form,
-                parameters,
-                body,
-                ..
+            Self::For {
+                init, update, body, ..
             } => {
-                if let Some(child) = form.index.as_deref() {
-                    visit(child);
-                }
-                for parameter in parameters {
-                    if let Some(child) = parameter.form.index.as_deref() {
-                        visit(child);
-                    }
-                }
-                for child in body.iter() {
-                    visit(child);
-                }
+                init.iter().chain(update).chain(body).for_each(visit);
             }
-            AstPayload::Goto { args, .. } => {
-                for child in args.args.iter().map(|value| &value.value) {
-                    visit(child);
-                }
-            }
-            AstPayload::Return { value } => {
-                if let Some(child) = value.as_deref() {
-                    visit(child);
-                }
-            }
-            AstPayload::If { branches } => {
-                for branch in branches {
-                    if let Some(child) = branch.condition.as_ref() {
-                        visit(child);
-                    }
-                    for child in branch.body.iter() {
-                        visit(child);
-                    }
-                }
-            }
-            AstPayload::For {
-                init,
-                condition,
-                update,
-                body,
-            } => {
-                for child in init.iter() {
-                    visit(child);
-                }
-                visit(condition);
-                for child in update.iter() {
-                    visit(child);
-                }
-                for child in body.iter() {
-                    visit(child);
-                }
-            }
-            AstPayload::While { condition, body } => {
-                visit(condition);
-                for child in body.iter() {
-                    visit(child);
-                }
-            }
-            AstPayload::Switch {
-                condition,
+            Self::Switch {
                 cases,
                 default_body,
+                ..
             } => {
-                visit(condition);
-                for case in cases {
-                    visit(&case.value);
-                    for child in case.body.iter() {
-                        visit(child);
-                    }
-                }
-                if let Some(body) = default_body {
-                    for child in body.iter() {
-                        visit(child);
-                    }
-                }
-            }
-            AstPayload::Assign { left, right, .. } | AstPayload::Binary { left, right, .. } => {
-                visit(left);
-                visit(right);
-            }
-            AstPayload::Command { expression, .. } | AstPayload::Paren { expression } => {
-                visit(expression);
-            }
-            AstPayload::Unary { value, .. } => visit(value),
-            AstPayload::ElementExpression { elements, .. } => {
-                for element in elements {
-                    for child in element.args.args.iter().map(|value| &value.value) {
-                        visit(child);
-                    }
-                    if let Some(child) = element.array_index.as_deref() {
-                        visit(child);
-                    }
-                }
+                cases
+                    .iter()
+                    .flat_map(|case| &case.body)
+                    .chain(default_body.iter().flatten())
+                    .for_each(visit);
             }
             _ => {}
         }
     }
 
     fn visit_children_mut<'a>(&'a mut self, mut visit: impl FnMut(&'a mut AstNode<'src>)) {
-        match self {
-            AstPayload::Root(values) | AstPayload::ExpressionList { values, .. } => {
-                for child in values.iter_mut() {
-                    visit(child);
-                }
-            }
-            AstPayload::DefProperty { form, .. } => {
-                if let Some(child) = form.index.as_deref_mut() {
-                    visit(child);
-                }
-            }
-            AstPayload::DefCommand {
-                form,
-                parameters,
-                body,
-                ..
-            } => {
-                if let Some(child) = form.index.as_deref_mut() {
-                    visit(child);
-                }
-                for parameter in parameters {
-                    if let Some(child) = parameter.form.index.as_deref_mut() {
-                        visit(child);
-                    }
-                }
-                for child in body.iter_mut() {
-                    visit(child);
-                }
-            }
-            AstPayload::Goto { args, .. } => {
-                for child in args.args.iter_mut().map(|value| &mut value.value) {
-                    visit(child);
-                }
-            }
-            AstPayload::Return { value } => {
-                if let Some(child) = value.as_deref_mut() {
-                    visit(child);
-                }
-            }
-            AstPayload::If { branches } => {
-                for branch in branches {
-                    if let Some(child) = branch.condition.as_mut() {
-                        visit(child);
-                    }
-                    for child in branch.body.iter_mut() {
-                        visit(child);
-                    }
-                }
-            }
-            AstPayload::For {
-                init,
-                condition,
-                update,
-                body,
-            } => {
-                for child in init.iter_mut() {
-                    visit(child);
-                }
-                visit(condition);
-                for child in update.iter_mut() {
-                    visit(child);
-                }
-                for child in body.iter_mut() {
-                    visit(child);
-                }
-            }
-            AstPayload::While { condition, body } => {
-                visit(condition);
-                for child in body.iter_mut() {
-                    visit(child);
-                }
-            }
-            AstPayload::Switch {
-                condition,
-                cases,
-                default_body,
-            } => {
-                visit(condition);
-                for case in cases {
-                    visit(&mut case.value);
-                    for child in case.body.iter_mut() {
-                        visit(child);
-                    }
-                }
-                if let Some(body) = default_body {
-                    for child in body.iter_mut() {
-                        visit(child);
-                    }
-                }
-            }
-            AstPayload::Assign { left, right, .. } | AstPayload::Binary { left, right, .. } => {
-                visit(left);
-                visit(right);
-            }
-            AstPayload::Command { expression, .. } | AstPayload::Paren { expression } => {
-                visit(expression);
-            }
-            AstPayload::Unary { value, .. } => visit(value),
-            AstPayload::ElementExpression { elements, .. } => {
-                for element in elements {
-                    for child in element.args.args.iter_mut().map(|value| &mut value.value) {
-                        visit(child);
-                    }
-                    if let Some(child) = element.array_index.as_deref_mut() {
-                        visit(child);
-                    }
-                }
-            }
-            _ => {}
-        }
+        visit_children!(self, visit, mut);
     }
 }
 

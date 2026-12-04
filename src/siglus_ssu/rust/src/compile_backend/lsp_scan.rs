@@ -2,7 +2,7 @@ use super::ast::{AstNode, AstPayload, Parameter};
 use super::bs::compile_root;
 use super::ca::{CharacterAnalyzer, ReplaceUse};
 use super::codes::RuntimeCodes;
-use super::config::{CompileConstants, extract_item, parse_compile_constants};
+use super::config::{extract_item, parse_compile_constants};
 use super::form_table::FormTable;
 use super::ia::{IaData, IaScratch, IncAnalyzer, IncSidecar};
 use super::la::{Atom, LexResult, lex_scene_text};
@@ -52,13 +52,7 @@ struct SourceToken<'a> {
 #[pyclass]
 pub struct NativeLspProject {
     base_ia: IaData,
-    source_files: Vec<(PyBackedStr, Vec<Vec<char>>)>,
-}
-
-fn build_base_ia(constants: &CompileConstants) -> Result<IaData, String> {
-    let codes = RuntimeCodes::from_constants(constants)?;
-    let data = IaData::new(FormTable::from_constants(constants)?, codes);
-    Ok(data)
+    source_files: Vec<(PyBackedStr, Vec<String>)>,
 }
 
 fn build_inc_project(mut data: IaData, inc_docs: &Bound<'_, PyList>) -> Result<IaData, String> {
@@ -90,22 +84,18 @@ pub fn lsp_build_project(
     config: Bound<'_, PyAny>,
 ) -> PyResult<Py<NativeLspProject>> {
     let dict = config.cast_into::<PyDict>()?;
-    let constants = parse_compile_constants(extract_item(&dict, "constants")?)?;
+    let constants = parse_compile_constants(&extract_item(&dict, "constants")?)?;
     let inc_docs = extract_item::<Bound<'_, PyList>>(&dict, "inc_docs")?;
-    let base_ia = build_inc_project(
-        build_base_ia(&constants).map_err(PyRuntimeError::new_err)?,
-        &inc_docs,
-    )
-    .map_err(PyRuntimeError::new_err)?;
+    let codes = RuntimeCodes::from_constants(&constants).map_err(PyRuntimeError::new_err)?;
+    let forms = FormTable::from_constants(&constants).map_err(PyRuntimeError::new_err)?;
+    let base_ia =
+        build_inc_project(IaData::new(forms, codes), &inc_docs).map_err(PyRuntimeError::new_err)?;
     let source_files = inc_docs
         .iter()
         .map(|item| {
             let item = item.cast::<PyDict>()?;
             let text: String = extract_item(item, "text")?;
-            let lines = text
-                .split('\n')
-                .map(|line| line.chars().collect())
-                .collect();
+            let lines = text.split('\n').map(str::to_owned).collect();
             Ok((extract_item(item, "path")?, lines))
         })
         .collect::<PyResult<Vec<_>>>()?;
@@ -133,24 +123,25 @@ fn record_to_py<'py>(py: Python<'py>, record: &LspDefinition<'_>) -> PyResult<Bo
     Ok(dict)
 }
 
-fn diagnostic_result(py: Python<'_>) -> PyResult<Py<PyDict>> {
-    let out = PyDict::new(py);
-    out.set_item("handled", true)?;
-    out.set_item("has_diagnostics", true)?;
-    Ok(out.unbind())
-}
-
-fn token_matches_text(source_lines: &[Vec<char>], token: &SourceToken<'_>) -> bool {
-    let Some(line) = source_lines.get(token.line) else {
+fn token_matches_text(line: Option<&str>, token: &SourceToken<'_>) -> bool {
+    let Some(line) = line else {
         return false;
     };
     if token.start_char >= token.end_char || token.end_char > line.len() {
         return false;
     }
-    line[token.start_char..token.end_char]
-        .iter()
-        .map(char::to_ascii_lowercase)
-        .eq(token.text.chars().map(|ch| ch.to_ascii_lowercase()))
+    let prefix = &line.as_bytes()[..token.end_char];
+    if prefix.is_ascii() {
+        return prefix[token.start_char..].eq_ignore_ascii_case(token.text.as_bytes());
+    }
+    let width = token.end_char - token.start_char;
+    token.text.chars().count() == width
+        && line
+            .chars()
+            .skip(token.start_char)
+            .take(width)
+            .map(|ch| ch.to_ascii_lowercase())
+            .eq(token.text.chars().map(|ch| ch.to_ascii_lowercase()))
 }
 
 fn token_span_from_atom<'a>(
@@ -241,24 +232,18 @@ fn collect_definitions_node<'a>(
     node: &AstNode<'_>,
     lex: &LexResult,
     path: &'a PyBackedStr,
-    current_command: &str,
     scene_scope: &str,
     document_details: bool,
     document_symbols: &mut Vec<LspDefinition<'a>>,
 ) {
-    let mut pending = vec![(node, current_command)];
+    let mut pending = vec![(node, "")];
+    let mut children = Vec::new();
     while let Some((node, current_command)) = pending.pop() {
-        let mut children = Vec::new();
+        let mut child_command = current_command;
         match &node.payload {
-            AstPayload::Root(items) => {
-                for item in items {
-                    children.push((item, current_command));
-                }
-            }
             AstPayload::Label { index } => {
-                let name = label_name(lex, *index);
                 let record = LspDefinition {
-                    name: name.clone(),
+                    name: label_name(lex, *index),
                     path,
                     line: node.line.max(1),
                     kind: "label".to_string(),
@@ -273,9 +258,8 @@ fn collect_definitions_node<'a>(
                 document_symbols.push(record);
             }
             AstPayload::ZLabel { z_index, .. } => {
-                let name = format!("#z{z_index}");
                 let record = LspDefinition {
-                    name: name.clone(),
+                    name: format!("#z{z_index}"),
                     path,
                     line: node.line.max(1),
                     kind: "z_label".to_string(),
@@ -294,7 +278,6 @@ fn collect_definitions_node<'a>(
                 name_atom,
                 form,
                 parameters,
-                body,
                 ..
             } => {
                 let signature = format!("{}{} -> {}", name, format_arg_list(parameters), form.name);
@@ -330,9 +313,7 @@ fn collect_definitions_node<'a>(
                         document_symbols.push(record);
                     }
                 }
-                for item in body {
-                    children.push((item, *name));
-                }
+                child_command = name;
             }
             AstPayload::DefProperty {
                 name,
@@ -360,66 +341,27 @@ fn collect_definitions_node<'a>(
                 };
                 document_symbols.push(record);
             }
-            AstPayload::If { branches } => {
-                for branch in branches {
-                    for item in &branch.body {
-                        children.push((item, current_command));
-                    }
-                }
-            }
-            AstPayload::For {
-                init, update, body, ..
-            } => {
-                for item in init {
-                    children.push((item, current_command));
-                }
-                for item in update {
-                    children.push((item, current_command));
-                }
-                for item in body {
-                    children.push((item, current_command));
-                }
-            }
-            AstPayload::While { body, .. } => {
-                for item in body {
-                    children.push((item, current_command));
-                }
-            }
-            AstPayload::Switch {
-                cases,
-                default_body,
-                ..
-            } => {
-                for case in cases {
-                    for item in &case.body {
-                        children.push((item, current_command));
-                    }
-                }
-                if let Some(body) = default_body {
-                    for item in body {
-                        children.push((item, current_command));
-                    }
-                }
-            }
             _ => {}
         }
-        pending.extend(children.into_iter().rev());
+        node.payload
+            .visit_statement_children(|child| children.push((child, child_command)));
+        pending.extend(children.drain(..).rev());
     }
 }
 
 struct SourceFiles<'p, 's> {
-    scene: (&'p PyBackedStr, &'s [Vec<char>]),
-    includes: &'p [(PyBackedStr, Vec<Vec<char>>)],
+    scene: (&'p PyBackedStr, &'s [&'s str]),
+    includes: &'p [(PyBackedStr, Vec<String>)],
 }
 
 impl<'p: 's, 's> SourceFiles<'p, 's> {
-    fn get(&self, source_id: isize) -> Option<(&'p PyBackedStr, &'s [Vec<char>])> {
+    fn get(&self, source_id: isize, line: usize) -> Option<(&'p PyBackedStr, Option<&'s str>)> {
         match source_id {
-            0 => Some(self.scene),
+            0 => Some((self.scene.0, self.scene.1.get(line).copied())),
             id if id > 0 => self
                 .includes
                 .get(id as usize - 1)
-                .map(|(path, lines)| (path, lines.as_slice())),
+                .map(|(path, lines)| (path, lines.get(line).map(String::as_str))),
             _ => None,
         }
     }
@@ -452,11 +394,11 @@ fn collect_occurrences<'p>(
             unmapped_bindings.push(symbol_id);
             return;
         };
-        let Some((path, lines)) = input.source_files.get(token.source_id) else {
+        let Some((path, line)) = input.source_files.get(token.source_id, token.line) else {
             unmapped_bindings.push(symbol_id);
             return;
         };
-        if !token_matches_text(lines, &token) {
+        if !token_matches_text(line, &token) {
             unmapped_bindings.push(symbol_id);
             return;
         }
@@ -486,7 +428,9 @@ fn collect_occurrences<'p>(
     let codes = &input.project.base_ia.codes.la;
     let mut declaration_positions = None;
     for atom in &input.lex.atom_list {
-        if let Some((kind, identity, declaration, parameter)) = input.bindings.get(&atom.id) {
+        if atom.atom_type == codes.unknown
+            && let Some((kind, identity, declaration, parameter)) = input.bindings.get(&atom.id)
+        {
             let name = input
                 .lex
                 .unknown_list
@@ -622,7 +566,7 @@ fn add_inline_inc_definitions<'a>(
     path_identity: &str,
 ) {
     for decl in &sidecar.decls {
-        let Some((path, _)) = source_files.get(decl.source_id) else {
+        let Some((path, _)) = source_files.get(decl.source_id, decl.line.saturating_sub(1)) else {
             continue;
         };
         if decl.name.is_empty() {
@@ -665,18 +609,13 @@ fn scene_commands<'a, 's>(
         .filter(|record| record.kind == "command" && record.scope == scene_scope)
         .collect::<Vec<_>>();
     out.sort_by(|left, right| {
-        (
-            left.path.as_str(),
-            left.line,
-            left.start_char,
-            left.name.to_ascii_lowercase(),
-        )
-            .cmp(&(
-                right.path.as_str(),
-                right.line,
-                right.start_char,
-                right.name.to_ascii_lowercase(),
-            ))
+        (left.path.as_str(), left.line, left.start_char)
+            .cmp(&(right.path.as_str(), right.line, right.start_char))
+            .then_with(|| {
+                left.name
+                    .to_ascii_lowercase()
+                    .cmp(&right.name.to_ascii_lowercase())
+            })
     });
     out
 }
@@ -685,7 +624,6 @@ type ReadFlagSpans = Vec<Vec<(usize, usize, usize)>>;
 
 struct ScannedScene<'a> {
     document_symbols: Vec<LspDefinition<'a>>,
-    scene_scope: String,
     occurrences: Vec<LspOccurrence<'a>>,
     unmapped_bindings: Vec<String>,
     read_flag_ranges: Option<ReadFlagSpans>,
@@ -699,10 +637,11 @@ fn scan_document<'a>(
     run_bs: bool,
     read_flags: bool,
 ) -> Option<ScannedScene<'a>> {
-    let source_text = text.replace('\r', "");
+    let normalized = text.contains('\r').then(|| text.replace('\r', ""));
+    let source_text = normalized.as_deref().unwrap_or(text);
     let mut ia_data = project.base_ia.for_scene();
     let mut ca = CharacterAnalyzer::<false>::new_with_usage_tracking(true);
-    let file1 = match ca.analyze_file_1(&source_text) {
+    let file1 = match ca.analyze_file_1(source_text) {
         Ok(value) => value,
         Err(()) => {
             return None;
@@ -794,15 +733,11 @@ fn scan_document<'a>(
         &root,
         &lex,
         path,
-        "",
         scene_scope,
         run_bs,
         &mut document_symbols,
     );
-    let source_lines = source_text
-        .split('\n')
-        .map(|line| line.chars().collect::<Vec<_>>())
-        .collect::<Vec<_>>();
+    let source_lines = source_text.split('\n').collect::<Vec<_>>();
     let source_files = SourceFiles {
         scene: (path, &source_lines),
         includes: &project.source_files,
@@ -821,8 +756,9 @@ fn scan_document<'a>(
                 record.name.clone()
             };
             if let Some(token) = token_span_from_atom(&lex, atom, &name)
-                && let Some((source_path, source_lines)) = source_files.get(token.source_id)
-                && token_matches_text(source_lines, &token)
+                && let Some((source_path, source_line)) =
+                    source_files.get(token.source_id, token.line)
+                && token_matches_text(source_line, &token)
             {
                 record.path = source_path;
                 record.line = token.line + 1;
@@ -859,7 +795,6 @@ fn scan_document<'a>(
     });
     Some(ScannedScene {
         document_symbols,
-        scene_scope: scene_scope.to_owned(),
         occurrences,
         unmapped_bindings,
         read_flag_ranges,
@@ -921,38 +856,34 @@ pub fn lsp_scan_document(
     text: &str,
     run_bs: bool,
     read_flags: bool,
-) -> PyResult<Py<PyDict>> {
+) -> PyResult<Option<Py<PyDict>>> {
     let project = &*project;
     let Some(scene) =
         py.detach(|| scan_document(project, path, path_identity, text, run_bs, read_flags))
     else {
-        return diagnostic_result(py);
-    };
-    let commands = if run_bs {
-        Vec::new()
-    } else {
-        scene_commands(&scene.document_symbols, &scene.scene_scope)
+        return Ok(None);
     };
     let out = PyDict::new(py);
-    out.set_item("handled", true)?;
-    out.set_item("has_diagnostics", false)?;
-    let py_commands = PyList::empty(py);
-    for record in &commands {
-        py_commands.append(record_to_py(py, record)?)?;
-    }
-    out.set_item("commands", py_commands)?;
-    let (groups, positions) = py
-        .detach(|| pack_occurrences(&scene.occurrences))
-        .ok_or_else(|| PyOverflowError::new_err("LSP occurrence positions out of range"))?;
-    out.set_item("occurrences", (groups, PyBytes::new(py, &positions)))?;
-    out.set_item("unmapped_bindings", scene.unmapped_bindings)?;
-    let py_document_symbols = PyList::empty(py);
+    let records = PyList::empty(py);
     if run_bs {
         for record in &scene.document_symbols {
-            py_document_symbols.append(record_to_py(py, record)?)?;
+            records.append(record_to_py(py, record)?)?;
         }
+        out.set_item("document_symbols", records)?;
+        if let Some(read_flag_ranges) = scene.read_flag_ranges {
+            out.set_item("read_flag_ranges", read_flag_ranges)?;
+        }
+    } else {
+        let scene_scope = &project.base_ia.codes.forms.scene.name;
+        for record in scene_commands(&scene.document_symbols, scene_scope) {
+            records.append(record_to_py(py, record)?)?;
+        }
+        out.set_item("commands", records)?;
+        let (groups, positions) = py
+            .detach(|| pack_occurrences(&scene.occurrences))
+            .ok_or_else(|| PyOverflowError::new_err("LSP occurrence positions out of range"))?;
+        out.set_item("occurrences", (groups, PyBytes::new(py, &positions)))?;
+        out.set_item("unmapped_bindings", scene.unmapped_bindings)?;
     }
-    out.set_item("document_symbols", py_document_symbols)?;
-    out.set_item("read_flag_ranges", scene.read_flag_ranges)?;
-    Ok(out.unbind())
+    Ok(Some(out.unbind()))
 }

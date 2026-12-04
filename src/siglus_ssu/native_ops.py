@@ -45,26 +45,6 @@ def compile_project_native(config, *, check=False):
         }
 
 
-def build_lsp_project_native(config):
-    if not _USE_NATIVE or _runtime._LEGACY_FULL:
-        return None
-    return native_accel.lsp_build_project(config)
-
-
-def scan_lsp_document_native(
-    project, path: str, text: str, run_bs: bool = False, read_flags: bool = False
-):
-    if not _USE_NATIVE or _runtime._LEGACY_FULL or project is None:
-        return None
-    from .path_policy import windows_filename_key
-
-    path = os.path.abspath(path)
-    path_identity = windows_filename_key(path)
-    return native_accel.lsp_scan_document(
-        project, path, path_identity, text, bool(run_bs), bool(read_flags)
-    )
-
-
 def _native_compile_constants_config():
     from .common import system_element_definitions
 
@@ -180,7 +160,7 @@ def _native_compile_constants_config():
 
 
 @lru_cache(maxsize=4)
-def _disam_native_config_cached(_profile, scene_string_xor_multiplier):
+def _disam_native_config_cached(profile, _scene_string_xor_multiplier):
     from .common import scn_expression_tables
 
     names = (
@@ -218,7 +198,7 @@ def _disam_native_config_cached(_profile, scene_string_xor_multiplier):
     return native_accel.disam_config(
         {
             "constants": constants,
-            "tables": scn_expression_tables(_profile),
+            "tables": scn_expression_tables(profile),
             "compiler": _native_compile_constants_config(),
         }
     )

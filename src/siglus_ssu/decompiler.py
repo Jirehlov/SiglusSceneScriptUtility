@@ -2268,9 +2268,6 @@ class _Decompiler:
                 tail = f"[{size_val:d}]"
         return _format_property_decl("property", name, form, tail)
 
-    def _has_explicit_compound_assign(self, ops):
-        return any(ev["op"] == "CD_COPY_ELM" for ev in ops)
-
     def _next_meaningful_simple_op(self, ops, start_idx):
         for j in range(start_idx + 1, len(ops)):
             op = ops[j]["op"]
@@ -2329,11 +2326,9 @@ class _Decompiler:
         if empty_switch is not None:
             return empty_switch
         parts = []
-        assign_ctx = (
-            self._merge_ctx(ctx, allow_compound_assign=True)
-            if self._has_explicit_compound_assign(ops)
-            else ctx
-        )
+        assign_ctx = ctx
+        if any(event["op"] == "CD_COPY_ELM" for event in ops):
+            assign_ctx = self._merge_ctx(ctx, allow_compound_assign=True)
         fm_void = C._FORM_CODE[C.FM_VOID]
         for idx, ev in enumerate(ops):
             op = ev["op"]

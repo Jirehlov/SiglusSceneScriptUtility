@@ -381,10 +381,6 @@ pub fn read_compile_sources(paths: &[PathBuf], workers: usize) -> Result<Vec<Vec
         .collect()
 }
 
-pub fn supported(config: &CompileConfig) -> bool {
-    !config.options.dat_repack
-}
-
 fn format_path_error(path: &Path, error: std::io::Error) -> String {
     if error.kind() == std::io::ErrorKind::NotFound {
         format!("[Errno 2] No such file or directory: '{}'", path.display())
@@ -644,22 +640,18 @@ fn merge_source_stats(dst: &mut SourceStats, src: SourceStats) {
             inc_counter(&mut dst.preprocess, key, value);
         }
     }
-    for (key, value) in src.inc {
-        inc_counter(&mut dst.inc, key, value);
-    }
-    for (key, value) in src.directives {
-        inc_counter(&mut dst.directives, key, value);
-    }
-    for (key, value) in src.strings {
-        inc_counter(&mut dst.strings, key, value);
+    for (target, source) in [
+        (&mut dst.inc, src.inc),
+        (&mut dst.directives, src.directives),
+        (&mut dst.strings, src.strings),
+        (&mut dst.statements, src.statements),
+        (&mut dst.labels, src.labels),
+    ] {
+        for (key, value) in source {
+            inc_counter(target, key, value);
+        }
     }
     dst.top_string_scenes.extend(src.top_string_scenes);
-    for (key, value) in src.statements {
-        inc_counter(&mut dst.statements, key, value);
-    }
-    for (key, value) in src.labels {
-        inc_counter(&mut dst.labels, key, value);
-    }
     for key in ["named_args", "default_arg_fills"] {
         inc_counter(
             &mut dst.expressions,
@@ -675,14 +667,14 @@ fn merge_source_stats(dst: &mut SourceStats, src: SourceStats) {
             .copied()
             .unwrap_or_default(),
     );
-    for (key, value) in src.assign_ops {
-        inc_counter(&mut dst.assign_ops, key, value);
-    }
-    for (key, value) in src.unary_op_kinds {
-        inc_counter(&mut dst.unary_op_kinds, key, value);
-    }
-    for (key, value) in src.binary_op_kinds {
-        inc_counter(&mut dst.binary_op_kinds, key, value);
+    for (target, source) in [
+        (&mut dst.assign_ops, src.assign_ops),
+        (&mut dst.unary_op_kinds, src.unary_op_kinds),
+        (&mut dst.binary_op_kinds, src.binary_op_kinds),
+    ] {
+        for (key, value) in source {
+            inc_counter(target, key, value);
+        }
     }
     dst.unique_strings.extend(src.unique_strings);
     dst.unique_speakers.extend(src.unique_speakers);
@@ -707,67 +699,37 @@ fn inc_operator_counter<const ASSIGNMENT: bool>(
     operator: i32,
     unary: bool,
 ) {
-    let symbol = if unary {
-        if operator == codes.op.plus {
-            Some(if ASSIGNMENT { "+=" } else { "+" })
-        } else if operator == codes.op.minus {
-            Some(if ASSIGNMENT { "-=" } else { "-" })
-        } else if operator == codes.op.tilde {
-            Some(if ASSIGNMENT { "~=" } else { "~" })
-        } else {
-            None
-        }
-    } else if operator == codes.op.plus {
-        Some(if ASSIGNMENT { "+=" } else { "+" })
-    } else if operator == codes.op.minus {
-        Some(if ASSIGNMENT { "-=" } else { "-" })
-    } else if operator == codes.op.multiple {
-        Some(if ASSIGNMENT { "*=" } else { "*" })
-    } else if operator == codes.op.divide {
-        Some(if ASSIGNMENT { "/=" } else { "/" })
-    } else if operator == codes.op.remainder {
-        Some(if ASSIGNMENT { "%=" } else { "%" })
-    } else if operator == codes.op.equal {
-        Some(if ASSIGNMENT { "===" } else { "==" })
-    } else if operator == codes.op.not_equal {
-        Some(if ASSIGNMENT { "!==" } else { "!=" })
-    } else if operator == codes.op.greater {
-        Some(if ASSIGNMENT { ">=" } else { ">" })
-    } else if operator == codes.op.greater_equal {
-        Some(if ASSIGNMENT { ">==" } else { ">=" })
-    } else if operator == codes.op.less {
-        Some(if ASSIGNMENT { "<=" } else { "<" })
-    } else if operator == codes.op.less_equal {
-        Some(if ASSIGNMENT { "<==" } else { "<=" })
-    } else if operator == codes.op.logical_and {
-        Some(if ASSIGNMENT { "&&=" } else { "&&" })
-    } else if operator == codes.op.logical_or {
-        Some(if ASSIGNMENT { "||=" } else { "||" })
-    } else if operator == codes.op.and {
-        Some(if ASSIGNMENT { "&=" } else { "&" })
-    } else if operator == codes.op.or {
-        Some(if ASSIGNMENT { "|=" } else { "|" })
-    } else if operator == codes.op.hat {
-        Some(if ASSIGNMENT { "^=" } else { "^" })
-    } else if operator == codes.op.sl {
-        Some(if ASSIGNMENT { "<<=" } else { "<<" })
-    } else if operator == codes.op.sr {
-        Some(if ASSIGNMENT { ">>=" } else { ">>" })
-    } else if operator == codes.op.sr3 {
-        Some(if ASSIGNMENT { ">>>=" } else { ">>>" })
-    } else if operator == codes.op.tilde {
-        Some(if ASSIGNMENT { "~=" } else { "~" })
+    let symbols = [
+        (codes.op.plus, "+", "+="),
+        (codes.op.minus, "-", "-="),
+        (codes.op.multiple, "*", "*="),
+        (codes.op.divide, "/", "/="),
+        (codes.op.remainder, "%", "%="),
+        (codes.op.equal, "==", "==="),
+        (codes.op.not_equal, "!=", "!=="),
+        (codes.op.greater, ">", ">="),
+        (codes.op.greater_equal, ">=", ">=="),
+        (codes.op.less, "<", "<="),
+        (codes.op.less_equal, "<=", "<=="),
+        (codes.op.logical_and, "&&", "&&="),
+        (codes.op.logical_or, "||", "||="),
+        (codes.op.and, "&", "&="),
+        (codes.op.or, "|", "|="),
+        (codes.op.hat, "^", "^="),
+        (codes.op.sl, "<<", "<<="),
+        (codes.op.sr, ">>", ">>="),
+        (codes.op.sr3, ">>>", ">>>="),
+        (codes.op.tilde, "~", "~="),
+    ];
+    let valid_unary = [codes.op.plus, codes.op.minus, codes.op.tilde];
+    if (!unary || valid_unary.contains(&operator))
+        && let Some((_, infix, assignment)) =
+            symbols.into_iter().find(|(code, _, _)| *code == operator)
+    {
+        inc_counter(counter, if ASSIGNMENT { assignment } else { infix }, 1);
     } else {
-        None
-    };
-    if let Some(symbol) = symbol {
-        inc_counter(counter, symbol, 1);
-        return;
-    }
-    if ASSIGNMENT {
-        inc_counter(counter, format!("op{operator}="), 1);
-    } else {
-        inc_counter(counter, format!("op{operator}"), 1);
+        let suffix = if ASSIGNMENT { "=" } else { "" };
+        inc_counter(counter, format!("op{operator}{suffix}"), 1);
     }
 }
 
@@ -780,11 +742,6 @@ fn visit_statement_stats(
     let mut children = Vec::new();
     while let Some(node) = pending.pop() {
         match &node.payload {
-            AstPayload::Root(items) => {
-                for item in items {
-                    children.push(item);
-                }
-            }
             AstPayload::Label { .. } => {
                 *ctx.label_def_count += 1;
             }
@@ -794,16 +751,11 @@ fn visit_statement_stats(
             AstPayload::DefProperty { .. } => {
                 inc_counter(&mut stats.statements, "property_def", 1);
             }
-            AstPayload::DefCommand {
-                command_id, body, ..
-            } => {
+            AstPayload::DefCommand { command_id, .. } => {
                 if *command_id >= 0 && *command_id < ctx.inc_command_cnt {
                     inc_counter(&mut stats.directives, "global_command_implementations", 1);
                 } else {
                     inc_counter(&mut stats.directives, "scene_command_definitions", 1);
-                }
-                for item in body {
-                    children.push(item);
                 }
             }
             AstPayload::Goto { kind, .. } => match kind {
@@ -814,33 +766,17 @@ fn visit_statement_stats(
             AstPayload::Return { .. } => inc_counter(&mut stats.statements, "return", 1),
             AstPayload::If { branches } => {
                 inc_counter(&mut stats.statements, "if", 1);
-                for (index, branch) in branches.iter().enumerate() {
-                    if index > 0 {
-                        if branch.condition.is_some() {
-                            inc_counter(&mut stats.statements, "elseif", 1);
-                        } else {
-                            inc_counter(&mut stats.statements, "else", 1);
-                        }
-                    }
-                    for item in &branch.body {
-                        children.push(item);
-                    }
+                for branch in branches.iter().skip(1) {
+                    let kind = if branch.condition.is_some() {
+                        "elseif"
+                    } else {
+                        "else"
+                    };
+                    inc_counter(&mut stats.statements, kind, 1);
                 }
             }
-            AstPayload::For {
-                init, update, body, ..
-            } => {
-                inc_counter(&mut stats.statements, "for", 1);
-                for item in init.iter().chain(update.iter()).chain(body.iter()) {
-                    children.push(item);
-                }
-            }
-            AstPayload::While { body, .. } => {
-                inc_counter(&mut stats.statements, "while", 1);
-                for item in body {
-                    children.push(item);
-                }
-            }
+            AstPayload::For { .. } => inc_counter(&mut stats.statements, "for", 1),
+            AstPayload::While { .. } => inc_counter(&mut stats.statements, "while", 1),
             AstPayload::Continue => inc_counter(&mut stats.statements, "continue", 1),
             AstPayload::Break => inc_counter(&mut stats.statements, "break", 1),
             AstPayload::Switch {
@@ -849,17 +785,11 @@ fn visit_statement_stats(
                 ..
             } => {
                 inc_counter(&mut stats.statements, "switch", 1);
-                for case in cases {
-                    inc_counter(&mut stats.statements, "case", 1);
-                    for item in &case.body {
-                        children.push(item);
-                    }
+                if !cases.is_empty() {
+                    inc_counter(&mut stats.statements, "case", cases.len());
                 }
-                if let Some(body) = default_body {
+                if default_body.is_some() {
                     inc_counter(&mut stats.statements, "default", 1);
-                    for item in body {
-                        children.push(item);
-                    }
                 }
             }
             AstPayload::Command { .. } => inc_counter(&mut stats.statements, "command_call", 1),
@@ -879,6 +809,8 @@ fn visit_statement_stats(
             }
             _ => {}
         }
+        node.payload
+            .visit_statement_children(|child| children.push(child));
         pending.extend(children.drain(..).rev());
     }
 }
@@ -1609,24 +1541,7 @@ fn compile_project_inner<const FULL_STATS: bool>(
         record_stage_time(stage_times, "IA", stage_start);
     }
     let input_dir = Path::new(&config.input_dir);
-    let mut rand = MsvcRand::new(
-        config
-            .options
-            .set_shuffle
-            .as_deref()
-            .and_then(|value| {
-                let value = value.trim();
-                if let Some(hex) = value
-                    .strip_prefix("0x")
-                    .or_else(|| value.strip_prefix("0X"))
-                {
-                    u32::from_str_radix(hex, 16).ok()
-                } else {
-                    value.parse::<u32>().ok()
-                }
-            })
-            .unwrap_or(1),
-    );
+    let mut rand = MsvcRand::new(config.options.initial_seed);
     let compile_targets = config
         .cache
         .compile_scene_names

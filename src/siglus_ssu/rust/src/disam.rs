@@ -1946,94 +1946,53 @@ pub fn disassemble_scn_bytes(
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Opcode {
-    None,
-    Nl,
-    Push,
-    Pop,
-    Copy,
-    Property,
-    CopyElm,
-    DecProp,
-    ElmPoint,
-    Arg,
-    Goto,
-    GotoTrue,
-    GotoFalse,
-    Gosub,
-    GosubStr,
-    Return,
-    Eof,
-    Assign,
-    Operate1,
-    Operate2,
-    Command,
-    Text,
-    Name,
-    SelStart,
-    SelEnd,
-    Unknown(u8),
+macro_rules! define_opcodes {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Opcode {
+            $($variant,)+
+            Unknown(u8),
+        }
+
+        impl Opcode {
+            const KNOWN: &'static [Self] = &[$(Self::$variant,)+];
+
+            fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                    Self::Unknown(_) => "",
+                }
+            }
+        }
+    };
 }
 
-impl Opcode {
-    const KNOWN: [Self; 25] = [
-        Self::None,
-        Self::Nl,
-        Self::Push,
-        Self::Pop,
-        Self::Copy,
-        Self::Property,
-        Self::CopyElm,
-        Self::DecProp,
-        Self::ElmPoint,
-        Self::Arg,
-        Self::Goto,
-        Self::GotoTrue,
-        Self::GotoFalse,
-        Self::Gosub,
-        Self::GosubStr,
-        Self::Return,
-        Self::Eof,
-        Self::Assign,
-        Self::Operate1,
-        Self::Operate2,
-        Self::Command,
-        Self::Text,
-        Self::Name,
-        Self::SelStart,
-        Self::SelEnd,
-    ];
-    fn name(self) -> &'static str {
-        match self {
-            Self::None => "CD_NONE",
-            Self::Nl => "CD_NL",
-            Self::Push => "CD_PUSH",
-            Self::Pop => "CD_POP",
-            Self::Copy => "CD_COPY",
-            Self::Property => "CD_PROPERTY",
-            Self::CopyElm => "CD_COPY_ELM",
-            Self::DecProp => "CD_DEC_PROP",
-            Self::ElmPoint => "CD_ELM_POINT",
-            Self::Arg => "CD_ARG",
-            Self::Goto => "CD_GOTO",
-            Self::GotoTrue => "CD_GOTO_TRUE",
-            Self::GotoFalse => "CD_GOTO_FALSE",
-            Self::Gosub => "CD_GOSUB",
-            Self::GosubStr => "CD_GOSUBSTR",
-            Self::Return => "CD_RETURN",
-            Self::Eof => "CD_EOF",
-            Self::Assign => "CD_ASSIGN",
-            Self::Operate1 => "CD_OPERATE_1",
-            Self::Operate2 => "CD_OPERATE_2",
-            Self::Command => "CD_COMMAND",
-            Self::Text => "CD_TEXT",
-            Self::Name => "CD_NAME",
-            Self::SelStart => "CD_SEL_BLOCK_START",
-            Self::SelEnd => "CD_SEL_BLOCK_END",
-            Self::Unknown(_) => "",
-        }
-    }
+define_opcodes! {
+    None => "CD_NONE",
+    Nl => "CD_NL",
+    Push => "CD_PUSH",
+    Pop => "CD_POP",
+    Copy => "CD_COPY",
+    Property => "CD_PROPERTY",
+    CopyElm => "CD_COPY_ELM",
+    DecProp => "CD_DEC_PROP",
+    ElmPoint => "CD_ELM_POINT",
+    Arg => "CD_ARG",
+    Goto => "CD_GOTO",
+    GotoTrue => "CD_GOTO_TRUE",
+    GotoFalse => "CD_GOTO_FALSE",
+    Gosub => "CD_GOSUB",
+    GosubStr => "CD_GOSUBSTR",
+    Return => "CD_RETURN",
+    Eof => "CD_EOF",
+    Assign => "CD_ASSIGN",
+    Operate1 => "CD_OPERATE_1",
+    Operate2 => "CD_OPERATE_2",
+    Command => "CD_COMMAND",
+    Text => "CD_TEXT",
+    Name => "CD_NAME",
+    SelStart => "CD_SEL_BLOCK_START",
+    SelEnd => "CD_SEL_BLOCK_END",
 }
 
 type SourceText = Arc<Text>;
@@ -2400,7 +2359,7 @@ impl NativeTables {
             );
         }
         let mut opcodes = std::array::from_fn(|index| Opcode::Unknown(index as u8));
-        for op in Opcode::KNOWN {
+        for &op in Opcode::KNOWN {
             opcodes[code(op.name())? as usize] = op;
         }
         let mut read_flag_commands = std::collections::HashSet::new();

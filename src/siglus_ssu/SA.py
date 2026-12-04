@@ -7,6 +7,27 @@ def N(ln, **k):
     return {"node_line": ln, "node_form": 0, "node_type": 0, "node_sub_type": 0, **k}
 
 
+def statement_blocks(sentence, node_type):
+    if node_type == C.NT_S_DEF_CMD:
+        yield sentence["def_cmd"]["block"]["sentense_list"]
+    elif node_type == C.NT_S_IF:
+        for branch in sentence["If"]["sub"]:
+            yield branch["block"]
+    elif node_type == C.NT_S_FOR:
+        loop = sentence["For"]
+        yield loop["init"]
+        yield loop["loop"]
+        yield loop["block"]
+    elif node_type == C.NT_S_WHILE:
+        yield sentence["While"]["block"]
+    elif node_type == C.NT_S_SWITCH:
+        switch = sentence["Switch"]
+        for case in switch["case"]:
+            yield case["block"]
+        if switch["Default"] is not None:
+            yield switch["Default"]["block"]
+
+
 class SA:
     def __init__(s, piad, plad):
         s.piad = piad
@@ -118,18 +139,24 @@ class SA:
             return 0, i, None
         return 1, i + 1, N(a.get("line", 0), atom=normalize_atom(a))
 
-    def sa_ss(s):
-        p = 0
-        err = s.last
-        ss = N(s._a(p).get("line", 0), sentense_list=[])
-        while s._a(p).get("type") != C.LA_T["NONE"]:
-            ok, p2, sen = s.sa_sentence(p)
+    @iterative_method
+    def sa_statement_list(s, p, *end_types):
+        statements = []
+        end_types = (C.LA_T["NONE"], *end_types)
+        while s._a(p).get("type") not in end_types:
+            ok, next_pos, statement = yield (s.sa_sentence, p)
             if not ok:
-                return 0, p, ss
-            ss["sentense_list"].append(sen)
-            p = p2
-        s.last = err
-        return 1, p, ss
+                return 0, p, statements
+            statements.append(statement)
+            p = next_pos
+        return 1, p, statements
+
+    def sa_ss(s):
+        err = s.last
+        ok, p, statements = s.sa_statement_list(0)
+        if ok:
+            s.last = err
+        return ok, p, N(s._a(0).get("line", 0), sentense_list=statements)
 
     @iterative_method
     def sa_block(s, i):
@@ -138,19 +165,47 @@ class SA:
         ok, p, ob = s.sa_atom(p, C.LA_T["OPEN_BRACE"])
         if not ok:
             return 0, i, None
-        b = N(s._a(i).get("line", 0), open_b=ob, close_b=None, sentense_list=[])
-        while s._a(p).get("type") not in (C.LA_T["NONE"], C.LA_T["CLOSE_BRACE"]):
-            ok, p2, sen = yield (s.sa_sentence, p)
-            if not ok:
-                return s.error("TNMSERR_SA_BLOCK_ILLEGAL_SENTENCE", s._a(p)), i, None
-            b["sentense_list"].append(sen)
-            p = p2
+        ok, p, statements = yield (s.sa_statement_list, p, C.LA_T["CLOSE_BRACE"])
+        if not ok:
+            return s.error("TNMSERR_SA_BLOCK_ILLEGAL_SENTENCE", s._a(p)), i, None
         ok, p, cb = s.sa_atom(p, C.LA_T["CLOSE_BRACE"])
         if not ok:
             return s.error("TNMSERR_SA_BLOCK_NO_CLOSE_BRACE", ob["atom"]), i, None
-        b["close_b"] = cb
         s.last = err
-        return 1, p, b
+        return (
+            1,
+            p,
+            N(s._a(i).get("line", 0), open_b=ob, close_b=cb, sentense_list=statements),
+        )
+
+    @iterative_method
+    def sa_control_block(s, p, keyword, kind):
+        prefix = f"TNMSERR_SA_{kind}"
+        ok, p, opening = s.sa_atom(p, C.LA_T["OPEN_BRACE"])
+        if not ok:
+            return s.error(f"{prefix}_NO_OPEN_BRACE", keyword["atom"]), p, None
+        ok, p, statements = yield (s.sa_statement_list, p, C.LA_T["CLOSE_BRACE"])
+        if not ok:
+            return s.error(f"{prefix}_ILLEGAL_BLOCK", keyword["atom"]), p, None
+        ok, p, closing = s.sa_atom(p, C.LA_T["CLOSE_BRACE"])
+        if not ok:
+            return s.error(f"{prefix}_NO_CLOSE_BRACE", opening["atom"]), p, None
+        return 1, p, {"open_b": opening, "close_b": closing, "block": statements}
+
+    @iterative_method
+    def sa_parenthesized_expression(s, p, keyword, kind, field="COND"):
+        prefix = f"TNMSERR_SA_{kind}"
+        ok, p, opening = s.sa_atom(p, C.LA_T["OPEN_PAREN"])
+        if not ok:
+            return s.error(f"{prefix}_NO_OPEN_PAREN", keyword["atom"]), p, None
+        ok, p, value = yield (s.sa_exp, p, 0)
+        if not ok:
+            return s.error(f"{prefix}_ILLEGAL_{field}", keyword["atom"]), p, None
+        ok, p, closing = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
+        if not ok:
+            anchor = opening if kind == "IF" else keyword
+            return s.error(f"{prefix}_NO_CLOSE_PAREN", anchor["atom"]), p, None
+        return 1, p, (opening, value, closing)
 
     @iterative_method
     def sa_sentence(s, i):
@@ -160,27 +215,7 @@ class SA:
         try:
             p = i
             err = s.last
-            sen = N(
-                s._a(p).get("line", 0),
-                label=None,
-                z_label=None,
-                def_cmd=None,
-                def_prop=None,
-                Goto=None,
-                Return=None,
-                If=None,
-                For=None,
-                While=None,
-                Continue=None,
-                Break=None,
-                Switch=None,
-                assign=None,
-                command=None,
-                name=None,
-                text=None,
-                eof=None,
-                is_include_sel=False,
-            )
+            sen = N(s._a(p).get("line", 0), is_include_sel=False)
             parser = s._sentence_parsers.get(s._a(p).get("type"))
             if parser is not None:
                 fn, nt, ky = parser
@@ -508,71 +543,36 @@ class SA:
         p = i
         err = s.last
         subs = []
-        for k in range(999999):
-            sub = {
-                "If": None,
-                "open_p": None,
-                "close_p": None,
-                "cond": None,
-                "open_b": None,
-                "close_b": None,
-                "block": [],
-            }
-            need = 0
-            loop_out = 0
-            if k == 0:
-                ok, p, w = s.sa_atom(p, C.LA_T["IF"])
+        for _ in range(999999):
+            kind = s._a(p).get("type")
+            if not subs:
+                if kind != C.LA_T["IF"]:
+                    return 0, i, None
+            elif kind not in (C.LA_T["ELSEIF"], C.LA_T["ELSE"]):
+                break
+            _, p, keyword = s.sa_atom(p, kind)
+            opening = condition = closing = None
+            if kind != C.LA_T["ELSE"]:
+                ok, p, parsed = yield (s.sa_parenthesized_expression, p, keyword, "IF")
                 if not ok:
                     return 0, i, None
-                sub["If"] = w
-                need = 1
-            else:
-                ok, p, w = s.sa_atom(p, C.LA_T["ELSEIF"])
-                if ok:
-                    sub["If"] = w
-                    need = 1
-                else:
-                    ok, p, w = s.sa_atom(p, C.LA_T["ELSE"])
-                    if ok:
-                        sub["If"] = w
-                        loop_out = 1
-                    else:
-                        break
-            if need:
-                ok, p, op = s.sa_atom(p, C.LA_T["OPEN_PAREN"])
-                if not ok:
-                    return s.error("TNMSERR_SA_IF_NO_OPEN_PAREN", w["atom"]), i, None
-                sub["open_p"] = op
-                ok, p, c = yield (s.sa_exp, p, 0)
-                if not ok:
-                    return s.error("TNMSERR_SA_IF_ILLEGAL_COND", w["atom"]), i, None
-                sub["cond"] = c
-                ok, p, cp = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
-                if not ok:
-                    return s.error("TNMSERR_SA_IF_NO_CLOSE_PAREN", op["atom"]), i, None
-                sub["close_p"] = cp
-            ok, p, ob = s.sa_atom(p, C.LA_T["OPEN_BRACE"])
+                opening, condition, closing = parsed
+            ok, p, body = yield (s.sa_control_block, p, keyword, "IF")
             if not ok:
-                return s.error("TNMSERR_SA_IF_NO_OPEN_BRACE", w["atom"]), i, None
-            sub["open_b"] = ob
-            while s._a(p).get("type") not in (C.LA_T["NONE"], C.LA_T["CLOSE_BRACE"]):
-                ok, p2, sen = yield (s.sa_sentence, p)
-                if not ok:
-                    return s.error("TNMSERR_SA_IF_ILLEGAL_BLOCK", w["atom"]), i, None
-                sub["block"].append(sen)
-                p = p2
-            ok, p, cb = s.sa_atom(p, C.LA_T["CLOSE_BRACE"])
-            if not ok:
-                return s.error("TNMSERR_SA_IF_NO_CLOSE_BRACE", ob["atom"]), i, None
-            sub["close_b"] = cb
-            subs.append(sub)
-            if loop_out:
+                return 0, i, None
+            subs.append(
+                {
+                    "If": keyword,
+                    "open_p": opening,
+                    "close_p": closing,
+                    "cond": condition,
+                    **body,
+                }
+            )
+            if kind == C.LA_T["ELSE"]:
                 break
-        if not subs:
-            return 0, i, None
-        n = N(s._a(i).get("line", 0), sub=subs)
         s.last = err
-        return 1, p, n
+        return 1, p, N(s._a(i).get("line", 0), sub=subs)
 
     @iterative_method
     def sa_for(s, i):
@@ -598,12 +598,9 @@ class SA:
         if not ok:
             return s.error("TNMSERR_SA_FOR_NO_OPEN_PAREN", w["atom"]), i, None
         n["open_p"] = op
-        while s._a(p).get("type") not in (C.LA_T["NONE"], C.LA_T["COMMA"]):
-            ok, p2, sen = yield (s.sa_sentence, p)
-            if not ok:
-                return s.error("TNMSERR_SA_FOR_ILLEGAL_INIT", w["atom"]), i, None
-            n["init"].append(sen)
-            p = p2
+        ok, p, n["init"] = yield (s.sa_statement_list, p, C.LA_T["COMMA"])
+        if not ok:
+            return s.error("TNMSERR_SA_FOR_ILLEGAL_INIT", w["atom"]), i, None
         ok, p, c0 = s.sa_atom(p, C.LA_T["COMMA"])
         if not ok:
             return s.error("TNMSERR_SA_FOR_NO_INIT_COMMA", w["atom"]), i, None
@@ -616,30 +613,17 @@ class SA:
         if not ok:
             return s.error("TNMSERR_SA_FOR_NO_COND_COMMA", w["atom"]), i, None
         n["comma"][1] = c1
-        while s._a(p).get("type") not in (C.LA_T["NONE"], C.LA_T["CLOSE_PAREN"]):
-            ok, p2, sen = yield (s.sa_sentence, p)
-            if not ok:
-                return s.error("TNMSERR_SA_FOR_ILLEGAL_LOOP", w["atom"]), i, None
-            n["loop"].append(sen)
-            p = p2
+        ok, p, n["loop"] = yield (s.sa_statement_list, p, C.LA_T["CLOSE_PAREN"])
+        if not ok:
+            return s.error("TNMSERR_SA_FOR_ILLEGAL_LOOP", w["atom"]), i, None
         ok, p, cp = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
         if not ok:
             return s.error("TNMSERR_SA_FOR_NO_CLOSE_PAREN", w["atom"]), i, None
         n["close_p"] = cp
-        ok, p, ob = s.sa_atom(p, C.LA_T["OPEN_BRACE"])
+        ok, p, body = yield (s.sa_control_block, p, w, "FOR")
         if not ok:
-            return s.error("TNMSERR_SA_FOR_NO_OPEN_BRACE", w["atom"]), i, None
-        n["open_b"] = ob
-        while s._a(p).get("type") not in (C.LA_T["NONE"], C.LA_T["CLOSE_BRACE"]):
-            ok, p2, sen = yield (s.sa_sentence, p)
-            if not ok:
-                return s.error("TNMSERR_SA_FOR_ILLEGAL_BLOCK", w["atom"]), i, None
-            n["block"].append(sen)
-            p = p2
-        ok, p, cb = s.sa_atom(p, C.LA_T["CLOSE_BRACE"])
-        if not ok:
-            return s.error("TNMSERR_SA_FOR_NO_CLOSE_BRACE", ob["atom"]), i, None
-        n["close_b"] = cb
+            return 0, i, None
+        n.update(body)
         s.last = err
         return 1, p, n
 
@@ -650,44 +634,26 @@ class SA:
         ok, p, w = s.sa_atom(p, C.LA_T["WHILE"])
         if not ok:
             return 0, i, None
-        n = N(
-            s._a(i).get("line", 0),
-            While=w,
-            open_p=None,
-            close_p=None,
-            cond=None,
-            open_b=None,
-            close_b=None,
-            block=[],
-        )
-        ok, p, op = s.sa_atom(p, C.LA_T["OPEN_PAREN"])
+        ok, p, parsed = yield (s.sa_parenthesized_expression, p, w, "WHILE")
         if not ok:
-            return s.error("TNMSERR_SA_WHILE_NO_OPEN_PAREN", w["atom"]), i, None
-        n["open_p"] = op
-        ok, p, c = yield (s.sa_exp, p, 0)
+            return 0, i, None
+        opening, cond, closing = parsed
+        ok, p, body = yield (s.sa_control_block, p, w, "WHILE")
         if not ok:
-            return s.error("TNMSERR_SA_WHILE_ILLEGAL_COND", w["atom"]), i, None
-        n["cond"] = c
-        ok, p, cp = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
-        if not ok:
-            return s.error("TNMSERR_SA_WHILE_NO_CLOSE_PAREN", w["atom"]), i, None
-        n["close_p"] = cp
-        ok, p, ob = s.sa_atom(p, C.LA_T["OPEN_BRACE"])
-        if not ok:
-            return s.error("TNMSERR_SA_WHILE_NO_OPEN_BRACE", w["atom"]), i, None
-        n["open_b"] = ob
-        while s._a(p).get("type") not in (C.LA_T["NONE"], C.LA_T["CLOSE_BRACE"]):
-            ok, p2, sen = yield (s.sa_sentence, p)
-            if not ok:
-                return s.error("TNMSERR_SA_WHILE_ILLEGAL_BLOCK", w["atom"]), i, None
-            n["block"].append(sen)
-            p = p2
-        ok, p, cb = s.sa_atom(p, C.LA_T["CLOSE_BRACE"])
-        if not ok:
-            return s.error("TNMSERR_SA_WHILE_NO_CLOSE_BRACE", ob["atom"]), i, None
-        n["close_b"] = cb
+            return 0, i, None
         s.last = err
-        return 1, p, n
+        return (
+            1,
+            p,
+            N(
+                s._a(i).get("line", 0),
+                While=w,
+                open_p=opening,
+                close_p=closing,
+                cond=cond,
+                **body,
+            ),
+        )
 
     def sa_continue(s, i):
         p = i
@@ -725,18 +691,10 @@ class SA:
             case=[],
             Default=None,
         )
-        ok, p, op = s.sa_atom(p, C.LA_T["OPEN_PAREN"])
+        ok, p, parsed = yield (s.sa_parenthesized_expression, p, w, "SWITCH")
         if not ok:
-            return s.error("TNMSERR_SA_SWITCH_NO_OPEN_PAREN", w["atom"]), i, None
-        n["open_p"] = op
-        ok, p, c = yield (s.sa_exp, p, 0)
-        if not ok:
-            return s.error("TNMSERR_SA_SWITCH_ILLEGAL_COND", w["atom"]), i, None
-        n["cond"] = c
-        ok, p, cp = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
-        if not ok:
-            return s.error("TNMSERR_SA_SWITCH_NO_CLOSE_PAREN", w["atom"]), i, None
-        n["close_p"] = cp
+            return 0, i, None
+        n["open_p"], n["cond"], n["close_p"] = parsed
         ok, p, ob = s.sa_atom(p, C.LA_T["OPEN_BRACE"])
         if not ok:
             return s.error("TNMSERR_SA_SWITCH_NO_OPEN_BRACE", w["atom"]), i, None
@@ -774,39 +732,32 @@ class SA:
         ok, p, cs = s.sa_atom(p, C.LA_T["CASE"])
         if not ok:
             return 0, i, None
-        n = N(
-            s._a(i).get("line", 0),
-            Case=cs,
-            open_p=None,
-            value=None,
-            close_p=None,
-            block=[],
-        )
-        ok, p, op = s.sa_atom(p, C.LA_T["OPEN_PAREN"])
+        ok, p, parsed = yield (s.sa_parenthesized_expression, p, cs, "CASE", "VALUE")
         if not ok:
-            return s.error("TNMSERR_SA_CASE_NO_OPEN_PAREN", cs["atom"]), i, None
-        n["open_p"] = op
-        ok, p, val = yield (s.sa_exp, p, 0)
-        if not ok:
-            return s.error("TNMSERR_SA_CASE_ILLEGAL_VALUE", cs["atom"]), i, None
-        n["value"] = val
-        ok, p, cp = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
-        if not ok:
-            return s.error("TNMSERR_SA_CASE_NO_CLOSE_PAREN", cs["atom"]), i, None
-        n["close_p"] = cp
-        while s._a(p).get("type") not in (
-            C.LA_T["NONE"],
+            return 0, i, None
+        opening, value, closing = parsed
+        ok, p, body = yield (
+            s.sa_statement_list,
+            p,
             C.LA_T["CASE"],
             C.LA_T["DEFAULT"],
             C.LA_T["CLOSE_BRACE"],
-        ):
-            ok, p2, sen = yield (s.sa_sentence, p)
-            if not ok:
-                return 0, i, None
-            n["block"].append(sen)
-            p = p2
+        )
+        if not ok:
+            return 0, i, None
         s.last = err
-        return 1, p, n
+        return (
+            1,
+            p,
+            N(
+                s._a(i).get("line", 0),
+                Case=cs,
+                open_p=opening,
+                value=value,
+                close_p=closing,
+                block=body,
+            ),
+        )
 
     @iterative_method
     def sa_default(s, i):
@@ -816,17 +767,15 @@ class SA:
         if not ok:
             return 0, i, None
         n = N(s._a(i).get("line", 0), Default=df, block=[])
-        while s._a(p).get("type") not in (
-            C.LA_T["NONE"],
+        ok, p, n["block"] = yield (
+            s.sa_statement_list,
+            p,
             C.LA_T["CASE"],
             C.LA_T["DEFAULT"],
             C.LA_T["CLOSE_BRACE"],
-        ):
-            ok, p2, sen = yield (s.sa_sentence, p)
-            if not ok:
-                return 0, i, None
-            n["block"].append(sen)
-            p = p2
+        )
+        if not ok:
+            return 0, i, None
         s.last = err
         return 1, p, n
 

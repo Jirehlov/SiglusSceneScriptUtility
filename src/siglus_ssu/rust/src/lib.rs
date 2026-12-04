@@ -562,7 +562,7 @@ fn lsp_scan_document(
     text: &str,
     run_bs: bool,
     read_flags: bool,
-) -> PyResult<Py<PyDict>> {
+) -> PyResult<Option<Py<PyDict>>> {
     catch_native_panic(|| {
         compile_backend::lsp_scan_document(
             py,

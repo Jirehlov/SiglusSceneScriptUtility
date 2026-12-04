@@ -1061,6 +1061,7 @@ def _collect_scene_symbols(
     list[DefinitionRecord],
 ]:
     from . import const as C
+    from .SA import statement_blocks
 
     lad = result.lad
     bindings = (result.mad or {}).get("bindings") or {}
@@ -1073,18 +1074,27 @@ def _collect_scene_symbols(
         _append_definition(local_defs, record)
         doc_symbols.append(record)
 
-    def span_record(
-        record: DefinitionRecord, atom: dict[str, Any], name: str
-    ) -> DefinitionRecord:
-        token = _source_token_from_atom(lad, atom, name)
+    def record_for_atom(
+        name, atom, kind, detail, *, scope="", signature="", source_name=None
+    ):
+        record = DefinitionRecord(
+            name=name,
+            path=result.path,
+            line=max(1, int(atom.get("line", 1) or 1)),
+            kind=kind,
+            detail=detail,
+            scope=scope,
+            signature=signature,
+        )
+        token = _source_token_from_atom(
+            lad, atom, name if source_name is None else source_name
+        )
         source = _source_file(result, token.source_id) if token is not None else None
         if source is not None and _source_token_matches_text(source[1], token):
             record.path = source[0]
             record.line = token.line + 1
             record.start_char = token.start_char
             record.end_char = token.end_char
-        else:
-            record.path = result.path
         binding = bindings.get(atom.get("id"))
         if binding is not None:
             record.symbol_id = _binding_symbol_id(result.path, binding[0], binding[1])
@@ -1095,58 +1105,30 @@ def _collect_scene_symbols(
     root = (sad or {}).get("root") or {}
     pending = [(sentence, "") for sentence in reversed(root.get("sentense_list") or [])]
 
-    def queue_block(items: Any, cmd_name: str) -> None:
-        if isinstance(items, dict) and "sentense_list" in items:
-            items = items.get("sentense_list")
-        if isinstance(items, list):
-            pending.extend((sub, cmd_name) for sub in reversed(items))
-
     while pending:
         sentence, current_command = pending.pop()
         if not isinstance(sentence, dict):
             continue
         nt = int(sentence.get("node_type", 0) or 0)
-        if nt == C.NT_S_LABEL:
-            node = sentence.get("label") or {}
+        if nt in (C.NT_S_LABEL, C.NT_S_Z_LABEL):
+            is_z = nt == C.NT_S_Z_LABEL
+            kind = "z_label" if is_z else "label"
+            node = sentence.get(kind) or {}
             atom = (
-                (node.get("label") or node).get("atom")
-                if isinstance(node, dict)
-                else {}
+                (node.get(kind) or node).get("atom") if isinstance(node, dict) else {}
             )
             if not isinstance(atom, dict):
                 atom = node.get("atom") or {}
-            name = _scene_name_from_label_atom(lad, atom)
-            rec = DefinitionRecord(
-                name=name,
-                path="",
-                line=max(1, int(atom.get("line", 1) or 1)),
-                kind="label",
-                detail="normal label",
+            source_name = _scene_name_from_label_atom(lad, atom)
+            name = f"#z{_atom_opt_int(atom, 0)}" if is_z else source_name
+            rec = record_for_atom(
+                name,
+                atom,
+                kind,
+                "z label" if is_z else "normal label",
+                source_name=source_name,
             )
-            rec = span_record(rec, atom, name)
-            label_defs[ascii_lower(name)] = rec
-            doc_symbols.append(rec)
-            continue
-        if nt == C.NT_S_Z_LABEL:
-            node = sentence.get("z_label") or {}
-            atom = (
-                (node.get("z_label") or node).get("atom")
-                if isinstance(node, dict)
-                else {}
-            )
-            if not isinstance(atom, dict):
-                atom = node.get("atom") or {}
-            idx = _atom_opt_int(atom, 0)
-            name = f"#z{idx}"
-            rec = DefinitionRecord(
-                name=name,
-                path="",
-                line=max(1, int(atom.get("line", 1) or 1)),
-                kind="z_label",
-                detail="z label",
-            )
-            rec = span_record(rec, atom, _scene_name_from_label_atom(lad, atom))
-            z_label_defs[ascii_lower(name)] = rec
+            (z_label_defs if is_z else label_defs)[ascii_lower(name)] = rec
             doc_symbols.append(rec)
             continue
         if nt == C.NT_S_DEF_CMD:
@@ -1165,71 +1147,50 @@ def _collect_scene_symbols(
                     }
                 )
             form = _format_form(node.get("form_code", C.FM_INT))
-            rec = DefinitionRecord(
-                name=name,
-                path="",
-                line=max(1, int(name_atom.get("line", 1) or 1)),
-                kind="command",
-                detail=f"command {name}{_render_arg_list(args)} -> {form}",
-                signature=f"{name}{_render_arg_list(args)} -> {form}",
-                scope=C.FM_SCENE,
+            signature = f"{name}{_render_arg_list(args)} -> {form}"
+            add_local(
+                record_for_atom(
+                    name,
+                    name_atom,
+                    "command",
+                    f"command {signature}",
+                    signature=signature,
+                    scope=C.FM_SCENE,
+                )
             )
-            rec = span_record(rec, name_atom, name)
-            add_local(rec)
             for item in prop_list:
                 pname_atom = (item.get("name") or {}).get("atom") or {}
                 pname = _unknown_name(lad, pname_atom)
-                prec = DefinitionRecord(
-                    name=pname,
-                    path="",
-                    line=max(1, int(pname_atom.get("line", 1) or 1)),
-                    kind="property",
-                    detail=f"property {pname}: {_format_form(item.get('form_code', C.FM_INT))}",
-                    scope=f"command {name}",
+                add_local(
+                    record_for_atom(
+                        pname,
+                        pname_atom,
+                        "property",
+                        f"property {pname}: {_format_form(item.get('form_code', C.FM_INT))}",
+                        scope=f"command {name}",
+                    )
                 )
-                prec = span_record(prec, pname_atom, pname)
-                add_local(prec)
-            block = (node.get("block") or {}).get("sentense_list") or []
-            queue_block(block, name)
+            for block in statement_blocks(sentence, nt):
+                pending.extend((child, name) for child in reversed(block))
             continue
         if nt == C.NT_S_DEF_PROP:
             node = sentence.get("def_prop") or {}
             name_atom = (node.get("name") or {}).get("atom") or {}
             name = _unknown_name(lad, name_atom)
             scope = f"command {current_command}" if current_command else C.FM_SCENE
-            rec = DefinitionRecord(
-                name=name,
-                path="",
-                line=max(1, int(name_atom.get("line", 1) or 1)),
-                kind="property",
-                detail=f"property {name}: {_format_form(node.get('form_code', C.FM_INT))}",
-                scope=scope,
+            add_local(
+                record_for_atom(
+                    name,
+                    name_atom,
+                    "property",
+                    f"property {name}: {_format_form(node.get('form_code', C.FM_INT))}",
+                    scope=scope,
+                )
             )
-            add_local(span_record(rec, name_atom, name))
             continue
 
-        if nt == C.NT_S_IF:
-            node = sentence.get("If") or {}
-            for sub in reversed(node.get("sub") or []):
-                queue_block(sub.get("block"), current_command)
-            continue
-        if nt == C.NT_S_FOR:
-            node = sentence.get("For") or {}
-            queue_block(node.get("block"), current_command)
-            queue_block(node.get("loop"), current_command)
-            queue_block(node.get("init"), current_command)
-            continue
-        if nt == C.NT_S_WHILE:
-            node = sentence.get("While") or {}
-            queue_block(node.get("block"), current_command)
-            continue
-        if nt == C.NT_S_SWITCH:
-            node = sentence.get("Switch") or {}
-            default = node.get("Default") or {}
-            queue_block(default.get("block"), current_command)
-            for case in reversed(node.get("case") or []):
-                queue_block(case.get("block"), current_command)
-            continue
+        for block in reversed(tuple(statement_blocks(sentence, nt))):
+            pending.extend((child, current_command) for child in reversed(block))
 
     for record in _extract_iad2_definition_records(
         result.path, inc_iad2, result.project.source_files
@@ -1470,32 +1431,25 @@ def _link_scan_result(result: AnalysisResult) -> LinkScanResult:
     )
 
 
-def _native_lsp_project_config(project: ProjectContext) -> dict[str, Any] | None:
-    from .native_ops import is_native_available
+def _build_native_lsp_project(project: ProjectContext) -> Any:
+    from .native_ops import (
+        _native_compile_constants_config,
+        is_native_available,
+        native_accel,
+    )
 
     if not is_native_available() or project.build_error is not None:
         return None
     try:
-        from .native_ops import _native_compile_constants_config
-
-        return {
-            "constants": _native_compile_constants_config(),
-            "inc_docs": [
-                {"path": path, "text": _analysis_source_text(text)}
-                for path, text in project.source_files.values()
-            ],
-        }
-    except Exception:
-        return None
-
-
-def _build_native_lsp_project(native_config: dict[str, Any] | None) -> Any:
-    from .native_ops import build_lsp_project_native
-
-    if not native_config:
-        return None
-    try:
-        return build_lsp_project_native(native_config)
+        return native_accel.lsp_build_project(
+            {
+                "constants": _native_compile_constants_config(),
+                "inc_docs": [
+                    {"path": path, "text": _analysis_source_text(text)}
+                    for path, text in project.source_files.values()
+                ],
+            }
+        )
     except Exception:
         return None
 
@@ -1520,17 +1474,24 @@ def _native_definition_record(
 def _native_scan_document_result(
     native_project: Any, path: str, text: str, run_bs: bool, read_flags: bool = False
 ) -> dict[str, Any] | None:
-    from .native_ops import scan_lsp_document_native
-
     if native_project is None or not path.lower().endswith(".ss"):
         return None
+    from .native_ops import native_accel
+    from .path_policy import windows_filename_key
+
     try:
-        result = scan_lsp_document_native(
-            native_project, path, _analysis_source_text(text), run_bs, read_flags
+        path = os.path.abspath(path)
+        result = native_accel.lsp_scan_document(
+            native_project,
+            path,
+            windows_filename_key(path),
+            _analysis_source_text(text),
+            run_bs,
+            read_flags,
         )
     except Exception:
         return None
-    if not isinstance(result, dict) or not result.get("handled"):
+    if not isinstance(result, dict) or result.get("has_diagnostics"):
         return None
     return result
 
@@ -1541,7 +1502,7 @@ def _native_link_scan_result(
     text: str,
 ) -> LinkScanResult | None:
     result = _native_scan_document_result(native_project, path, text, False)
-    if result is None or result.get("has_diagnostics"):
+    if result is None:
         return None
     commands_raw = result.get("commands")
     occurrences_raw = result.get("occurrences")
@@ -1600,7 +1561,7 @@ def _native_scene_analysis_result(
     read_flags: bool,
 ) -> AnalysisResult | None:
     result = _native_scan_document_result(native_project, path, text, True, read_flags)
-    if result is None or result.get("has_diagnostics"):
+    if result is None:
         return None
     symbols_raw = result.get("document_symbols")
     read_flag_ranges = result.get("read_flag_ranges")
@@ -2865,6 +2826,12 @@ def _cache_file_name_from_path(path: str) -> str:
     return _cache_file_name(os.path.basename(path))
 
 
+def _cache_names(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError("invalid cache entries")
+    return {_cache_file_name(name): item for name, item in value.items()}
+
+
 def _cache_dict_list(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         raise ValueError("list")
@@ -3280,6 +3247,27 @@ class ScanProgressState:
 
 
 class SSLanguageServer:
+    _document_notifications = {
+        "textDocument/didOpen": "handle_did_open",
+        "textDocument/didChange": "handle_did_change",
+        "textDocument/didSave": "handle_did_save",
+        "textDocument/didClose": "handle_did_close",
+    }
+    _request_handlers = {
+        "textDocument/diagnostic": "handle_document_diagnostic",
+        "textDocument/completion": "handle_completion",
+        "textDocument/hover": "handle_hover",
+        "textDocument/definition": "handle_definition",
+        "textDocument/references": "handle_references",
+        "textDocument/prepareRename": "handle_prepare_rename",
+        "textDocument/rename": "handle_rename",
+        "textDocument/semanticTokens/full": "handle_semantic_tokens_full",
+        "textDocument/documentSymbol": "handle_document_symbol",
+        "siglus/readFlags": "handle_read_flags",
+        "siglus/setReadFlag": "handle_set_read_flags",
+        "siglus/setReadFlags": "handle_set_read_flags",
+    }
+
     def __init__(
         self,
         *,
@@ -3484,10 +3472,7 @@ class SSLanguageServer:
                 try:
                     message = self.pop_buffered_message()
                 except LSPMessageError as exc:
-                    self.respond(
-                        None,
-                        error={"code": exc.code, "message": exc.message},
-                    )
+                    self.respond_error(None, exc.code, exc.message)
                     continue
                 if message is None:
                     break
@@ -3524,12 +3509,8 @@ class SSLanguageServer:
         if isinstance(params, dict):
             return params
         if has_id:
-            self.respond(
-                msg_id,
-                error={
-                    "code": JSONRPC_INVALID_PARAMS,
-                    "message": "Request params must be an object.",
-                },
+            self.respond_error(
+                msg_id, JSONRPC_INVALID_PARAMS, "Request params must be an object."
             )
         return None
 
@@ -3538,27 +3519,25 @@ class SSLanguageServer:
     ) -> tuple[int, int] | None:
         position = _lsp_position_from_params(params)
         if position is None:
-            self.respond(
+            self.respond_error(
                 msg_id,
-                error={
-                    "code": JSONRPC_INVALID_PARAMS,
-                    "message": "Request position must contain non-negative line and character.",
-                },
+                JSONRPC_INVALID_PARAMS,
+                "Request position must contain non-negative line and character.",
             )
         return position
 
     def text_document_uri_from_params(
-        self, msg_id: Any, params: dict[str, Any]
+        self, msg_id: Any, params: dict[str, Any], *, progress: str = ""
     ) -> str | None:
         uri = _text_document_uri_from_params(params)
         if uri is None:
-            self.respond(
+            self.respond_error(
                 msg_id,
-                error={
-                    "code": JSONRPC_INVALID_PARAMS,
-                    "message": "Request textDocument.uri must be a non-empty string.",
-                },
+                JSONRPC_INVALID_PARAMS,
+                "Request textDocument.uri must be a non-empty string.",
             )
+        elif progress:
+            self.begin_work_done_progress(progress, "Opening current file...", 0)
         return uri
 
     def progress_token_from_params(self, params: Any) -> Any | None:
@@ -3743,6 +3722,9 @@ class SSLanguageServer:
         else:
             payload["result"] = result
         self.write_message(payload)
+
+    def respond_error(self, msg_id: Any, code: int, message: str) -> None:
+        self.respond(msg_id, error={"code": code, "message": message})
 
     def document_for_uri(self, uri: str) -> DocumentState | None:
         path, key = self.open_document_locations.get(uri) or _document_location(uri)
@@ -3984,41 +3966,28 @@ class SSLanguageServer:
                 return None
             current_path_by_name[name] = path
         try:
-            raw_commands = payload.get("file_commands")
-            raw_has_diagnostics = payload.get("file_has_diagnostics")
-            raw_unmapped = payload.get("file_unmapped_bindings")
+            raw_commands_by_name = {
+                name: _cache_dict_list(items)
+                for name, items in _cache_names(payload.get("file_commands")).items()
+            }
+            raw_has_diagnostics_by_name = _cache_names(
+                payload.get("file_has_diagnostics")
+            )
+            raw_unmapped_by_name = _cache_names(payload.get("file_unmapped_bindings"))
             raw_diagnostics = payload.get("diagnostics")
-            if not (
-                isinstance(raw_commands, dict)
-                and isinstance(raw_has_diagnostics, dict)
-                and isinstance(raw_unmapped, dict)
-                and isinstance(raw_diagnostics, dict)
+            if (
+                not isinstance(raw_diagnostics, dict)
+                or not all(
+                    isinstance(value, bool)
+                    for value in raw_has_diagnostics_by_name.values()
+                )
+                or not all(
+                    isinstance(items, list)
+                    and all(isinstance(item, str) for item in items)
+                    for items in raw_unmapped_by_name.values()
+                )
             ):
                 return None
-            raw_commands_by_name: dict[str, list[dict[str, Any]]] = {}
-            for name, items in raw_commands.items():
-                name = _cache_file_name(name)
-                if name in raw_commands_by_name:
-                    return None
-                raw_commands_by_name[name] = _cache_dict_list(items)
-            raw_has_diagnostics_by_name: dict[str, bool] = {}
-            for name, value in raw_has_diagnostics.items():
-                if not isinstance(value, bool):
-                    return None
-                name = _cache_file_name(name)
-                if name in raw_has_diagnostics_by_name:
-                    return None
-                raw_has_diagnostics_by_name[name] = value
-            raw_unmapped_by_name: dict[str, list[str]] = {}
-            for name, items in raw_unmapped.items():
-                name = _cache_file_name(name)
-                if (
-                    name in raw_unmapped_by_name
-                    or not isinstance(items, list)
-                    or not all(isinstance(item, str) for item in items)
-                ):
-                    return None
-                raw_unmapped_by_name[name] = items
             raw_paths = payload.get("paths")
             if not isinstance(raw_paths, list):
                 return None
@@ -4287,6 +4256,7 @@ class SSLanguageServer:
         try:
             os.makedirs(os.path.dirname(cache_path), exist_ok=True)
             with closing(connect(cache_path, timeout=0.1)) as db, db:
+                db.execute("PRAGMA cache_size = -32768")
                 db.execute("BEGIN IMMEDIATE")
                 db.execute(
                     "CREATE TABLE IF NOT EXISTS metadata (id INTEGER PRIMARY KEY, data TEXT)"
@@ -4441,9 +4411,7 @@ class SSLanguageServer:
             self.report_work_done_progress("Using cached Rust scanner context.", 25)
             return cached[1]
         self.report_work_done_progress("Preparing Rust scanner context...", 25)
-        native_project = _build_native_lsp_project(
-            _native_lsp_project_config(project_entry.project)
-        )
+        native_project = _build_native_lsp_project(project_entry.project)
         self.native_lsp_project_cache[directory] = (
             project_entry.signature,
             native_project,
@@ -4592,12 +4560,13 @@ class SSLanguageServer:
             return {}
         worker_count = 1 if self.serial else min(len(docs), _scan_worker_count())
         if worker_count > 1:
-            from concurrent.futures.process import BrokenProcessPool
             from .parallel import parallel_completed_map
 
             if native_project is not None:
                 scan_order = sorted(
-                    docs, key=lambda item: len(item[1].text), reverse=True
+                    (item for item in docs if item[1].path.lower().endswith(".ss")),
+                    key=lambda item: len(item[1].text),
+                    reverse=True,
                 )
                 if self.scan_executor is None:
                     from concurrent.futures import ThreadPoolExecutor
@@ -4624,11 +4593,13 @@ class SSLanguageServer:
                     )
                 }
                 for path, doc in docs:
-                    if out[path] is None:
+                    if out.get(path) is None:
                         self.raise_if_request_cancelled()
                         out[path] = self.scan_one_document(None, project_entry, doc)
                         self.report_scan_progress(progress)
                 return out
+
+            from concurrent.futures.process import BrokenProcessPool
 
             project = project_entry.project
             if project.iad is not None:
@@ -5392,33 +5363,47 @@ class SSLanguageServer:
                     skip_uri=doc.uri if doc.opened else None,
                 )
 
-    def handle_document_diagnostic(self, msg_id: Any, params: dict[str, Any]) -> None:
-        uri = self.text_document_uri_from_params(msg_id, params)
+    def load_document_request(
+        self,
+        msg_id: Any,
+        params: dict[str, Any],
+        missing: Any = None,
+        *,
+        progress: str = "",
+        at_position: bool = False,
+    ) -> tuple[DocumentState, tuple[int, int] | None] | None:
+        uri = self.text_document_uri_from_params(msg_id, params, progress=progress)
         if uri is None:
-            return
-        self.begin_work_done_progress(
-            "SiglusSS: Loading diagnostics",
-            "Opening current file...",
-            0,
-        )
+            return None
+        position = self.position_from_params(msg_id, params) if at_position else None
+        if at_position and position is None:
+            return None
         doc = self.get_or_load_document(uri)
         if doc is None:
-            self.respond(msg_id, result={"kind": "full", "items": []})
+            self.respond(msg_id, result=missing)
+            return None
+        return doc, position
+
+    def handle_document_diagnostic(self, msg_id: Any, params: dict[str, Any]) -> None:
+        request = self.load_document_request(
+            msg_id,
+            params,
+            {"kind": "full", "items": []},
+            progress="SiglusSS: Loading diagnostics",
+        )
+        if request is None:
             return
+        doc, _ = request
         self.report_work_done_progress("Preparing diagnostics...", 10)
         self.respond(msg_id, result=self.document_diagnostic_report(doc))
 
     def handle_completion(self, msg_id: Any, params: dict[str, Any]) -> None:
-        uri = self.text_document_uri_from_params(msg_id, params)
-        if uri is None:
+        request = self.load_document_request(
+            msg_id, params, {"isIncomplete": False, "items": []}, at_position=True
+        )
+        if request is None:
             return
-        position = self.position_from_params(msg_id, params)
-        if position is None:
-            return
-        doc = self.get_or_load_document(uri)
-        if doc is None:
-            self.respond(msg_id, result={"isIncomplete": False, "items": []})
-            return
+        doc, position = request
         line, character = position
         result = self.analyze_base(doc)
         items = completion_items(
@@ -5431,16 +5416,10 @@ class SSLanguageServer:
         self.respond(msg_id, result={"isIncomplete": False, "items": items})
 
     def handle_hover(self, msg_id: Any, params: dict[str, Any]) -> None:
-        uri = self.text_document_uri_from_params(msg_id, params)
-        if uri is None:
+        request = self.load_document_request(msg_id, params, at_position=True)
+        if request is None:
             return
-        position = self.position_from_params(msg_id, params)
-        if position is None:
-            return
-        doc = self.get_or_load_document(uri)
-        if doc is None:
-            self.respond(msg_id, result=None)
-            return
+        doc, position = request
         line, character = position
         result = self.analyze_symbols(doc, (line, character))
         hover = hover_for_position(
@@ -5651,7 +5630,7 @@ class SSLanguageServer:
         )
 
     def handle_set_read_flags(
-        self, msg_id: Any, params: dict[str, Any], *, batch: bool
+        self, msg_id: Any, params: dict[str, Any], *, batch: bool = False
     ) -> None:
         from .common import content_digest, open_atomic_output
 
@@ -5671,12 +5650,10 @@ class SSLanguageServer:
             or not isinstance(mapping, str)
         ):
             index_field = "a nonempty indices array" if batch else "an index"
-            self.respond(
+            self.respond_error(
                 msg_id,
-                error={
-                    "code": JSONRPC_INVALID_PARAMS,
-                    "message": f"Expected a document version, mappingId, {index_field} and read state.",
-                },
+                JSONRPC_INVALID_PARAMS,
+                f"Expected a document version, mappingId, {index_field} and read state.",
             )
             return
         doc = self.document_for_uri(uri)
@@ -5736,21 +5713,16 @@ class SSLanguageServer:
         return symbol
 
     def handle_definition(self, msg_id: Any, params: dict[str, Any]) -> None:
-        uri = self.text_document_uri_from_params(msg_id, params)
-        if uri is None:
-            return
-        self.begin_work_done_progress(
-            "SiglusSS: Finding definition",
-            "Opening current file...",
-            0,
+        request = self.load_document_request(
+            msg_id,
+            params,
+            [],
+            progress="SiglusSS: Finding definition",
+            at_position=True,
         )
-        position = self.position_from_params(msg_id, params)
-        if position is None:
+        if request is None:
             return
-        doc = self.get_or_load_document(uri)
-        if doc is None:
-            self.respond(msg_id, result=[])
-            return
+        doc, position = request
         line, character = position
         self.report_work_done_progress("Analyzing symbol at cursor...", 20)
         directory = os.path.dirname(doc.path) or "."
@@ -5809,14 +5781,11 @@ class SSLanguageServer:
         self.respond(msg_id, result=defs)
 
     def handle_references(self, msg_id: Any, params: dict[str, Any]) -> None:
-        uri = self.text_document_uri_from_params(msg_id, params)
+        uri = self.text_document_uri_from_params(
+            msg_id, params, progress="SiglusSS: Finding references"
+        )
         if uri is None:
             return
-        self.begin_work_done_progress(
-            "SiglusSS: Finding references",
-            "Opening current file...",
-            0,
-        )
         position = self.position_from_params(msg_id, params)
         if position is None:
             return
@@ -5824,22 +5793,16 @@ class SSLanguageServer:
         if context is None:
             context = {}
         if not isinstance(context, dict):
-            self.respond(
-                msg_id,
-                error={
-                    "code": JSONRPC_INVALID_PARAMS,
-                    "message": "Request context must be an object.",
-                },
+            self.respond_error(
+                msg_id, JSONRPC_INVALID_PARAMS, "Request context must be an object."
             )
             return
         include_declaration = context.get("includeDeclaration", False)
         if not isinstance(include_declaration, bool):
-            self.respond(
+            self.respond_error(
                 msg_id,
-                error={
-                    "code": JSONRPC_INVALID_PARAMS,
-                    "message": "Request context.includeDeclaration must be a boolean.",
-                },
+                JSONRPC_INVALID_PARAMS,
+                "Request context.includeDeclaration must be a boolean.",
             )
             return
         doc = self.get_or_load_document(uri)
@@ -5902,16 +5865,10 @@ class SSLanguageServer:
         )
 
     def handle_prepare_rename(self, msg_id: Any, params: dict[str, Any]) -> None:
-        uri = self.text_document_uri_from_params(msg_id, params)
-        if uri is None:
+        request = self.load_document_request(msg_id, params, at_position=True)
+        if request is None:
             return
-        position = self.position_from_params(msg_id, params)
-        if position is None:
-            return
-        doc = self.get_or_load_document(uri)
-        if doc is None:
-            self.respond(msg_id, result=None)
-            return
+        doc, position = request
         line, character = position
         result = self.analyze_symbols(doc, (line, character))
         occurrence = occurrence_at_position(
@@ -5938,25 +5895,18 @@ class SSLanguageServer:
         )
 
     def handle_rename(self, msg_id: Any, params: dict[str, Any]) -> None:
-        uri = self.text_document_uri_from_params(msg_id, params)
+        uri = self.text_document_uri_from_params(
+            msg_id, params, progress="SiglusSS: Preparing rename"
+        )
         if uri is None:
             return
-        self.begin_work_done_progress(
-            "SiglusSS: Preparing rename",
-            "Opening current file...",
-            0,
-        )
         position = self.position_from_params(msg_id, params)
         if position is None:
             return
         raw_new_name = params.get("newName")
         if not isinstance(raw_new_name, str):
-            self.respond(
-                msg_id,
-                error={
-                    "code": JSONRPC_INVALID_PARAMS,
-                    "message": "Request newName must be a string.",
-                },
+            self.respond_error(
+                msg_id, JSONRPC_INVALID_PARAMS, "Request newName must be a string."
             )
             return
         doc = self.get_or_load_document(uri)
@@ -5974,12 +5924,8 @@ class SSLanguageServer:
         )
         new_name = raw_new_name
         if occurrence is None or not occurrence.renamable:
-            self.respond(
-                msg_id,
-                error={
-                    "code": JSONRPC_INVALID_PARAMS,
-                    "message": "The selected symbol cannot be renamed.",
-                },
+            self.respond_error(
+                msg_id, JSONRPC_INVALID_PARAMS, "The selected symbol cannot be renamed."
             )
             return
         self.report_work_done_progress("Loading rename locations...", 75)
@@ -5988,9 +5934,7 @@ class SSLanguageServer:
         matches = entry.occurrences_for(occurrence.symbol_id)
         error = self.validate_rename(directory, entry, occurrence, new_name, matches)
         if error:
-            self.respond(
-                msg_id, error={"code": JSONRPC_INVALID_PARAMS, "message": error}
-            )
+            self.respond_error(msg_id, JSONRPC_INVALID_PARAMS, error)
             return
         self.report_work_done_progress("Building workspace edit...", 85)
         changes: dict[str, list[dict[str, Any]]] = {}
@@ -6013,12 +5957,10 @@ class SSLanguageServer:
                     else None
                 )
                 if changed_doc is not None and changed_doc.opened and version is None:
-                    self.respond(
+                    self.respond_error(
                         msg_id,
-                        error={
-                            "code": JSONRPC_INVALID_PARAMS,
-                            "message": "Rename requires a version for each open document.",
-                        },
+                        JSONRPC_INVALID_PARAMS,
+                        "Rename requires a version for each open document.",
                     )
                     return
                 document_changes.append(
@@ -6059,9 +6001,7 @@ class SSLanguageServer:
         ):
             error = "Workspace changes are pending; retry rename after synchronization."
         if error:
-            self.respond(
-                msg_id, error={"code": JSONRPC_INVALID_PARAMS, "message": error}
-            )
+            self.respond_error(msg_id, JSONRPC_INVALID_PARAMS, error)
             return
         self.respond(msg_id, result=workspace_edit)
 
@@ -6226,9 +6166,7 @@ class SSLanguageServer:
                 if expected_declarations != list(new_declarations):
                     return "The replacement name changes compiled declarations."
         project_entry = ProjectCacheEntry(entry.project_signature, project_after)
-        native_project = _build_native_lsp_project(
-            _native_lsp_project_config(project_after)
-        )
+        native_project = _build_native_lsp_project(project_after)
         scan_paths = paths if inc_changed else list(edits)
         docs = [
             (path, DocumentState(path_to_uri(path), path, texts[path]))
@@ -6333,18 +6271,15 @@ class SSLanguageServer:
         return None
 
     def handle_semantic_tokens_full(self, msg_id: Any, params: dict[str, Any]) -> None:
-        uri = self.text_document_uri_from_params(msg_id, params)
-        if uri is None:
-            return
-        self.begin_work_done_progress(
-            "SiglusSS: Loading semantic highlighting",
-            "Opening current file...",
-            0,
+        request = self.load_document_request(
+            msg_id,
+            params,
+            {"data": []},
+            progress="SiglusSS: Loading semantic highlighting",
         )
-        doc = self.get_or_load_document(uri)
-        if doc is None:
-            self.respond(msg_id, result={"data": []})
+        if request is None:
             return
+        doc, _ = request
         self.report_work_done_progress("Analyzing current file for highlighting...", 10)
         result = self.analyze_symbols(doc)
         self.report_work_done_progress("Collecting semantic ranges...", 75)
@@ -6384,18 +6319,12 @@ class SSLanguageServer:
         self.respond(msg_id, result={"data": cached[2]})
 
     def handle_document_symbol(self, msg_id: Any, params: dict[str, Any]) -> None:
-        uri = self.text_document_uri_from_params(msg_id, params)
-        if uri is None:
-            return
-        self.begin_work_done_progress(
-            "SiglusSS: Loading document symbols",
-            "Opening current file...",
-            0,
+        request = self.load_document_request(
+            msg_id, params, [], progress="SiglusSS: Loading document symbols"
         )
-        doc = self.get_or_load_document(uri)
-        if doc is None:
-            self.respond(msg_id, result=[])
+        if request is None:
             return
+        doc, _ = request
         result = self.native_scene_analysis(doc) or self.analyze_base(doc)
         self.report_work_done_progress("Publishing current-file symbols...", 95)
         self.respond(
@@ -6404,7 +6333,7 @@ class SSLanguageServer:
         )
 
     def run_request_handler(
-        self, msg_id: Any, params: dict[str, Any], handler: Any
+        self, msg_id: Any, params: dict[str, Any], handler: Any, **options: Any
     ) -> None:
         key = self.request_id_key(msg_id)
         previous_request_id = self.current_request_id
@@ -6423,15 +6352,9 @@ class SSLanguageServer:
         self.current_work_done_percentage = 0
         try:
             self.raise_if_request_cancelled()
-            handler()
+            handler(msg_id, params, **options)
         except LSPRequestCancelled:
-            self.respond(
-                msg_id,
-                error={
-                    "code": LSP_REQUEST_CANCELLED,
-                    "message": "Request cancelled.",
-                },
-            )
+            self.respond_error(msg_id, LSP_REQUEST_CANCELLED, "Request cancelled.")
         finally:
             self.finish_work_done_progress()
             token = self.current_work_done_token
@@ -6455,47 +6378,26 @@ class SSLanguageServer:
             if has_id and ("result" in message or "error" in message):
                 return
             if has_id:
-                self.respond(
-                    msg_id,
-                    error={
-                        "code": JSONRPC_INVALID_REQUEST,
-                        "message": "Invalid JSON-RPC request.",
-                    },
+                self.respond_error(
+                    msg_id, JSONRPC_INVALID_REQUEST, "Invalid JSON-RPC request."
                 )
             return
         if has_id and self.invalid_request_id(msg_id):
-            self.respond(
-                None,
-                error={
-                    "code": JSONRPC_INVALID_REQUEST,
-                    "message": "Invalid JSON-RPC request id.",
-                },
+            self.respond_error(
+                None, JSONRPC_INVALID_REQUEST, "Invalid JSON-RPC request id."
             )
             return
-        if method == "$/cancelRequest":
+        if method in ("$/cancelRequest", "exit"):
             if has_id:
-                self.respond(
-                    msg_id,
-                    error={
-                        "code": JSONRPC_METHOD_NOT_FOUND,
-                        "message": f"Method not found: {method}",
-                    },
+                self.respond_error(
+                    msg_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}"
                 )
-                return
-            params = raw_params if isinstance(raw_params, dict) else {}
-            self.handle_cancel_request(params)
+            elif method == "exit":
+                raise SystemExit(0 if self.shutdown_requested else 1)
+            else:
+                params = raw_params if isinstance(raw_params, dict) else {}
+                self.handle_cancel_request(params)
             return
-        if method == "exit":
-            if has_id:
-                self.respond(
-                    msg_id,
-                    error={
-                        "code": JSONRPC_METHOD_NOT_FOUND,
-                        "message": f"Method not found: {method}",
-                    },
-                )
-                return
-            raise SystemExit(0 if self.shutdown_requested else 1)
         if not self.initialize_seen:
             if method == "initialize":
                 if not has_id:
@@ -6507,32 +6409,22 @@ class SSLanguageServer:
                 self.handle_initialize(msg_id, params)
                 return
             if has_id:
-                self.respond(
+                self.respond_error(
                     msg_id,
-                    error={
-                        "code": LSP_SERVER_NOT_INITIALIZED,
-                        "message": "Server has not been initialized.",
-                    },
+                    LSP_SERVER_NOT_INITIALIZED,
+                    "Server has not been initialized.",
                 )
             return
         if method == "initialize":
             if has_id:
-                self.respond(
-                    msg_id,
-                    error={
-                        "code": JSONRPC_INVALID_REQUEST,
-                        "message": "initialize may only be sent once.",
-                    },
+                self.respond_error(
+                    msg_id, JSONRPC_INVALID_REQUEST, "initialize may only be sent once."
                 )
             return
         if self.shutdown_requested:
             if has_id:
-                self.respond(
-                    msg_id,
-                    error={
-                        "code": JSONRPC_INVALID_REQUEST,
-                        "message": "Server has already shut down.",
-                    },
+                self.respond_error(
+                    msg_id, JSONRPC_INVALID_REQUEST, "Server has already shut down."
                 )
             return
         if method == "shutdown":
@@ -6540,162 +6432,49 @@ class SSLanguageServer:
                 self.shutdown_requested = True
                 self.respond(msg_id, result=None)
             return
-        notification_methods = {
+        notification = self._document_notifications.get(method)
+        request = self._request_handlers.get(method)
+        if notification is not None or method in (
             "initialized",
             "window/workDoneProgress/cancel",
-            "textDocument/didOpen",
-            "textDocument/didChange",
-            "textDocument/didSave",
-            "textDocument/didClose",
-        }
-        if has_id and method in notification_methods:
-            self.respond(
-                msg_id,
-                error={
-                    "code": JSONRPC_METHOD_NOT_FOUND,
-                    "message": f"Method not found: {method}",
-                },
-            )
-            return
-        if method == "initialized":
-            return
-        if method == "window/workDoneProgress/cancel":
-            params = raw_params if isinstance(raw_params, dict) else {}
-            self.handle_progress_cancel(params)
-            return
-        methods_with_object_params = {
-            "textDocument/didOpen",
-            "textDocument/didChange",
-            "textDocument/didSave",
-            "textDocument/didClose",
-            "textDocument/diagnostic",
-            "textDocument/completion",
-            "textDocument/hover",
-            "textDocument/definition",
-            "textDocument/references",
-            "textDocument/prepareRename",
-            "textDocument/rename",
-            "textDocument/semanticTokens/full",
-            "textDocument/documentSymbol",
-            "siglus/readFlags",
-            "siglus/setReadFlag",
-            "siglus/setReadFlags",
-        }
-        if method in methods_with_object_params:
-            if not self.profile_loaded:
-                from . import const as C
-
-                C.set_profile(self.const_profile)
-                self.profile_loaded = True
-            params = self.coerce_params_object(msg_id, has_id, raw_params)
-            if params is None:
+        ):
+            if has_id:
+                self.respond_error(
+                    msg_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}"
+                )
                 return
-        else:
-            params = {}
-        if method == "textDocument/didOpen":
-            self.handle_did_open(params)
-            return
-        if method == "textDocument/didChange":
-            self.handle_did_change(params)
-            return
-        if method == "textDocument/didSave":
-            self.handle_did_save(params)
-            return
-        if method == "textDocument/didClose":
-            self.handle_did_close(params)
-            return
-        if method == "textDocument/diagnostic":
+            if method == "initialized":
+                return
+            if method == "window/workDoneProgress/cancel":
+                params = raw_params if isinstance(raw_params, dict) else {}
+                self.handle_progress_cancel(params)
+                return
+        if notification is None and request is None:
             if has_id:
-                self.run_request_handler(
-                    msg_id,
-                    params,
-                    lambda: self.handle_document_diagnostic(msg_id, params),
+                self.respond_error(
+                    msg_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}"
                 )
             return
-        if method == "textDocument/completion":
-            if has_id:
-                self.run_request_handler(
-                    msg_id, params, lambda: self.handle_completion(msg_id, params)
-                )
+        if not self.profile_loaded:
+            from . import const as C
+
+            C.set_profile(self.const_profile)
+            self.profile_loaded = True
+        params = self.coerce_params_object(msg_id, has_id, raw_params)
+        if params is None:
             return
-        if method == "textDocument/hover":
-            if has_id:
-                self.run_request_handler(
-                    msg_id, params, lambda: self.handle_hover(msg_id, params)
-                )
-            return
-        if method in {"siglus/setReadFlag", "siglus/setReadFlags"}:
-            if has_id:
-                self.run_request_handler(
-                    msg_id,
-                    params,
-                    lambda: self.handle_set_read_flags(
-                        msg_id, params, batch=(method == "siglus/setReadFlags")
-                    ),
-                )
-            return
-        if method == "siglus/readFlags":
-            if has_id:
-                self.run_request_handler(
-                    msg_id, params, lambda: self.handle_read_flags(msg_id, params)
-                )
-            return
-        if method == "textDocument/definition":
-            if has_id:
-                self.run_request_handler(
-                    msg_id, params, lambda: self.handle_definition(msg_id, params)
-                )
-            return
-        if method == "textDocument/references":
-            if has_id:
-                self.run_request_handler(
-                    msg_id, params, lambda: self.handle_references(msg_id, params)
-                )
-            return
-        if method == "textDocument/prepareRename":
-            if has_id:
-                self.run_request_handler(
-                    msg_id, params, lambda: self.handle_prepare_rename(msg_id, params)
-                )
-            return
-        if method == "textDocument/rename":
-            if has_id:
-                self.run_request_handler(
-                    msg_id, params, lambda: self.handle_rename(msg_id, params)
-                )
-            return
-        if method == "textDocument/semanticTokens/full":
-            if has_id:
-                self.run_request_handler(
-                    msg_id,
-                    params,
-                    lambda: self.handle_semantic_tokens_full(msg_id, params),
-                )
-            return
-        if method == "textDocument/documentSymbol":
-            if has_id:
-                self.run_request_handler(
-                    msg_id, params, lambda: self.handle_document_symbol(msg_id, params)
-                )
-            return
-        if has_id:
-            self.respond(
-                msg_id,
-                error={
-                    "code": JSONRPC_METHOD_NOT_FOUND,
-                    "message": f"Method not found: {method}",
-                },
-            )
+        if notification is not None:
+            getattr(self, notification)(params)
+        elif has_id:
+            options = {"batch": True} if method == "siglus/setReadFlags" else {}
+            self.run_request_handler(msg_id, params, getattr(self, request), **options)
 
     def run(self) -> int:
         while True:
             try:
                 message = self.read_message()
             except LSPMessageError as exc:
-                self.respond(
-                    None,
-                    error={"code": exc.code, "message": exc.message},
-                )
+                self.respond_error(None, exc.code, exc.message)
                 continue
             if message is None:
                 break
@@ -6708,12 +6487,8 @@ class SSLanguageServer:
                     if isinstance(exc, FilenameCaseCollisionError):
                         self.log_stderr(str(exc))
                         if "id" in message:
-                            self.respond(
-                                message["id"],
-                                error={
-                                    "code": JSONRPC_INVALID_PARAMS,
-                                    "message": str(exc),
-                                },
+                            self.respond_error(
+                                message["id"], JSONRPC_INVALID_PARAMS, str(exc)
                             )
                         else:
                             self.write_message(
@@ -6729,12 +6504,8 @@ class SSLanguageServer:
                         self.log_stderr(traceback.format_exc())
                         msg_id = message.get("id")
                         if msg_id is not None:
-                            self.respond(
-                                msg_id,
-                                error={
-                                    "code": JSONRPC_INTERNAL_ERROR,
-                                    "message": f"Internal error: {exc}",
-                                },
+                            self.respond_error(
+                                msg_id, JSONRPC_INTERNAL_ERROR, f"Internal error: {exc}"
                             )
             finally:
                 self.finish_message_request(message)

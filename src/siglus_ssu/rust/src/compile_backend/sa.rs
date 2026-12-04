@@ -377,6 +377,73 @@ macro_rules! parse_step {
     }};
 }
 
+macro_rules! expect_token {
+    ($session:ident, $index:expr, $token:ident, $error:expr, $error_index:expr $(,)?) => {
+        match $session
+            .syntax
+            .accept($index, $session.syntax.codes.la.$token)
+        {
+            Some(token) => token,
+            None => return ($session.syntax.fail($error, $error_index), $session),
+        }
+    };
+}
+
+macro_rules! parenthesized_expression {
+    ($session:ident, $executor:ident, $pos:ident, $keyword:expr, $close:expr, $kind:literal, $invalid:literal $(,)?) => {{
+        let (start, _) = expect_token!(
+            $session,
+            $pos,
+            open_paren,
+            concat!("TNMSERR_SA_", $kind, "_NO_OPEN_PAREN"),
+            $keyword,
+        );
+        let Some((end, expression)) = parse_try!(
+            $session,
+            parse_step!(
+                $session,
+                $executor,
+                parse_expression(index = start, minimum_precedence = 0)
+            )
+        ) else {
+            return (
+                $session
+                    .syntax
+                    .fail(concat!("TNMSERR_SA_", $kind, $invalid), $keyword),
+                $session,
+            );
+        };
+        let (next, _) = expect_token!(
+            $session,
+            end,
+            close_paren,
+            concat!("TNMSERR_SA_", $kind, "_NO_CLOSE_PAREN"),
+            $close,
+        );
+        (next, expression)
+    }};
+}
+
+macro_rules! parse_statements {
+    ($session:ident, $executor:ident, $pos:ident, [$($stop:ident),+], $error:expr, $error_index:expr $(,)?) => {{
+        let mut statements = Vec::new();
+        while !$session.syntax.atom_type_is_any(
+            $pos,
+            &[$session.syntax.codes.la.none, $session.syntax.codes.la.eof, $($session.syntax.codes.la.$stop),+],
+        ) {
+            let Some((next, statement)) = parse_try!(
+                $session,
+                parse_step!(@queued $session, $executor, parse_sentence(index = $pos))
+            ) else {
+                return ($session.syntax.fail($error, $error_index), $session);
+            };
+            statements.push(statement);
+            $pos = next;
+        }
+        statements
+    }};
+}
+
 struct SyntaxSession<'a, 'lex, 'src> {
     syntax: &'a mut SyntaxAnalyzer<'lex, 'src>,
     iad: &'a mut IaData,
@@ -420,34 +487,21 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             else {
                 return (Ok(None), self);
             };
-            let mut statements = Vec::new();
-            while !self.syntax.atom_type_is_any(
+            let statements = parse_statements!(
+                self,
+                executor,
                 pos,
-                &[
-                    self.syntax.codes.la.none,
-                    self.syntax.codes.la.eof,
-                    self.syntax.codes.la.close_brace,
-                ],
-            ) {
-                let Some((next, statement)) = parse_try!(
-                    self,
-                    parse_step!(@queued self, executor, parse_sentence(index = pos))
-                ) else {
-                    return (
-                        self.syntax.fail("TNMSERR_SA_BLOCK_ILLEGAL_SENTENCE", pos),
-                        self,
-                    );
-                };
-                statements.push(statement);
-                pos = next;
-            }
-            let Some((next, _close)) = self.syntax.accept(pos, self.syntax.codes.la.close_brace)
-            else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_BLOCK_NO_CLOSE_BRACE", index),
-                    self,
-                );
-            };
+                [close_brace],
+                "TNMSERR_SA_BLOCK_ILLEGAL_SENTENCE",
+                pos
+            );
+            let (next, _close) = expect_token!(
+                self,
+                pos,
+                close_brace,
+                "TNMSERR_SA_BLOCK_NO_CLOSE_BRACE",
+                index
+            );
             Ok(Some((next, statements)))
         };
         (result, self)
@@ -468,24 +522,14 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                 return (self.syntax.fail(no_open_kind, keyword_index), self);
             };
             let open_index = index;
-            let mut statements = Vec::new();
-            while !self.syntax.atom_type_is_any(
+            let statements = parse_statements!(
+                self,
+                executor,
                 pos,
-                &[
-                    self.syntax.codes.la.none,
-                    self.syntax.codes.la.eof,
-                    self.syntax.codes.la.close_brace,
-                ],
-            ) {
-                let Some((next, statement)) = parse_try!(
-                    self,
-                    parse_step!(@queued self, executor, parse_sentence(index = pos))
-                ) else {
-                    return (self.syntax.fail(illegal_kind, keyword_index), self);
-                };
-                statements.push(statement);
-                pos = next;
-            }
+                [close_brace],
+                illegal_kind,
+                keyword_index
+            );
             let Some((next, _close)) = self.syntax.accept(pos, self.syntax.codes.la.close_brace)
             else {
                 return (self.syntax.fail(no_close_kind, open_index), self);
@@ -644,13 +688,8 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             else {
                 return (Ok(None), self);
             };
-            let Some((next, name_atom)) = self.syntax.accept(pos, self.syntax.codes.la.unknown)
-            else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_DEF_PROP_ILLEGAL_NAME", pos),
-                    self,
-                );
-            };
+            let (next, name_atom) =
+                expect_token!(self, pos, unknown, "TNMSERR_SA_DEF_PROP_ILLEGAL_NAME", pos);
             pos = next;
             let name = self.syntax.unknown_name(&name_atom);
             let form;
@@ -699,13 +738,8 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                 return (Ok(None), self);
             };
             let name_index = pos;
-            let Some((next, name_atom)) = self.syntax.accept(pos, self.syntax.codes.la.unknown)
-            else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_DEF_CMD_ILLEGAL_NAME", pos),
-                    self,
-                );
-            };
+            let (next, name_atom) =
+                expect_token!(self, pos, unknown, "TNMSERR_SA_DEF_CMD_ILLEGAL_NAME", pos);
             pos = next;
             let name = self.syntax.unknown_name(&name_atom);
             let mut parameters = Vec::new();
@@ -957,8 +991,9 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             else {
                 return (Ok(None), self);
             };
-            let mut value = None;
-            if let Some((next, _open)) = self.syntax.accept(pos, self.syntax.codes.la.open_paren) {
+            let value = if let Some((next, _open)) =
+                self.syntax.accept(pos, self.syntax.codes.la.open_paren)
+            {
                 let Some((after_value, expression)) = parse_try!(
                     self,
                     parse_step!(
@@ -972,25 +1007,18 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                         self,
                     );
                 };
-                let Some((after_close, _)) = self
-                    .syntax
-                    .accept(after_value, self.syntax.codes.la.close_paren)
-                else {
-                    return (
-                        self.syntax.fail("TNMSERR_SA_RETURN_NO_CLOSE_PAREN", index),
-                        self,
-                    );
-                };
-                pos = after_close;
-                value = Some(Box::new(expression));
-                return (
-                    Ok(Some((
-                        pos,
-                        AstNode::from_atom(keyword, AstPayload::Return { value }),
-                    ))),
+                let (after_close, _) = expect_token!(
                     self,
+                    after_value,
+                    close_paren,
+                    "TNMSERR_SA_RETURN_NO_CLOSE_PAREN",
+                    index
                 );
-            }
+                pos = after_close;
+                Some(Box::new(expression))
+            } else {
+                None
+            };
             Ok(Some((
                 pos,
                 AstNode::from_atom(keyword, AstPayload::Return { value }),
@@ -1031,35 +1059,15 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                 first_atom.get_or_insert_with(|| keyword.clone());
                 pos = next;
                 let condition = if needs_condition {
-                    let Some((next, _open)) =
-                        self.syntax.accept(pos, self.syntax.codes.la.open_paren)
-                    else {
-                        return (
-                            self.syntax
-                                .fail("TNMSERR_SA_IF_NO_OPEN_PAREN", keyword_index),
-                            self,
-                        );
-                    };
-                    let Some((after_cond, condition)) = parse_try!(
+                    let (after_close, condition) = parenthesized_expression!(
                         self,
-                        parse_step!(
-                            self,
-                            executor,
-                            parse_expression(index = next, minimum_precedence = 0)
-                        )
-                    ) else {
-                        return (
-                            self.syntax
-                                .fail("TNMSERR_SA_IF_ILLEGAL_COND", keyword_index),
-                            self,
-                        );
-                    };
-                    let Some((after_close, _close)) = self
-                        .syntax
-                        .accept(after_cond, self.syntax.codes.la.close_paren)
-                    else {
-                        return (self.syntax.fail("TNMSERR_SA_IF_NO_CLOSE_PAREN", pos), self);
-                    };
+                        executor,
+                        pos,
+                        keyword_index,
+                        pos,
+                        "IF",
+                        "_ILLEGAL_COND",
+                    );
                     pos = after_close;
                     Some(condition)
                 } else {
@@ -1112,38 +1120,19 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             else {
                 return (Ok(None), self);
             };
-            let Some((next, _open)) = self.syntax.accept(pos, self.syntax.codes.la.open_paren)
-            else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_FOR_NO_OPEN_PAREN", index),
-                    self,
-                );
-            };
+            let (next, _open) =
+                expect_token!(self, pos, open_paren, "TNMSERR_SA_FOR_NO_OPEN_PAREN", index);
             pos = next;
-            let mut init = Vec::new();
-            while !self.syntax.atom_type_is_any(
+            let init = parse_statements!(
+                self,
+                executor,
                 pos,
-                &[
-                    self.syntax.codes.la.none,
-                    self.syntax.codes.la.eof,
-                    self.syntax.codes.la.comma,
-                ],
-            ) {
-                let Some((next, statement)) = parse_try!(
-                    self,
-                    parse_step!(@queued self, executor, parse_sentence(index = pos))
-                ) else {
-                    return (self.syntax.fail("TNMSERR_SA_FOR_ILLEGAL_INIT", index), self);
-                };
-                init.push(statement);
-                pos = next;
-            }
-            let Some((next, _comma)) = self.syntax.accept(pos, self.syntax.codes.la.comma) else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_FOR_NO_INIT_COMMA", index),
-                    self,
-                );
-            };
+                [comma],
+                "TNMSERR_SA_FOR_ILLEGAL_INIT",
+                index
+            );
+            let (next, _comma) =
+                expect_token!(self, pos, comma, "TNMSERR_SA_FOR_NO_INIT_COMMA", index);
             let Some((after_condition, condition)) = parse_try!(
                 self,
                 parse_step!(
@@ -1155,38 +1144,24 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                 return (self.syntax.fail("TNMSERR_SA_FOR_ILLEGAL_COND", index), self);
             };
             pos = after_condition;
-            let Some((next, _comma)) = self.syntax.accept(pos, self.syntax.codes.la.comma) else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_FOR_NO_COND_COMMA", index),
-                    self,
-                );
-            };
+            let (next, _comma) =
+                expect_token!(self, pos, comma, "TNMSERR_SA_FOR_NO_COND_COMMA", index);
             pos = next;
-            let mut update = Vec::new();
-            while !self.syntax.atom_type_is_any(
+            let update = parse_statements!(
+                self,
+                executor,
                 pos,
-                &[
-                    self.syntax.codes.la.none,
-                    self.syntax.codes.la.eof,
-                    self.syntax.codes.la.close_paren,
-                ],
-            ) {
-                let Some((next, statement)) = parse_try!(
-                    self,
-                    parse_step!(@queued self, executor, parse_sentence(index = pos))
-                ) else {
-                    return (self.syntax.fail("TNMSERR_SA_FOR_ILLEGAL_LOOP", index), self);
-                };
-                update.push(statement);
-                pos = next;
-            }
-            let Some((next, _close)) = self.syntax.accept(pos, self.syntax.codes.la.close_paren)
-            else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_FOR_NO_CLOSE_PAREN", index),
-                    self,
-                );
-            };
+                [close_paren],
+                "TNMSERR_SA_FOR_ILLEGAL_LOOP",
+                index
+            );
+            let (next, _close) = expect_token!(
+                self,
+                pos,
+                close_paren,
+                "TNMSERR_SA_FOR_NO_CLOSE_PAREN",
+                index
+            );
             pos = next;
             let Some((after_body, body)) = parse_try!(
                 self,
@@ -1231,35 +1206,15 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             else {
                 return (Ok(None), self);
             };
-            let Some((next, _open)) = self.syntax.accept(pos, self.syntax.codes.la.open_paren)
-            else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_WHILE_NO_OPEN_PAREN", index),
-                    self,
-                );
-            };
-            let Some((after_condition, condition)) = parse_try!(
+            let (next, condition) = parenthesized_expression!(
                 self,
-                parse_step!(
-                    self,
-                    executor,
-                    parse_expression(index = next, minimum_precedence = 0)
-                )
-            ) else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_WHILE_ILLEGAL_COND", index),
-                    self,
-                );
-            };
-            let Some((next, _close)) = self
-                .syntax
-                .accept(after_condition, self.syntax.codes.la.close_paren)
-            else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_WHILE_NO_CLOSE_PAREN", index),
-                    self,
-                );
-            };
+                executor,
+                pos,
+                index,
+                index,
+                "WHILE",
+                "_ILLEGAL_COND",
+            );
             pos = next;
             let Some((after_body, body)) = parse_try!(
                 self,
@@ -1302,44 +1257,24 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             else {
                 return (Ok(None), self);
             };
-            let Some((next, _open)) = self.syntax.accept(pos, self.syntax.codes.la.open_paren)
-            else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_SWITCH_NO_OPEN_PAREN", index),
-                    self,
-                );
-            };
-            let Some((after_condition, condition)) = parse_try!(
+            let (next, condition) = parenthesized_expression!(
                 self,
-                parse_step!(
-                    self,
-                    executor,
-                    parse_expression(index = next, minimum_precedence = 0)
-                )
-            ) else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_SWITCH_ILLEGAL_COND", index),
-                    self,
-                );
-            };
-            let Some((next, _close)) = self
-                .syntax
-                .accept(after_condition, self.syntax.codes.la.close_paren)
-            else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_SWITCH_NO_CLOSE_PAREN", index),
-                    self,
-                );
-            };
+                executor,
+                pos,
+                index,
+                index,
+                "SWITCH",
+                "_ILLEGAL_COND",
+            );
             pos = next;
             let open_index = pos;
-            let Some((next, _open)) = self.syntax.accept(pos, self.syntax.codes.la.open_brace)
-            else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_SWITCH_NO_OPEN_BRACE", index),
-                    self,
-                );
-            };
+            let (next, _open) = expect_token!(
+                self,
+                pos,
+                open_brace,
+                "TNMSERR_SA_SWITCH_NO_OPEN_BRACE",
+                index
+            );
             pos = next;
             let mut cases = Vec::new();
             let mut default_body = None;
@@ -1383,13 +1318,13 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                     self,
                 );
             }
-            let Some((next, _)) = self.syntax.accept(pos, self.syntax.codes.la.close_brace) else {
-                return (
-                    self.syntax
-                        .fail("TNMSERR_SA_SWITCH_NO_CLOSE_BRACE", open_index),
-                    self,
-                );
-            };
+            let (next, _) = expect_token!(
+                self,
+                pos,
+                close_brace,
+                "TNMSERR_SA_SWITCH_NO_CLOSE_BRACE",
+                open_index
+            );
             pos = next;
             Ok(Some((
                 pos,
@@ -1416,56 +1351,24 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             else {
                 return (Ok(None), self);
             };
-            let Some((next, _open)) = self.syntax.accept(pos, self.syntax.codes.la.open_paren)
-            else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_CASE_NO_OPEN_PAREN", index),
-                    self,
-                );
-            };
-            let Some((after_value, value)) = parse_try!(
+            let (next, value) = parenthesized_expression!(
                 self,
-                parse_step!(
-                    self,
-                    executor,
-                    parse_expression(index = next, minimum_precedence = 0)
-                )
-            ) else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_CASE_ILLEGAL_VALUE", index),
-                    self,
-                );
-            };
-            let Some((next, _close)) = self
-                .syntax
-                .accept(after_value, self.syntax.codes.la.close_paren)
-            else {
-                return (
-                    self.syntax.fail("TNMSERR_SA_CASE_NO_CLOSE_PAREN", index),
-                    self,
-                );
-            };
-            pos = next;
-            let mut body = Vec::new();
-            while !self.syntax.atom_type_is_any(
+                executor,
                 pos,
-                &[
-                    self.syntax.codes.la.none,
-                    self.syntax.codes.la.eof,
-                    self.syntax.codes.la.case,
-                    self.syntax.codes.la.default,
-                    self.syntax.codes.la.close_brace,
-                ],
-            ) {
-                let Some((next, statement)) = parse_try!(
-                    self,
-                    parse_step!(@queued self, executor, parse_sentence(index = pos))
-                ) else {
-                    return (self.syntax.fail("TNMSERR_SA_SENTENCE_ILLEGAL", pos), self);
-                };
-                body.push(statement);
-                pos = next;
-            }
+                index,
+                index,
+                "CASE",
+                "_ILLEGAL_VALUE",
+            );
+            pos = next;
+            let body = parse_statements!(
+                self,
+                executor,
+                pos,
+                [case, default, close_brace],
+                "TNMSERR_SA_SENTENCE_ILLEGAL",
+                pos
+            );
             Ok(Some((
                 pos,
                 SwitchCase {
@@ -1488,26 +1391,14 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             else {
                 return (Ok(None), self);
             };
-            let mut body = Vec::new();
-            while !self.syntax.atom_type_is_any(
+            let body = parse_statements!(
+                self,
+                executor,
                 pos,
-                &[
-                    self.syntax.codes.la.none,
-                    self.syntax.codes.la.eof,
-                    self.syntax.codes.la.case,
-                    self.syntax.codes.la.default,
-                    self.syntax.codes.la.close_brace,
-                ],
-            ) {
-                let Some((next, statement)) = parse_try!(
-                    self,
-                    parse_step!(@queued self, executor, parse_sentence(index = pos))
-                ) else {
-                    return (self.syntax.fail("TNMSERR_SA_SENTENCE_ILLEGAL", pos), self);
-                };
-                body.push(statement);
-                pos = next;
-            }
+                [case, default, close_brace],
+                "TNMSERR_SA_SENTENCE_ILLEGAL",
+                pos
+            );
             Ok(Some((pos, body)))
         };
         (result, self)
@@ -1694,15 +1585,13 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                 ) else {
                     return (self.syntax.fail("TNMSERR_SA_EXP_ILLEGAL", next), self);
                 };
-                let Some((after_close, _)) = self
-                    .syntax
-                    .accept(after_expression, self.syntax.codes.la.close_paren)
-                else {
-                    return (
-                        self.syntax.fail("TNMSERR_SA_SMP_EXP_NO_CLOSE_PAREN", index),
-                        self,
-                    );
-                };
+                let (after_close, _) = expect_token!(
+                    self,
+                    after_expression,
+                    close_paren,
+                    "TNMSERR_SA_SMP_EXP_NO_CLOSE_PAREN",
+                    index
+                );
                 return (
                     Ok(Some((
                         after_close,
@@ -1778,13 +1667,13 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                     self,
                 );
             }
-            let Some((next, _comma)) = self.syntax.accept(pos, self.syntax.codes.la.comma) else {
-                return (
-                    self.syntax
-                        .fail("TNMSERR_SA_EXP_LIST_NO_CLOSE_BRACKET", pos),
-                    self,
-                );
-            };
+            let (next, _comma) = expect_token!(
+                self,
+                pos,
+                comma,
+                "TNMSERR_SA_EXP_LIST_NO_CLOSE_BRACKET",
+                pos
+            );
             let Some((after_value, value)) = parse_try!(
                 self,
                 parse_step!(
@@ -1868,16 +1757,13 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                             self,
                         );
                     };
-                    let Some((after_close, _close)) = self
-                        .syntax
-                        .accept(after_expression, self.syntax.codes.la.close_bracket)
-                    else {
-                        return (
-                            self.syntax
-                                .fail("TNMSERR_SA_ELEMENT_NO_CLOSE", after_expression),
-                            self,
-                        );
-                    };
+                    let (after_close, _close) = expect_token!(
+                        self,
+                        after_expression,
+                        close_bracket,
+                        "TNMSERR_SA_ELEMENT_NO_CLOSE",
+                        after_expression
+                    );
                     return (
                         Ok(Some((
                             after_close,
@@ -1964,13 +1850,8 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                     pos = next;
                     break;
                 }
-                let Some((next, _comma)) = self.syntax.accept(pos, self.syntax.codes.la.comma)
-                else {
-                    return (
-                        self.syntax.fail("TNMSERR_SA_ARG_LIST_NO_CLOSE_PAREN", pos),
-                        self,
-                    );
-                };
+                let (next, _comma) =
+                    expect_token!(self, pos, comma, "TNMSERR_SA_ARG_LIST_NO_CLOSE_PAREN", pos);
                 pos = next;
             }
             if named_count != 0 && named_count != args.len() {

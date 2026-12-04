@@ -9,7 +9,7 @@ from . import const as C
 from .CA import CharacterAnalizer, copy_replace_tree, new_replace_tree
 from .IA import IncAnalyzer
 from .LA import la_analize
-from .SA import SA
+from .SA import SA, statement_blocks
 from .MA import MA
 from .common import (
     ascii_lower,
@@ -123,109 +123,54 @@ def copy_ia_data(base):
     }
 
 
-def _merge_int_section(dst, src, keys):
-    for k in keys:
-        dst[k] += src[k]
+_SOURCE_COUNTERS = {
+    "preprocess": (
+        "ifdef",
+        "elseifdef",
+        "else",
+        "endif",
+        "max_ifdef_depth",
+        "excluded_lines",
+    ),
+    "inc": ("blocks", "ends", "lines"),
+    "directives": (
+        "global_inc_properties",
+        "global_inc_commands",
+        "scene_inc_properties",
+        "scene_inc_commands",
+        "global_command_implementations",
+        "scene_command_definitions",
+    ),
+    "strings": ("entries", "utf16_units", "dialogue_text_lines", "speaker_names"),
+    "labels": ("defs", "refs", "unused", "z_defs", "z_refs", "z_unused", "generated"),
+    "expressions": ("max_depth", "named_args", "default_arg_fills"),
+}
+_OPERATOR_COUNTERS = ("assign_ops", "unary_op_kinds", "binary_op_kinds")
 
 
 def empty_source_stat_counts():
-    return {
-        "preprocess": {
-            "ifdef": 0,
-            "elseifdef": 0,
-            "else": 0,
-            "endif": 0,
-            "max_ifdef_depth": 0,
-            "excluded_lines": 0,
-        },
-        "inc": {
-            "blocks": 0,
-            "ends": 0,
-            "lines": 0,
-        },
-        "directives": {
-            "global_inc_properties": 0,
-            "global_inc_commands": 0,
-            "scene_inc_properties": 0,
-            "scene_inc_commands": 0,
-            "global_command_implementations": 0,
-            "scene_command_definitions": 0,
-        },
-        "strings": {
-            "entries": 0,
-            "utf16_units": 0,
-            "dialogue_text_lines": 0,
-            "speaker_names": 0,
-            "top_scenes": [],
-        },
-        "statements": Counter(),
-        "labels": {
-            "defs": 0,
-            "refs": 0,
-            "unused": 0,
-            "z_defs": 0,
-            "z_refs": 0,
-            "z_unused": 0,
-            "generated": 0,
-        },
-        "expressions": {
-            "max_depth": 0,
-            "named_args": 0,
-            "default_arg_fills": 0,
-            "assign_ops": Counter(),
-            "unary_op_kinds": Counter(),
-            "binary_op_kinds": Counter(),
-        },
-        "_unique_strings": set(),
-        "_unique_speakers": set(),
+    counts = {
+        section: dict.fromkeys(keys, 0) for section, keys in _SOURCE_COUNTERS.items()
     }
+    counts["strings"]["top_scenes"] = []
+    counts["expressions"].update((key, Counter()) for key in _OPERATOR_COUNTERS)
+    counts.update(statements=Counter(), _unique_strings=set(), _unique_speakers=set())
+    return counts
 
 
 def merge_source_stat_counts(dst, src):
-    dp = dst["preprocess"]
-    sp = src["preprocess"]
-    _merge_int_section(
-        dp, sp, ("ifdef", "elseifdef", "else", "endif", "excluded_lines")
-    )
-    dp["max_ifdef_depth"] = max(dp["max_ifdef_depth"], sp["max_ifdef_depth"])
-    _merge_int_section(
-        dst["inc"],
-        src["inc"],
-        ("blocks", "ends", "lines"),
-    )
-    _merge_int_section(
-        dst["directives"],
-        src["directives"],
-        (
-            "global_inc_properties",
-            "global_inc_commands",
-            "scene_inc_properties",
-            "scene_inc_commands",
-            "global_command_implementations",
-            "scene_command_definitions",
-        ),
-    )
-    ds = dst["strings"]
-    ss = src["strings"]
-    _merge_int_section(
-        ds, ss, ("entries", "utf16_units", "dialogue_text_lines", "speaker_names")
-    )
-    ds["top_scenes"].extend(ss["top_scenes"])
-    dst["statements"].update(src["statements"])
-    _merge_int_section(
-        dst["labels"],
-        src["labels"],
-        ("defs", "refs", "unused", "z_defs", "z_refs", "z_unused", "generated"),
-    )
-    de = dst["expressions"]
-    se = src["expressions"]
-    _merge_int_section(de, se, ("named_args", "default_arg_fills"))
-    de["max_depth"] = max(de["max_depth"], se["max_depth"])
-    de["assign_ops"].update(se["assign_ops"])
-    de["unary_op_kinds"].update(se["unary_op_kinds"])
-    de["binary_op_kinds"].update(se["binary_op_kinds"])
-    dst["_unique_strings"].update(src["_unique_strings"])
-    dst["_unique_speakers"].update(src["_unique_speakers"])
+    for section, keys in _SOURCE_COUNTERS.items():
+        target, incoming = dst[section], src[section]
+        for key in keys:
+            if key in ("max_ifdef_depth", "max_depth"):
+                target[key] = max(target[key], incoming[key])
+            else:
+                target[key] += incoming[key]
+    dst["strings"]["top_scenes"].extend(src["strings"]["top_scenes"])
+    for key in _OPERATOR_COUNTERS:
+        dst["expressions"][key].update(src["expressions"][key])
+    for key in ("statements", "_unique_strings", "_unique_speakers"):
+        dst[key].update(src[key])
 
 
 def _exp_depth(node, cache):
@@ -289,16 +234,12 @@ def _collect_statement_stats(root, plad, stats, inc_command_cnt, operator_tables
     label_defs = set()
     z_defs = set()
 
-    pending = []
-
-    def queue_block(block):
-        sentences = block["sentense_list"] if isinstance(block, dict) else block
-        pending.extend(reversed(sentences))
-
-    queue_block(root)
+    pending = list(reversed(root["sentense_list"]))
     while pending:
         sen = pending.pop()
         nt = sen["node_type"]
+        for block in reversed(tuple(statement_blocks(sen, nt))):
+            pending.extend(reversed(block))
         if nt == C.NT_S_LABEL:
             label_defs.add(sen["label"]["label"]["atom"]["opt"])
             continue
@@ -314,7 +255,6 @@ def _collect_statement_stats(root, plad, stats, inc_command_cnt, operator_tables
                 directives["global_command_implementations"] += 1
             else:
                 directives["scene_command_definitions"] += 1
-            queue_block(node["block"])
             continue
         if nt == C.NT_S_GOTO:
             gnt = sen["Goto"]["node_type"]
@@ -330,23 +270,17 @@ def _collect_statement_stats(root, plad, stats, inc_command_cnt, operator_tables
             continue
         if nt == C.NT_S_IF:
             statements["if"] += 1
-            for sub in reversed(sen["If"]["sub"]):
+            for sub in sen["If"]["sub"]:
                 if sub["If"]["atom"]["type"] == C.LA_T["ELSEIF"]:
                     statements["elseif"] += 1
                 elif sub["If"]["atom"]["type"] == C.LA_T["ELSE"]:
                     statements["else"] += 1
-                queue_block(sub["block"])
             continue
         if nt == C.NT_S_FOR:
             statements["for"] += 1
-            node = sen["For"]
-            queue_block(node["block"])
-            queue_block(node["loop"])
-            queue_block(node["init"])
             continue
         if nt == C.NT_S_WHILE:
             statements["while"] += 1
-            queue_block(sen["While"]["block"])
             continue
         if nt == C.NT_S_CONTINUE:
             statements["continue"] += 1
@@ -359,10 +293,8 @@ def _collect_statement_stats(root, plad, stats, inc_command_cnt, operator_tables
             sw = sen["Switch"]
             if sw["Default"] is not None:
                 statements["default"] += 1
-                queue_block(sw["Default"]["block"])
-            for cs in reversed(sw["case"]):
-                statements["case"] += 1
-                queue_block(cs["block"])
+            if sw["case"]:
+                statements["case"] += len(sw["case"])
             continue
         if nt == C.NT_S_ASSIGN:
             op = sen["assign"]["equal"]["atom"]["opt"]

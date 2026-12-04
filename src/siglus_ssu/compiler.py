@@ -999,7 +999,7 @@ def _try_native_compile(config, ctx, shuffle_seeds):
         return None
     stats = result.get("stats")
     if isinstance(stats, dict):
-        ctx.setdefault("stats", {}).update(stats)
+        ctx["stats"].update(stats)
     ok = bool(result.get("ok"))
     if ok:
         if shuffle_seeds is not None:

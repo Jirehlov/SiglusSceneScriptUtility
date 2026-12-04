@@ -160,7 +160,7 @@ pub(crate) struct DecompileFrontend {
 
 impl DecompileFrontend {
     pub(crate) fn new(constants: Bound<'_, PyAny>) -> PyResult<Self> {
-        let constants = config::parse_compile_constants(constants)?;
+        let constants = config::parse_compile_constants(&constants)?;
         let codes = codes::RuntimeCodes::from_constants(&constants)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         let form_table = form_table::FormTable::from_constants(&constants)
@@ -372,30 +372,20 @@ fn usize_map_to_dict<'py>(
     Ok(dict)
 }
 
-fn top_string_scenes<'py>(
+fn top_scenes<'py>(
     py: Python<'py>,
     rows: &[project::TopCount],
+    value_key: &str,
+    include_entries: bool,
 ) -> PyResult<Bound<'py, PyList>> {
     let list = PyList::empty(py);
     for row in rows {
         let dict = PyDict::new(py);
         dict.set_item("name", &row.name)?;
-        dict.set_item("utf16_units", row.value)?;
-        dict.set_item("entries", row.entries)?;
-        list.append(dict)?;
-    }
-    Ok(list)
-}
-
-fn top_dat_scenes<'py>(
-    py: Python<'py>,
-    rows: &[project::TopCount],
-) -> PyResult<Bound<'py, PyList>> {
-    let list = PyList::empty(py);
-    for row in rows {
-        let dict = PyDict::new(py);
-        dict.set_item("name", &row.name)?;
-        dict.set_item("dat_bytes", row.value)?;
+        dict.set_item(value_key, row.value)?;
+        if include_entries {
+            dict.set_item("entries", row.entries)?;
+        }
         list.append(dict)?;
     }
     Ok(list)
@@ -428,19 +418,17 @@ fn set_extra_stats(
     }
     if let Some(source_stats) = &result.source_stats {
         let source = PyDict::new(py);
-        source.set_item(
-            "preprocess",
-            usize_map_to_dict(py, &source_stats.preprocess)?,
-        )?;
-        source.set_item("inc", usize_map_to_dict(py, &source_stats.inc)?)?;
-        source.set_item(
-            "directives",
-            usize_map_to_dict(py, &source_stats.directives)?,
-        )?;
+        for (key, values) in [
+            ("preprocess", &source_stats.preprocess),
+            ("inc", &source_stats.inc),
+            ("directives", &source_stats.directives),
+        ] {
+            source.set_item(key, usize_map_to_dict(py, values)?)?;
+        }
         let strings = usize_map_to_dict(py, &source_stats.strings)?;
         strings.set_item(
             "top_scenes",
-            top_string_scenes(py, &source_stats.top_string_scenes)?,
+            top_scenes(py, &source_stats.top_string_scenes, "utf16_units", true)?,
         )?;
         source.set_item("strings", strings)?;
         source.set_item(
@@ -449,18 +437,13 @@ fn set_extra_stats(
         )?;
         source.set_item("labels", usize_map_to_dict(py, &source_stats.labels)?)?;
         let expressions = usize_map_to_dict(py, &source_stats.expressions)?;
-        expressions.set_item(
-            "assign_ops",
-            usize_map_to_dict(py, &source_stats.assign_ops)?,
-        )?;
-        expressions.set_item(
-            "unary_op_kinds",
-            usize_map_to_dict(py, &source_stats.unary_op_kinds)?,
-        )?;
-        expressions.set_item(
-            "binary_op_kinds",
-            usize_map_to_dict(py, &source_stats.binary_op_kinds)?,
-        )?;
+        for (key, values) in [
+            ("assign_ops", &source_stats.assign_ops),
+            ("unary_op_kinds", &source_stats.unary_op_kinds),
+            ("binary_op_kinds", &source_stats.binary_op_kinds),
+        ] {
+            expressions.set_item(key, usize_map_to_dict(py, values)?)?;
+        }
         source.set_item("expressions", expressions)?;
         stats.set_item("source_stats", source)?;
     }
@@ -480,7 +463,7 @@ fn set_extra_stats(
         }
         binary.set_item(
             "top_dat_scenes",
-            top_dat_scenes(py, &binary_stats.top_dat_scenes)?,
+            top_scenes(py, &binary_stats.top_dat_scenes, "dat_bytes", false)?,
         )?;
         stats.set_item("binary_size_stats", binary)?;
     }
@@ -506,7 +489,7 @@ pub fn compile_project(
 ) -> PyResult<Py<PyDict>> {
     let parsed = config::parse_compile_config(config, check)?;
     let out = PyDict::new(py);
-    if !project::supported(&parsed) {
+    if parsed.options.dat_repack {
         out.set_item("handled", false)?;
         out.set_item("fallback_kind", "unsupported")?;
         out.set_item("reason", "current compile options")?;
