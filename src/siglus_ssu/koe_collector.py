@@ -2971,6 +2971,43 @@ class _VoiceProgram:
             return None
         return self.parse_record_fields(parser, text, prefix.values, speaker, body)
 
+    def history_record_fields(self, sn, call, voice):
+        if call.kind not in _SCRIPT_CALLS:
+            return None
+        targets = self.routine_targets(sn, call)
+        if len(targets) != 1:
+            return None
+        (scene_no, pc, _), _ = targets[0]
+        if pc not in self.scenes[scene_no].record_points:
+            return None
+        routine = self.expand(sn, call, allow_close=True)
+        if routine is None or routine.writes != frozenset():
+            return None
+        effects = routine.effects
+        if (
+            len(effects) < 3
+            or effects[0].kind != "history_voice_argument"
+            or effects[0].args != voice.args
+            or effects[-1].kind != "history_next"
+        ):
+            return None
+        payload = effects[1:-1]
+        name = ""
+        if payload[0].kind == "history_name":
+            name = payload[0].args[0]
+            payload = payload[1:]
+        if (
+            type(name) is not str
+            or not payload
+            or any(
+                item.kind != "history_text" or type(item.args[0]) is not str
+                for item in payload
+            )
+        ):
+            return None
+        body = "".join(item.args[0] for item in payload)
+        return (name, body) if body else None
+
     def matching_history_record(self, sn, start):
         scene = self.scenes[sn]
         if not self.has_forwarded_voice or not scene.starts_message(start):
@@ -2981,42 +3018,8 @@ class _VoiceProgram:
                 return None
             if i in scene.layout_sites:
                 continue
-            call = scene.events[i].effect
-            if call.kind not in _SCRIPT_CALLS:
-                return None
-            targets = self.routine_targets(sn, call)
-            if len(targets) != 1:
-                return None
-            (scene_no, pc, _), _ = targets[0]
-            if pc not in self.scenes[scene_no].record_points:
-                return None
-            routine = self.expand(sn, call, allow_close=True)
-            if routine is None or routine.writes != frozenset():
-                return None
-            effects = routine.effects
-            if (
-                len(effects) < 3
-                or effects[0].kind != "history_voice_argument"
-                or effects[0].args != voice.args
-                or effects[-1].kind != "history_next"
-            ):
-                return None
-            payload = effects[1:-1]
-            name = ""
-            if payload[0].kind == "history_name":
-                name = payload[0].args[0]
-                payload = payload[1:]
-            if (
-                type(name) is not str
-                or not payload
-                or any(
-                    item.kind != "history_text" or type(item.args[0]) is not str
-                    for item in payload
-                )
-            ):
-                return None
-            body = "".join(item.args[0] for item in payload)
-            return (i, (name, body)) if body else None
+            pair = self.history_record_fields(sn, scene.events[i].effect, voice)
+            return (i, pair) if pair is not None else None
         return None
 
     def ends_at_next_voice(self, sn, start, effect):
@@ -3661,7 +3664,10 @@ class _VoiceProgram:
                 callsite = (
                     f"{scene.path}:{ins.line}" if ins.line is not None else scene.path
                 )
-                if kind in _VOICE_KINDS:
+                if i in matched_records:
+                    value, options = matched_records.pop(i)
+                    yield value, options, callsite
+                elif kind in _VOICE_KINDS:
                     if kind == "voice" and scene.detached_wait(i, ins.effect):
                         kind = "standalone"
                     reachable = i in scene.reachable
@@ -3709,9 +3715,6 @@ class _VoiceProgram:
                             options = {pair}
                             matched_records[writer] = value, options
                         yield value, options, callsite
-                elif i in matched_records:
-                    value, options = matched_records.pop(i)
-                    yield value, options, callsite
                 elif (
                     self.has_forwarded_voice
                     and i in scene.reachable
@@ -3722,7 +3725,24 @@ class _VoiceProgram:
                         for value in args[1:]
                     )
                 ):
+                    following = i + 1
                     for value, options in self.forwarded_refs(sn, i, ins.effect):
+                        if (
+                            following < len(scene.events)
+                            and (playback := scene.events[following].effect).kind
+                            == "standalone"
+                            and playback.args[0] == value
+                            and following not in scene.entries
+                            and scene.predecessors[following] == [i]
+                            and (
+                                pair := self.history_record_fields(
+                                    sn, ins.effect, playback
+                                )
+                            )
+                            is not None
+                            and options == {pair}
+                        ):
+                            matched_records[following] = value, options
                         yield value, options, callsite
 
     def can_forward(self, scope):
