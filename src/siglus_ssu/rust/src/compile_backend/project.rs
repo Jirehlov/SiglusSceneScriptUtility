@@ -14,6 +14,7 @@ use super::scene_dat::{MsvcRand, SceneDatInput, ScnHeaderLayout, build_scn_dat, 
 use super::source_angou::encrypt_source;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
 use std::time::Instant;
@@ -348,6 +349,36 @@ where
     } else {
         Ok(())
     }
+}
+
+pub fn read_compile_sources(paths: &[PathBuf], workers: usize) -> Result<Vec<Vec<u8>>, String> {
+    let mut contents: Vec<io::Result<Vec<u8>>> = paths.iter().map(|_| Ok(Vec::new())).collect();
+    parallel_visit_unordered_with_state(
+        paths.iter().enumerate(),
+        workers,
+        || (),
+        |(), (index, path)| {
+            let result = (|| {
+                let mut file = fs::File::open(path)?;
+                if !file.metadata()?.is_file() {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })();
+            (index, result)
+        },
+        |(index, result)| {
+            contents[index] = result;
+            Ok(())
+        },
+    )?;
+    contents
+        .into_iter()
+        .zip(paths)
+        .map(|(result, path)| result.map_err(|error| format_path_error(path, error)))
+        .collect()
 }
 
 pub fn supported(config: &CompileConfig) -> bool {

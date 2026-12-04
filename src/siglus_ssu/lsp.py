@@ -412,12 +412,16 @@ def _read_text(path: str, overlay_text: str | None = None) -> str:
         return ""
 
 
-def _read_disk_text(path: str) -> str:
-    from .common import decode_text_auto, read_bytes
+def _decode_disk_text(data: bytes) -> str:
+    from .common import decode_text_auto
 
-    return decode_text_auto(read_bytes(path), stop_at_dos_eof=True, allow_invalid=True)[
-        0
-    ]
+    return decode_text_auto(data, stop_at_dos_eof=True, allow_invalid=True)[0]
+
+
+def _read_disk_text(path: str) -> str:
+    from .common import read_bytes
+
+    return _decode_disk_text(read_bytes(path))
 
 
 def _file_state(path: str) -> tuple[int, ...] | None:
@@ -1454,14 +1458,14 @@ def _command_records(result: AnalysisResult) -> list[DefinitionRecord]:
     ]
 
 
-LinkScanResult = tuple[bool, list[DefinitionRecord], list[SymbolOccurrence], list[str]]
+type LinkScanResult = tuple[bool, list[DefinitionRecord], OccurrenceTable, list[str]]
 
 
 def _link_scan_result(result: AnalysisResult) -> LinkScanResult:
     return (
         any(item.severity == SEVERITY_ERROR for item in result.diagnostics),
         _command_records(result),
-        list(occurrences_for_result(result)),
+        _pack_occurrences(occurrences_for_result(result)),
         list(result.unmapped_bindings),
     )
 
@@ -1544,12 +1548,26 @@ def _native_link_scan_result(
     unmapped_raw = result.get("unmapped_bindings")
     if (
         not isinstance(commands_raw, list)
-        or not isinstance(occurrences_raw, list)
         or not isinstance(unmapped_raw, list)
         or not all(isinstance(item, str) for item in unmapped_raw)
     ):
         return None
     try:
+        if isinstance(occurrences_raw, tuple):
+            symbols, positions = occurrences_raw
+            if (
+                not isinstance(symbols, list)
+                or not isinstance(positions, bytes)
+                or len(positions) % _OCCURRENCE_POSITION.size
+            ):
+                return None
+            occurrences = OccurrenceTable(symbols, positions)
+        elif isinstance(occurrences_raw, list):
+            occurrences = _pack_occurrences(
+                [SymbolOccurrence(*item) for item in occurrences_raw]
+            )
+        else:
+            return None
         return (
             False,
             [
@@ -1557,7 +1575,7 @@ def _native_link_scan_result(
                 for item in commands_raw
                 if isinstance(item, dict)
             ],
-            [SymbolOccurrence(*item) for item in occurrences_raw],
+            occurrences,
             unmapped_raw,
         )
     except Exception:
@@ -1606,16 +1624,13 @@ def _native_scene_analysis_result(
         return None
 
 
-def _link_scan_worker(
-    job: tuple[str, str],
-) -> tuple[bool, list[DefinitionRecord], dict, list[str]]:
+def _link_scan_worker(job: tuple[str, str]) -> LinkScanResult:
     path, text = job
-    failed, commands, occurrences, unmapped = _link_scan_result(
+    return _link_scan_result(
         _silent_stdout_call(
             analyze_document, path, text, project=_scan_worker_project(), run_bs=False
         )
     )
-    return failed, commands, _pack_occurrences(occurrences), unmapped
 
 
 def _range(
@@ -1899,7 +1914,7 @@ def _occurrence_position(item: SymbolOccurrence) -> tuple[str, int, int, int]:
 
 
 def _index_occurrences(
-    groups: Iterable[list[SymbolOccurrence]],
+    groups: Iterable[Iterable[SymbolOccurrence]],
 ) -> dict[str, list[SymbolOccurrence]]:
     out: dict[str, list[SymbolOccurrence]] = {}
     seen = set()
@@ -2187,33 +2202,30 @@ def _occurrence_ranges(
 ) -> list[tuple[str, dict[str, Any]]]:
     unique: list[SymbolOccurrence] = []
     seen: set[tuple[str, int, int, int]] = set()
-    files: dict[str, tuple[str, tuple[str, ...]]] = {}
-    columns: dict[tuple[str, int], set[int]] = {}
+    files: dict[str, dict[int, set[int]]] = {}
+    absolute_paths: dict[str, str] = {}
     for occurrence in occurrences:
-        file = files.get(occurrence.path)
-        if file is None:
-            text = text_for_path(occurrence.path)
-            file = (
-                os.path.abspath(occurrence.path),
-                _split_lines_cached(text),
-            )
-            files[occurrence.path] = file
-        path, _ = file
-        key = (path, occurrence.line, occurrence.start_char, occurrence.end_char)
+        path = occurrence.path
+        absolute = absolute_paths.get(path)
+        if absolute is None:
+            absolute = absolute_paths[path] = os.path.abspath(path)
+        key = (absolute, occurrence.line, occurrence.start_char, occurrence.end_char)
         if key in seen:
             continue
         seen.add(key)
         unique.append(occurrence)
-        columns.setdefault((occurrence.path, occurrence.line), set()).update(
+        files.setdefault(path, {}).setdefault(occurrence.line, set()).update(
             (occurrence.start_char, occurrence.end_char)
         )
     positions = {}
-    for (path, line), points in columns.items():
-        lines = files[path][1]
-        line_text = lines[line] if 0 <= line < len(lines) else ""
-        positions[path, line] = _line_lsp_positions(
-            line_text, points, position_encoding
-        )
+    for path, columns in files.items():
+        text = text_for_path(path)
+        lines = text.split("\n", max(0, min(max(columns), len(text)) + 1))
+        for line, points in columns.items():
+            line_text = lines[line] if 0 <= line < len(lines) else ""
+            positions[path, line] = _line_lsp_positions(
+                line_text, points, position_encoding
+            )
     out = []
     for occurrence in unique:
         line_positions = positions[occurrence.path, occurrence.line]
@@ -2589,6 +2601,40 @@ def hover_for_position(
     return None
 
 
+def _definition_records(
+    result: AnalysisResult, symbol: str
+) -> Iterable[DefinitionRecord]:
+    local, labels = result.document_definitions_for_symbol(symbol)
+    return chain(local, result.project.definitions_for_symbol(symbol), labels)
+
+
+def _definition_locations(
+    records: Iterable[DefinitionRecord],
+    fallback_path: str,
+    position_encoding: str,
+    text_for_path: Callable[[str], str],
+    uri_for_path: Callable[[str], str],
+    *,
+    current_path: str = "",
+    current_text: str = "",
+) -> list[dict[str, Any]]:
+    locations = []
+    seen = set()
+    for record in records:
+        _append_definition_location(
+            locations,
+            seen,
+            record,
+            fallback_path,
+            current_path=current_path,
+            current_text=current_text,
+            position_encoding=position_encoding,
+            text_for_path=text_for_path,
+            uri_for_path=uri_for_path,
+        )
+    return locations
+
+
 def definition_locations_for_occurrence(
     result: AnalysisResult,
     occurrence: SymbolOccurrence,
@@ -2596,10 +2642,6 @@ def definition_locations_for_occurrence(
     text_for_path: Any,
     uri_for_path: Any,
 ) -> list[dict[str, Any]]:
-    locations = []
-    seen = set()
-    symbol_id = occurrence.symbol_id
-    local, labels = result.document_definitions_for_symbol(symbol_id)
     project = result.project
     if project._source_texts is None:
         project._source_texts = dict(project.source_files.values())
@@ -2608,19 +2650,15 @@ def definition_locations_for_occurrence(
         text = project._source_texts.get(path)
         return text_for_path(path) if text is None else text
 
-    for record in chain(local, project.definitions_for_symbol(symbol_id), labels):
-        _append_definition_location(
-            locations,
-            seen,
-            record,
-            result.path,
-            current_path=result.path,
-            current_text=result.text,
-            position_encoding=position_encoding,
-            text_for_path=definition_text,
-            uri_for_path=uri_for_path,
-        )
-    return locations
+    return _definition_locations(
+        _definition_records(result, occurrence.symbol_id),
+        result.path,
+        position_encoding,
+        definition_text,
+        uri_for_path,
+        current_path=result.path,
+        current_text=result.text,
+    )
 
 
 TEXT_DOCUMENT_SYNC_FULL = 1
@@ -2655,7 +2693,7 @@ class DirectoryLinkDiagnosticsEntry:
     file_digests: dict[str, str]
     file_commands: dict[str, list[DefinitionRecord]]
     file_has_diagnostics: dict[str, bool]
-    file_occurrences: dict[str, list[SymbolOccurrence]]
+    file_occurrences: dict[str, OccurrenceTable]
     file_unmapped_bindings: dict[str, list[str]]
     occurrences: dict[str, list[SymbolOccurrence]]
     diagnostics: dict[str, list[SourceDiagnostic]]
@@ -2665,11 +2703,12 @@ class DirectoryLinkDiagnosticsEntry:
         default_factory=dict
     )
     cached_source_texts: dict[str, str] = field(default_factory=dict)
-    occurrence_cache_path: str | None = None
-    cached_occurrence_digests: dict[str, str] = field(default_factory=dict)
-    occurrence_sources: dict[str, dict[str, list[SymbolOccurrence]]] = field(
+    cached_definitions: dict[str, dict[str, list[DefinitionRecord]]] = field(
         default_factory=dict
     )
+    occurrence_cache_path: str | None = None
+    cached_occurrence_digests: dict[str, str] = field(default_factory=dict)
+    occurrence_sources: dict[str, dict[str, list[int]]] = field(default_factory=dict)
     include_occurrences: dict[str, list[SymbolOccurrence]] | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -2695,7 +2734,7 @@ class DirectoryLinkDiagnosticsEntry:
 
     def update_indexes(
         self,
-        previous_occurrences: dict[str, list[SymbolOccurrence]],
+        previous_occurrences: dict[str, OccurrenceTable],
         previous_commands: dict[str, list[DefinitionRecord]],
         changed_paths: Iterable[str],
     ) -> None:
@@ -2706,19 +2745,22 @@ class DirectoryLinkDiagnosticsEntry:
             new_commands = self.file_commands.get(path, ())
             if old_commands != new_commands:
                 self.update_command_sources(path, old_commands, new_commands)
-            old_occurrences = previous_occurrences.get(path, ())
-            new_occurrences = self.file_occurrences.get(path, ())
+            old_occurrences = previous_occurrences.get(path)
+            new_occurrences = self.file_occurrences.get(path)
             if old_occurrences == new_occurrences:
                 continue
-            old_symbols = {item.symbol_id for item in old_occurrences}
-            for symbol in old_symbols:
-                del self.occurrence_sources[symbol][path]
-            changed_symbols.update(old_symbols)
-            for item in new_occurrences:
-                self.occurrence_sources.setdefault(item.symbol_id, {}).setdefault(
-                    path, []
-                ).append(item)
-                changed_symbols.add(item.symbol_id)
+            if old_occurrences is not None:
+                old_symbols = {group[0] for group in old_occurrences.symbols}
+                for symbol in old_symbols:
+                    del self.occurrence_sources[symbol][path]
+                changed_symbols.update(old_symbols)
+            if new_occurrences is not None:
+                for index, group in enumerate(new_occurrences.symbols):
+                    symbol = group[0]
+                    self.occurrence_sources.setdefault(symbol, {}).setdefault(
+                        path, []
+                    ).append(index)
+                    changed_symbols.add(symbol)
         if not changed_symbols:
             return
         for symbol in changed_symbols:
@@ -2737,7 +2779,7 @@ class DirectoryLinkDiagnosticsEntry:
         found = []
         seen = set()
         for path in sorted(sources, key=self.file_order.__getitem__):
-            for item in sources[path]:
+            for item in self.file_occurrences[path].occurrences(set(sources[path])):
                 marker = (
                     item.path,
                     item.line,
@@ -2751,6 +2793,12 @@ class DirectoryLinkDiagnosticsEntry:
         found.sort(key=_occurrence_position)
         self.occurrences[symbol] = found
         return found
+
+    def command_records(self, symbol: str) -> Iterable[DefinitionRecord]:
+        sources = self.command_sources.get(symbol, {})
+        for path in sorted(sources, key=self.file_order.__getitem__):
+            for _, record in sources[path]:
+                yield record
 
     def update_command_sources(self, path, old_commands, new_commands):
         for symbol in {_definition_symbol_id(rec) for rec in old_commands}:
@@ -2873,7 +2921,57 @@ def _source_diagnostic_from_cache(item: dict[str, Any], path: str) -> SourceDiag
 _OCCURRENCE_POSITION = struct.Struct("<Iiii")
 
 
-def _pack_occurrences(items: list[SymbolOccurrence], *, disk: bool = False) -> dict:
+def _positions_for_group(positions: bytes | memoryview, group: int):
+    indices = (
+        memoryview(positions).cast("I")[:: _OCCURRENCE_POSITION.size // 4].tolist()
+    )
+    index = 0
+    while True:
+        try:
+            index = indices.index(group, index)
+        except ValueError:
+            break
+        yield _OCCURRENCE_POSITION.unpack_from(
+            positions, index * _OCCURRENCE_POSITION.size
+        )
+        index += 1
+
+
+@dataclass(slots=True)
+class OccurrenceTable:
+    symbols: list[tuple[str, str, str, str, str, bool, bool]]
+    positions: bytes | memoryview | list[tuple[int, int, int, int]]
+
+    def occurrences(self, groups: set[int] | None = None) -> Iterable[SymbolOccurrence]:
+        if groups is not None and not groups:
+            return
+        positions = self.positions
+        if isinstance(positions, (bytes, memoryview)):
+            if groups is not None and len(groups) == 1 and sys.byteorder == "little":
+                positions = _positions_for_group(positions, next(iter(groups)))
+            else:
+                positions = _OCCURRENCE_POSITION.iter_unpack(positions)
+        for index, line, start, end in positions:
+            if groups is not None and index not in groups:
+                continue
+            symbol, path, kind, semantic, name, definition, renamable = self.symbols[
+                index
+            ]
+            yield SymbolOccurrence(
+                symbol,
+                path,
+                line,
+                start,
+                end,
+                kind,
+                semantic,
+                name,
+                definition,
+                renamable,
+            )
+
+
+def _pack_occurrences(items: list[SymbolOccurrence]) -> OccurrenceTable:
     symbols = {}
     positions = bytearray(len(items) * _OCCURRENCE_POSITION.size)
     wide = None
@@ -2900,76 +2998,54 @@ def _pack_occurrences(items: list[SymbolOccurrence], *, disk: bool = False) -> d
                     _OCCURRENCE_POSITION.iter_unpack(memoryview(positions)[:offset])
                 )
         wide.append((group, item.line, item.start_char, item.end_char))
-    if disk:
-        groups = [
-            (symbol, _cache_file_name_from_path(path), *rest)
-            for symbol, path, *rest in symbols
-        ]
-    else:
-        groups = list(symbols)
-    data = bytes(positions) if wide is None else wide
-    return {"symbols": groups, "positions": data}
+    return OccurrenceTable(list(symbols), bytes(positions) if wide is None else wide)
 
 
-def _unpack_occurrences(
-    table: dict, directory: str | None = None, paths: dict[str, str] | None = None
-) -> list[SymbolOccurrence]:
+def _load_cached_occurrences(
+    table: dict, directory: str, paths: dict[str, str]
+) -> OccurrenceTable:
     groups = table.get("symbols")
     positions = table.get("positions")
-    if directory is not None:
-        assert paths is not None
-        if not isinstance(groups, list):
-            raise ValueError("occurrence symbols")
-        resolved = []
-        for group in groups:
-            if (
-                not isinstance(group, list)
-                or len(group) != 7
-                or not (
-                    all(isinstance(value, str) for value in group[:5])
-                    and type(group[5]) is type(group[6]) is bool
-                )
-            ):
-                raise ValueError("occurrence symbol")
-            symbol, file, *rest = group
-            resolved.append((symbol, _cache_record_path(file, directory, paths), *rest))
-        groups = resolved
-        if not isinstance(positions, memoryview) and (
-            not isinstance(positions, list)
-            or not all(
-                isinstance(row, list)
-                and len(row) == 4
-                and all(type(value) is int for value in row)
-                and row[0] >= 0
-                for row in positions
-            )
+    if not isinstance(groups, list):
+        raise ValueError("occurrence symbols")
+    symbols = []
+    for group in groups:
+        if not isinstance(group, list) or len(group) != 7:
+            raise ValueError("occurrence symbol")
+        symbol, file, kind, semantic, name, definition, renamable = group
+        if not (
+            type(symbol)
+            is type(file)
+            is type(kind)
+            is type(semantic)
+            is type(name)
+            is str
+            and type(definition) is type(renamable) is bool
         ):
-            raise ValueError("occurrence positions")
-    if isinstance(positions, (bytes, memoryview)):
+            raise ValueError("occurrence symbol")
+        path = _cache_record_path(file, directory, paths)
+        symbols.append((symbol, path, kind, semantic, name, definition, renamable))
+    if isinstance(positions, memoryview):
         if len(positions) % _OCCURRENCE_POSITION.size:
             raise ValueError("occurrence positions")
-        positions = _OCCURRENCE_POSITION.iter_unpack(positions)
-    result = []
-    try:
-        for group, line, start, end in positions:
-            symbol, path, kind, semantic, name, definition, renamable = groups[group]
-            result.append(
-                SymbolOccurrence(
-                    symbol,
-                    path,
-                    line,
-                    start,
-                    end,
-                    kind,
-                    semantic,
-                    name,
-                    definition,
-                    renamable,
-                )
+        indices = (
+            positions.cast("I")[:: _OCCURRENCE_POSITION.size // 4]
+            if sys.byteorder == "little"
+            else (
+                index for index, _, _, _ in _OCCURRENCE_POSITION.iter_unpack(positions)
             )
-    except IndexError as exc:
-        raise ValueError("occurrence symbol index") from exc
-    return result
+        )
+        if max(indices, default=-1) >= len(symbols):
+            raise ValueError("occurrence symbol index")
+    elif not isinstance(positions, list) or not all(
+        isinstance(row, list)
+        and len(row) == 4
+        and all(type(value) is int for value in row)
+        and 0 <= row[0] < len(symbols)
+        for row in positions
+    ):
+        raise ValueError("occurrence positions")
+    return OccurrenceTable(symbols, positions)
 
 
 @contextmanager
@@ -3063,24 +3139,45 @@ def _lsp_index_cache_inputs(
     signatures: dict[str, tuple[Any, ...]] = {}
     texts: dict[str, str] = {}
 
-    def observe(path):
-        state = _file_state(path)
+    def observe(path, state=None, data=None):
+        if state is None:
+            state = _file_state(path)
         if state is None:
             raise FileNotFoundError(path)
-        text = _read_disk_text(path)
+        text = _read_disk_text(path) if data is None else _decode_disk_text(data)
         if state != _file_state(path):
             raise ValueError(path)
         return _source_digest(text), state, text
 
     paths = inc_paths + scene_paths
     try:
+        raw = None
         if len(paths) >= 32:
+            from .native_ops import is_native_available, read_sources_native
+
+            if is_native_available():
+                states = [_file_state(path) for path in paths]
+                if any(state is None for state in states):
+                    return None
+                raw = read_sources_native(paths)
+        if raw is not None:
+            observed = (
+                observe(path, state, data)
+                for path, state, data in zip(paths, states, raw, strict=True)
+            )
+        elif len(paths) >= 32:
             from concurrent.futures import ThreadPoolExecutor
+            from itertools import batched
+
+            def observe_batch(batch):
+                return [observe(path) for path in batch]
 
             with ThreadPoolExecutor(
                 max_workers=min(8, os.cpu_count() or 1)
             ) as executor:
-                observed = list(executor.map(observe, paths))
+                observed = list(
+                    chain.from_iterable(executor.map(observe_batch, batched(paths, 16)))
+                )
         else:
             observed = map(observe, paths)
         for path, (digest, state, text) in zip(paths, observed, strict=True):
@@ -3711,7 +3808,11 @@ class SSLanguageServer:
         return Path(path).as_uri() if canonical else path_to_uri(path)
 
     def get_or_load_document(
-        self, uri: str, *, location: tuple[str, str] | None = None
+        self,
+        uri: str,
+        *,
+        location: tuple[str, str] | None = None,
+        disk_snapshot: tuple[tuple[int, ...], bytes] | None = None,
     ) -> DocumentState | None:
         path, key = (
             location or self.open_document_locations.get(uri) or _document_location(uri)
@@ -3722,17 +3823,22 @@ class SSLanguageServer:
         state = _file_state(path)
         if state is None:
             return None
-        if doc is not None:
-            if doc.file_state == state:
-                doc.text = doc.disk_text
-                return doc
+        if doc is not None and doc.file_state == state:
+            doc.text = doc.disk_text
+            return doc
+        if disk_snapshot is not None and disk_snapshot[0] == state:
+            try:
+                text = _decode_disk_text(disk_snapshot[1])
+            except ValueError:
+                text = ""
+        else:
             text = _read_text(path)
+        if doc is not None:
             self.clear_document_cache(doc)
             doc.text = text
             doc.disk_text = text
             doc.file_state = state
             return doc
-        text = _read_text(path)
         doc = DocumentState(
             uri=uri,
             path=path,
@@ -3921,7 +4027,7 @@ class SSLanguageServer:
                 return None
             file_commands: dict[str, list[DefinitionRecord]] = {}
             file_has_diagnostics: dict[str, bool] = {}
-            file_occurrences: dict[str, list[SymbolOccurrence]] = {}
+            file_occurrences: dict[str, OccurrenceTable] = {}
             file_unmapped_bindings: dict[str, list[str]] = {}
             diagnostics: dict[str, list[SourceDiagnostic]] = {}
             file_signatures: dict[str, tuple[Any, ...]] = {}
@@ -3964,7 +4070,7 @@ class SSLanguageServer:
                         table["positions"] = memoryview(raw)[header_end:]
                     elif header_end != len(raw):
                         continue
-                    occurrences = _unpack_occurrences(
+                    occurrences = _load_cached_occurrences(
                         table, source_directory, record_paths
                     )
                 except (KeyError, TypeError, ValueError):
@@ -4023,6 +4129,27 @@ class SSLanguageServer:
                 ):
                     return None
                 cursor_symbols[path] = [tuple(item) for item in items]
+            definitions = {}
+            raw_definitions = (
+                payload.get("document_definitions", {}) if document is not None else {}
+            )
+            if not isinstance(raw_definitions, dict):
+                return None
+            for name, values in raw_definitions.items():
+                path = current_path_by_name.get(name)
+                if path not in cursor_symbols:
+                    continue
+                if not isinstance(values, dict):
+                    return None
+                definitions[path] = {
+                    symbol: [
+                        _definition_record_from_cache(
+                            record, directory, current_path_by_name
+                        )
+                        for record in _cache_dict_list(records)
+                    ]
+                    for symbol, records in values.items()
+                }
             entry = DirectoryLinkDiagnosticsEntry(
                 project_signature=project_signature,
                 file_signatures=file_signatures,
@@ -4037,6 +4164,7 @@ class SSLanguageServer:
                 cached_diagnostics=cached_diagnostics,
                 cached_cursor_symbols=cursor_symbols,
                 cached_source_texts=disk_texts if document is not None else {},
+                cached_definitions=definitions,
                 occurrence_cache_path=cache_path,
                 cached_occurrence_digests=file_digests.copy(),
             )
@@ -4068,9 +4196,11 @@ class SSLanguageServer:
             if entry.occurrence_cache_path == cache_path
             else {}
         )
-        name_by_path = {path: _cache_file_name_from_path(path) for path in paths}
+        cache_name = cache(_cache_file_name_from_path)
+        name_by_path = {path: cache_name(path) for path in paths}
         document_diagnostics = {}
         cursor_symbols = {}
+        document_definitions = {}
         for doc in self.opened_documents():
             if doc.path not in name_by_path or not doc.path.lower().endswith(".ss"):
                 continue
@@ -4102,10 +4232,28 @@ class SSLanguageServer:
                         if item.path == doc.path
                         or _path_identity(item.path) == identity
                     ]
+                    definitions = {}
+                    for symbol in dict.fromkeys(
+                        item[3] for item in cursor_symbols[name]
+                    ):
+                        records = (
+                            list(entry.command_records(symbol))
+                            if symbol.startswith("cmd:")
+                            else []
+                        )
+                        if not records:
+                            records = list(_definition_records(base, symbol))
+                        if records:
+                            definitions[symbol] = [
+                                _definition_record_to_cache(record)
+                                for record in records
+                            ]
+                    document_definitions[name] = definitions
         payload = {
             "inputs": inputs,
             "document_diagnostics": document_diagnostics,
             "cursor_symbols": cursor_symbols,
+            "document_definitions": document_definitions,
             "paths": [name_by_path[path] for path in paths],
             "revision": entry.revision,
             "file_commands": {
@@ -4153,16 +4301,23 @@ class SSLanguageServer:
                     digest = entry.file_digests[path]
                     if cached.get(path) == digest == disk_digests.get(name):
                         continue
-                    table = _pack_occurrences(entry.file_occurrences[path], disk=True)
-                    table["digest"] = digest
-                    positions = table["positions"]
-                    if isinstance(positions, bytes):
-                        table["positions"] = None
+                    occurrences = entry.file_occurrences[path]
+                    positions = occurrences.positions
+                    binary_positions = isinstance(positions, (bytes, memoryview))
                     header = json.dumps(
-                        table, ensure_ascii=False, separators=(",", ":")
+                        {
+                            "symbols": [
+                                (symbol, cache_name(source), *rest)
+                                for symbol, source, *rest in occurrences.symbols
+                            ],
+                            "positions": None if binary_positions else positions,
+                            "digest": digest,
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
                     ).encode("utf-8")
                     raw = len(header).to_bytes(4, "little") + header
-                    if isinstance(positions, bytes):
+                    if binary_positions:
                         raw += positions
                     db.execute(
                         "INSERT OR REPLACE INTO occurrences VALUES (?, ?, ?)",
@@ -4352,25 +4507,27 @@ class SSLanguageServer:
         )
         if entry.include_occurrences is None:
             by_identity: dict[str, list[SymbolOccurrence]] = {}
-            buckets: dict[str, list[SymbolOccurrence] | None] = {}
-            seen = set()
-            for group in entry.file_occurrences.values():
-                for occurrence in group:
-                    symbol = occurrence.symbol_id
-                    if symbol in seen:
-                        continue
-                    seen.add(symbol)
-                    for item in entry.occurrences_for(symbol):
-                        path = item.path
-                        if path not in buckets:
-                            buckets[path] = (
-                                by_identity.setdefault(_path_identity(path), [])
-                                if path.lower().endswith(".inc")
-                                else None
-                            )
-                        bucket = buckets[path]
-                        if bucket is not None:
-                            bucket.append(item)
+            includes = _index_occurrences(
+                table.occurrences(
+                    {
+                        i
+                        for i, group in enumerate(table.symbols)
+                        if group[1].lower().endswith(".inc")
+                    }
+                )
+                for table in (
+                    entry.file_occurrences[path]
+                    for path in sorted(
+                        entry.file_occurrences, key=entry.file_order.__getitem__
+                    )
+                )
+            )
+            for table in entry.file_occurrences.values():
+                for group in table.symbols:
+                    for item in includes.pop(group[0], ()):
+                        by_identity.setdefault(_path_identity(item.path), []).append(
+                            item
+                        )
             entry.include_occurrences = by_identity
         occurrences = entry.include_occurrences.setdefault(_path_identity(doc.path), [])
         if (
@@ -4400,6 +4557,30 @@ class SSLanguageServer:
             )
         )
 
+    def scan_source_snapshots(
+        self, paths: list[str]
+    ) -> dict[str, tuple[tuple[int, ...], bytes]]:
+        from .native_ops import read_sources_native
+        from .path_policy import windows_filename_key
+
+        states = {}
+        for path in paths:
+            doc = self.documents.get("file:" + windows_filename_key(path))
+            if doc is not None and (doc.opened or doc.overlay_active):
+                continue
+            state = _file_state(path)
+            if state is not None and (doc is None or doc.file_state != state):
+                states[path] = state
+        if len(states) < 32:
+            return {}
+        payloads = read_sources_native(list(states))
+        if payloads is None:
+            return {}
+        return {
+            path: (state, data)
+            for (path, state), data in zip(states.items(), payloads, strict=True)
+        }
+
     def scan_documents(
         self,
         project_entry: ProjectCacheEntry,
@@ -4414,8 +4595,10 @@ class SSLanguageServer:
             from concurrent.futures.process import BrokenProcessPool
             from .parallel import parallel_completed_map
 
-            jobs = [(doc.path, doc.text) for _, doc in docs]
             if native_project is not None:
+                scan_order = sorted(
+                    docs, key=lambda item: len(item[1].text), reverse=True
+                )
                 if self.scan_executor is None:
                     from concurrent.futures import ThreadPoolExecutor
 
@@ -4424,7 +4607,7 @@ class SSLanguageServer:
                     )
                 native_results = parallel_completed_map(
                     lambda job: _native_link_scan_result(native_project, *job),
-                    jobs,
+                    ((doc.path, doc.text) for _, doc in scan_order),
                     max_workers=min(16, worker_count * 2),
                     on_result=lambda _job, result: (
                         self.report_scan_progress(progress)
@@ -4434,13 +4617,17 @@ class SSLanguageServer:
                     on_poll=self.raise_if_request_cancelled,
                     thread_executor=self.scan_executor,
                 )
-                out = {}
-                for (path, doc), result in zip(docs, native_results, strict=True):
-                    if result is None:
+                out = {
+                    path: result
+                    for (path, _), result in zip(
+                        scan_order, native_results, strict=True
+                    )
+                }
+                for path, doc in docs:
+                    if out[path] is None:
                         self.raise_if_request_cancelled()
-                        result = self.scan_one_document(None, project_entry, doc)
+                        out[path] = self.scan_one_document(None, project_entry, doc)
                         self.report_scan_progress(progress)
-                    out[path] = result
                 return out
 
             project = project_entry.project
@@ -4451,7 +4638,7 @@ class SSLanguageServer:
             try:
                 results = parallel_completed_map(
                     _link_scan_worker,
-                    jobs,
+                    ((doc.path, doc.text) for _, doc in docs),
                     max_workers=worker_count,
                     initializer=_init_scan_worker,
                     initargs=(project,),
@@ -4462,10 +4649,8 @@ class SSLanguageServer:
                 pass
             else:
                 return {
-                    path: (failed, commands, _unpack_occurrences(table), unmapped)
-                    for (path, _doc), (failed, commands, table, unmapped) in zip(
-                        docs, results, strict=True
-                    )
+                    path: result
+                    for (path, _doc), result in zip(docs, results, strict=True)
                 }
         out = {}
         for path, doc in docs:
@@ -4539,6 +4724,7 @@ class SSLanguageServer:
                 file_unmapped_bindings=entry.file_unmapped_bindings.copy(),
                 cached_source_texts={},
                 cached_cursor_symbols={},
+                cached_definitions={},
             )
         for path in removed_paths:
             entry.file_signatures.pop(path, None)
@@ -4550,11 +4736,19 @@ class SSLanguageServer:
         native_project = self.native_lsp_project_for_directory(directory, project_entry)
         progress = self.begin_scan_progress(len(dirty_paths))
         try:
+            snapshots = (
+                self.scan_source_snapshots(dirty_paths)
+                if native_project is not None
+                and len(dirty_paths) >= 32
+                and not self.serial
+                else {}
+            )
             scan_docs: list[tuple[str, DocumentState]] = []
             for path in dirty_paths:
                 doc = self.get_or_load_document(
                     Path(path).as_uri(),
                     location=(path, "file:" + windows_filename_key(path)),
+                    disk_snapshot=snapshots.pop(path, None),
                 )
                 if doc is None:
                     entry.file_signatures.pop(path, None)
@@ -4822,21 +5016,13 @@ class SSLanguageServer:
         entry = self.link_diagnostics_for_directory(
             directory, project_entry=project_entry
         )
-        locations: list[dict[str, Any]] = []
-        seen: set[tuple[str, int, int, int]] = set()
-        sources = entry.command_sources.get(symbol_id, {})
-        for path in sorted(sources, key=entry.file_order.__getitem__):
-            for _, rec in sources[path]:
-                _append_definition_location(
-                    locations,
-                    seen,
-                    rec,
-                    directory,
-                    position_encoding=self.position_encoding,
-                    text_for_path=self.text_for_path,
-                    uri_for_path=self.uri_for_path,
-                )
-        return locations
+        return _definition_locations(
+            entry.command_records(symbol_id),
+            directory,
+            self.position_encoding,
+            self.text_for_path,
+            self.uri_for_path,
+        )
 
     def native_scene_analysis(
         self, doc: DocumentState, *, project_entry: ProjectCacheEntry | None = None
@@ -5529,6 +5715,26 @@ class SSLanguageServer:
                     report.update(status="writeFailed", message=str(exc))
         self.respond(msg_id, result=report)
 
+    def restored_cursor_symbol(
+        self,
+        doc: DocumentState,
+        entry: DirectoryLinkDiagnosticsEntry,
+        line: int,
+        character: int,
+    ) -> str | None:
+        column = _lsp_character_to_char(
+            _line_text_at(doc.text, line), character, self.position_encoding
+        )
+        symbol = None
+        for item_line, start, end, item_symbol in entry.cached_cursor_symbols[doc.path]:
+            if item_line != line:
+                continue
+            if start <= column < end:
+                return item_symbol
+            if column == end and end > start:
+                symbol = item_symbol
+        return symbol
+
     def handle_definition(self, msg_id: Any, params: dict[str, Any]) -> None:
         uri = self.text_document_uri_from_params(msg_id, params)
         if uri is None:
@@ -5548,6 +5754,28 @@ class SSLanguageServer:
         line, character = position
         self.report_work_done_progress("Analyzing symbol at cursor...", 20)
         directory = os.path.dirname(doc.path) or "."
+        entry = self.restored_link_entry(doc)
+        if entry is not None and doc.path in entry.cached_definitions:
+            symbol = self.restored_cursor_symbol(doc, entry, line, character)
+            records = entry.cached_definitions[doc.path].get(symbol)
+            if records is not None:
+
+                def text_for_path(path):
+                    text = entry.cached_source_texts.get(path)
+                    return self.text_for_path(path) if text is None else text
+
+                defs = _definition_locations(
+                    records,
+                    doc.path,
+                    self.position_encoding,
+                    text_for_path,
+                    self.uri_for_path,
+                    current_path=doc.path,
+                    current_text=doc.text,
+                )
+                self.report_work_done_progress("Definition ready.", 95)
+                self.respond(msg_id, result=defs)
+                return
         project_entry = self.project_for_directory(directory)
         result = self.analyze_symbols(
             doc, (line, character), project_entry=project_entry
@@ -5628,18 +5856,7 @@ class SSLanguageServer:
         )
         if cached is not None:
             assert entry is not None
-            column = _lsp_character_to_char(
-                _line_text_at(doc.text, line), character, self.position_encoding
-            )
-            symbol = None
-            for item_line, start, end, item_symbol in cached:
-                if item_line != line:
-                    continue
-                if start <= column < end:
-                    symbol = item_symbol
-                    break
-                if column == end and end > start:
-                    symbol = item_symbol
+            symbol = self.restored_cursor_symbol(doc, entry, line, character)
             if symbol is None:
                 self.respond(msg_id, result=[])
                 return
@@ -5880,11 +6097,11 @@ class SSLanguageServer:
                 "The replacement name is invalid or its declaration cannot be located."
             )
         positions = {_occurrence_position(item) for item in matches}
-        before = [
-            item
-            for symbol in entry.occurrence_sources
-            for item in entry.occurrences_for(symbol)
-        ]
+        before_index = _index_occurrences(
+            entry.file_occurrences[path].occurrences()
+            for path in sorted(entry.file_occurrences, key=entry.file_order.__getitem__)
+        )
+        before = [item for items in before_index.values() for item in items]
         if any(
             _occurrence_position(item) in positions
             and item.symbol_id != occurrence.symbol_id
@@ -6026,7 +6243,9 @@ class SSLanguageServer:
         self.raise_if_request_cancelled()
         groups = entry.file_occurrences.copy()
         groups.update({path: result[2] for path, result in results.items()})
-        after_index = _index_occurrences(groups.values())
+        after_index = _index_occurrences(
+            table.occurrences() for table in groups.values()
+        )
         after = [item for items in after_index.values() for item in items]
         edit_offsets: dict[
             str, tuple[list[SymbolOccurrence], list[tuple[int, int]], list[int]]

@@ -23,6 +23,7 @@ mod source_angou;
 pub(crate) use ca::is_zen as decompiler_is_zen;
 pub(crate) use ia::IaData;
 pub use lsp_scan::{NativeLspProject, lsp_build_project, lsp_scan_document};
+pub use project::read_compile_sources;
 
 use std::cell::Cell;
 use std::future::Future;

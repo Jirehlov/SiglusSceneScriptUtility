@@ -8,13 +8,14 @@ mod tile;
 mod xor;
 
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyIndexError, PyOverflowError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyOSError, PyOverflowError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use pyo3::types::PyDict;
 use pyo3::types::PyList;
 use pyo3::types::{PyByteArray, PyBytes};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -508,6 +509,23 @@ fn find_shuffle_chain_seed(
 }
 
 #[pyfunction]
+fn read_compile_sources(
+    py: Python<'_>,
+    paths: Vec<PathBuf>,
+    workers: usize,
+) -> PyResult<Vec<Py<PyBytes>>> {
+    catch_native_panic(|| {
+        let sources = py
+            .detach(|| compile_backend::read_compile_sources(&paths, workers.clamp(1, 8)))
+            .map_err(PyOSError::new_err)?;
+        Ok(sources
+            .into_iter()
+            .map(|bytes| PyBytes::new(py, &bytes).unbind())
+            .collect())
+    })
+}
+
+#[pyfunction]
 #[pyo3(signature = (config, *, check=false))]
 fn compile_project(py: Python<'_>, config: Bound<'_, PyAny>, check: bool) -> PyResult<Py<PyDict>> {
     match catch_unwind(AssertUnwindSafe(|| {
@@ -658,6 +676,7 @@ fn native_accel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(find_shuffle_chain_seed, m)?)?;
     m.add_function(wrap_pyfunction!(find_rand_skip, m)?)?;
     m.add_function(wrap_pyfunction!(palette_bgra, m)?)?;
+    m.add_function(wrap_pyfunction!(read_compile_sources, m)?)?;
     m.add_function(wrap_pyfunction!(compile_project, m)?)?;
     m.add_function(wrap_pyfunction!(lsp_build_project, m)?)?;
     m.add_function(wrap_pyfunction!(lsp_scan_document, m)?)?;

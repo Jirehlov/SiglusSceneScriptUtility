@@ -11,6 +11,7 @@ from collections import namedtuple
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from uuid import uuid4
 from functools import lru_cache, partial, wraps
+from itertools import repeat
 from types import SimpleNamespace
 from zlib import crc32
 import siglus_ssu as _runtime
@@ -323,10 +324,15 @@ def scan_text_comments(
     unclosed_block_message: str = "",
     allow_trailing_escape_eof: bool = False,
     with_map: bool = False,
+    map_source_id: int | None = None,
 ):
     text = str(text or "") + ("\0" * 256)
     out = []
     source_map = [] if with_map else None
+    if map_source_id is None:
+        map_suffix = ()
+    else:
+        map_suffix = (map_source_id,)
     state = 0
     line = 1
     column = 0
@@ -344,9 +350,12 @@ def scan_text_comments(
                 out.append(chunk if translate is None else chunk.translate(translate))
                 length = end - i
                 if source_map is not None:
-                    source_map.extend(
-                        (line, column + offset, i + offset) for offset in range(length)
-                    )
+                    columns = range(column, column + length)
+                    indices = range(i, end)
+                    coordinates = (repeat(line, length), columns, indices)
+                    if map_source_id is not None:
+                        coordinates += (repeat(map_source_id, length),)
+                    source_map.extend(zip(*coordinates))
                 i = end
                 column += length
                 continue
@@ -455,7 +464,7 @@ def scan_text_comments(
                 column += 1
                 continue
         if source_map is not None:
-            source_map.append((source_line, source_column, i))
+            source_map.append((source_line, source_column, i, *map_suffix))
         out.append(ch)
         i += 1
         if ch == "\n":

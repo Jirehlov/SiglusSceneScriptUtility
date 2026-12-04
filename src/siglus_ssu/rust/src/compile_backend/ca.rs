@@ -1091,8 +1091,5 @@ pub(crate) fn cp932_code(ch: char) -> Option<u16> {
 }
 
 pub(crate) fn is_zen(ch: char) -> bool {
-    if ch == '\0' {
-        return false;
-    }
-    cp932_code(ch).is_some_and(|encoded| encoded > 0xFF)
+    !ch.is_ascii() && cp932_code(ch).is_some_and(|encoded| encoded > 0xFF)
 }

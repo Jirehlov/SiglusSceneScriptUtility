@@ -431,7 +431,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             ) {
                 let Some((next, statement)) = parse_try!(
                     self,
-                    parse_step!(self, executor, parse_sentence(index = pos))
+                    parse_step!(@queued self, executor, parse_sentence(index = pos))
                 ) else {
                     return (
                         self.syntax.fail("TNMSERR_SA_BLOCK_ILLEGAL_SENTENCE", pos),
@@ -479,7 +479,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             ) {
                 let Some((next, statement)) = parse_try!(
                     self,
-                    parse_step!(self, executor, parse_sentence(index = pos))
+                    parse_step!(@queued self, executor, parse_sentence(index = pos))
                 ) else {
                     return (self.syntax.fail(illegal_kind, keyword_index), self);
                 };
@@ -500,24 +500,11 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
         executor: Executor<'a>,
         index: usize,
     ) -> (ParseResult<AstNode<'src>>, Box<Self>) {
-        let result = {
-            if self.syntax.nesting >= 64 {
-                self.syntax
-                    .warn("analysis nesting depth exceeds 64; continuing", index);
-            }
-            self.syntax.nesting += 1;
-            let result = parse_step!(@queued self, executor, parse_sentence_inner(index = index));
-            self.syntax.nesting -= 1;
-            result
-        };
-        (result, self)
-    }
-
-    async fn parse_sentence_inner(
-        mut self: Box<Self>,
-        executor: Executor<'a>,
-        index: usize,
-    ) -> (ParseResult<AstNode<'src>>, Box<Self>) {
+        if self.syntax.nesting >= 64 {
+            self.syntax
+                .warn("analysis nesting depth exceeds 64; continuing", index);
+        }
+        self.syntax.nesting += 1;
         let result = {
             let atom_type = self.syntax.atom_type(index);
             let result = if atom_type == self.syntax.codes.la.label {
@@ -579,11 +566,12 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             } else {
                 parse_step!(self, executor, parse_command_or_assign(index = index))
             };
-            match parse_try!(self, result) {
+            result.and_then(|statement| match statement {
                 Some(statement) => Ok(Some(statement)),
                 None => self.syntax.fail("TNMSERR_SA_SENTENCE_ILLEGAL", index),
-            }
+            })
         };
+        self.syntax.nesting -= 1;
         (result, self)
     }
 
@@ -1143,7 +1131,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             ) {
                 let Some((next, statement)) = parse_try!(
                     self,
-                    parse_step!(self, executor, parse_sentence(index = pos))
+                    parse_step!(@queued self, executor, parse_sentence(index = pos))
                 ) else {
                     return (self.syntax.fail("TNMSERR_SA_FOR_ILLEGAL_INIT", index), self);
                 };
@@ -1185,7 +1173,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             ) {
                 let Some((next, statement)) = parse_try!(
                     self,
-                    parse_step!(self, executor, parse_sentence(index = pos))
+                    parse_step!(@queued self, executor, parse_sentence(index = pos))
                 ) else {
                     return (self.syntax.fail("TNMSERR_SA_FOR_ILLEGAL_LOOP", index), self);
                 };
@@ -1471,7 +1459,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             ) {
                 let Some((next, statement)) = parse_try!(
                     self,
-                    parse_step!(self, executor, parse_sentence(index = pos))
+                    parse_step!(@queued self, executor, parse_sentence(index = pos))
                 ) else {
                     return (self.syntax.fail("TNMSERR_SA_SENTENCE_ILLEGAL", pos), self);
                 };
@@ -1513,7 +1501,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             ) {
                 let Some((next, statement)) = parse_try!(
                     self,
-                    parse_step!(self, executor, parse_sentence(index = pos))
+                    parse_step!(@queued self, executor, parse_sentence(index = pos))
                 ) else {
                     return (self.syntax.fail("TNMSERR_SA_SENTENCE_ILLEGAL", pos), self);
                 };

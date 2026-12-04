@@ -61,6 +61,7 @@ class IncAnalyzer:
             unclosed_block_message=" Comment (/*) is not closed.",
             allow_trailing_escape_eof=True,
             with_map=self.sidecar,
+            map_source_id=self.source_id if not self.input_source_map else None,
         )
         if not result.get("ok"):
             self.err(result.get("line", 0), result.get("message", ""))
@@ -74,16 +75,13 @@ class IncAnalyzer:
                 for point in source_map:
                     source_index = point[2]
                     if 0 <= source_index < len(self.input_source_map):
-                        composed.append(self.input_source_map[source_index])
-                    else:
-                        composed.append(point)
+                        point = self.input_source_map[source_index]
+                    if point is not None:
+                        origin = point[3] if len(point) > 3 else self.source_id
+                        point = (*point[:3], origin)
+                    composed.append(point)
                 source_map = composed
-            self.source_map = [
-                (*point[:3], point[3] if len(point) > 3 else self.source_id)
-                if point is not None
-                else None
-                for point in source_map
-            ]
+            self.source_map = source_map
         else:
             self.source_map = []
         return 1

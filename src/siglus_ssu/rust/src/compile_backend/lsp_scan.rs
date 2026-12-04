@@ -8,10 +8,10 @@ use super::ia::{IaData, IaScratch, IncAnalyzer, IncSidecar};
 use super::la::{Atom, LexResult, lex_scene_text};
 use super::ma::{SemanticAnalyzer, SourceBindingKind};
 use super::sa::SyntaxAnalyzer;
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyOverflowError, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
-use pyo3::types::{PyAny, PyDict, PyList};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
 use std::collections::{HashMap, HashSet};
 
 struct LspDefinition<'a> {
@@ -866,6 +866,53 @@ fn scan_document<'a>(
     })
 }
 
+type OccurrenceGroup<'a> = (
+    &'a str,
+    &'a PyBackedStr,
+    &'static str,
+    &'static str,
+    &'a str,
+    bool,
+    bool,
+);
+
+fn pack_occurrences<'a>(
+    occurrences: &'a [LspOccurrence<'_>],
+) -> Option<(Vec<OccurrenceGroup<'a>>, Vec<u8>)> {
+    let mut group_indices = HashMap::new();
+    let mut groups = Vec::new();
+    let mut positions = Vec::with_capacity(occurrences.len() * size_of::<[u32; 4]>());
+    for item in occurrences {
+        let key = (
+            item.symbol_id.as_str(),
+            item.path.as_str(),
+            item.kind,
+            item.semantic_type,
+            item.name.as_str(),
+            item.definition,
+            item.renamable,
+        );
+        let index = *group_indices.entry(key).or_insert_with(|| {
+            let index = groups.len();
+            groups.push((
+                item.symbol_id.as_str(),
+                item.path,
+                item.kind,
+                item.semantic_type,
+                item.name.as_str(),
+                item.definition,
+                item.renamable,
+            ));
+            index
+        });
+        positions.extend_from_slice(&u32::try_from(index).ok()?.to_le_bytes());
+        for coordinate in [item.line, item.start_char, item.end_char] {
+            positions.extend_from_slice(&i32::try_from(coordinate).ok()?.to_le_bytes());
+        }
+    }
+    Some((groups, positions))
+}
+
 pub fn lsp_scan_document(
     py: Python<'_>,
     project: PyRef<'_, NativeLspProject>,
@@ -894,22 +941,10 @@ pub fn lsp_scan_document(
         py_commands.append(record_to_py(py, record)?)?;
     }
     out.set_item("commands", py_commands)?;
-    let py_occurrences = PyList::empty(py);
-    for occurrence in &scene.occurrences {
-        py_occurrences.append((
-            &occurrence.symbol_id,
-            occurrence.path,
-            occurrence.line,
-            occurrence.start_char,
-            occurrence.end_char,
-            occurrence.kind,
-            occurrence.semantic_type,
-            &occurrence.name,
-            occurrence.definition,
-            occurrence.renamable,
-        ))?;
-    }
-    out.set_item("occurrences", py_occurrences)?;
+    let (groups, positions) = py
+        .detach(|| pack_occurrences(&scene.occurrences))
+        .ok_or_else(|| PyOverflowError::new_err("LSP occurrence positions out of range"))?;
+    out.set_item("occurrences", (groups, PyBytes::new(py, &positions)))?;
     out.set_item("unmapped_bindings", scene.unmapped_bindings)?;
     let py_document_symbols = PyList::empty(py);
     if run_bs {

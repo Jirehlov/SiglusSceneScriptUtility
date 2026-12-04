@@ -2,7 +2,6 @@ import sys
 import os
 import struct
 import stat
-import json
 import hashlib
 import re
 import time
@@ -11,6 +10,7 @@ from contextlib import ExitStack, suppress
 from pathlib import Path
 from functools import partial
 from heapq import nsmallest
+from types import SimpleNamespace
 import siglus_ssu as _runtime
 from . import const as C, package_version
 from .native_ops import (
@@ -21,6 +21,7 @@ from .native_ops import (
     tile_copy,
     compile_project_native,
     is_native_available,
+    read_sources_native,
     msvcrand_shuffle_inplace,
 )
 from .common import (
@@ -258,6 +259,8 @@ def _source_chunk_cache_key():
 
 
 def _read_source_chunks(tmp_dir, fingerprints):
+    import json
+
     try:
         packed = read_bytes(Path(tmp_dir) / _SOURCE_CHUNK_CACHE_NAME)
         if packed[64:65] != b"\n":
@@ -297,6 +300,8 @@ def _read_source_chunks(tmp_dir, fingerprints):
 
 
 def _write_digest_cache(tmp_dir, payload, compiled_scenes, workers, ctx):
+    import json
+
     root = Path(tmp_dir)
     if "artifacts" in payload:
         hashes = _scene_cache_hashes(root, compiled_scenes, workers)
@@ -349,6 +354,8 @@ def _compile_cache_state(
     workers,
     serial,
 ):
+    import json
+
     cache_meta = {
         "schema": 11,
         "serial": serial,
@@ -664,14 +671,9 @@ def _load_project_sources(
     digests = {"inc": {}, "ss": {}}
     source_bytes = {}
     names = list(dict.fromkeys([*paths, *original_files]))
-    validate_input_paths(os.path.join(base_dir, name) for name in names)
+    input_paths = validate_input_paths(os.path.join(base_dir, name) for name in names)
 
-    def load_one(name):
-        path = os.path.join(base_dir, name)
-        with open_read(path) as source:
-            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                raise FileNotFoundError(path)
-            data = source.read()
+    def decode_one(name, data):
         text = None
         if name in paths:
             try:
@@ -682,10 +684,27 @@ def _load_project_sources(
                     allow_invalid=allow_invalid,
                 )[0]
             except UnicodeError as exc:
-                raise ValueError(f"{path}: {exc}") from exc
+                raise ValueError(f"{os.path.join(base_dir, name)}: {exc}") from exc
         return name, data, text
 
-    if len(names) >= 32:
+    def load_one(name):
+        path = os.path.join(base_dir, name)
+        with open_read(path) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise FileNotFoundError(path)
+            data = source.read()
+        return decode_one(name, data)
+
+    large_batch = len(names) >= 32
+    raw_sources = None
+    if large_batch and not _runtime._LEGACY_COMPILE:
+        raw_sources = read_sources_native(input_paths)
+    if raw_sources is not None:
+        sources = (
+            decode_one(name, data)
+            for name, data in zip(names, raw_sources, strict=True)
+        )
+    elif large_batch:
         from concurrent.futures import ThreadPoolExecutor
         from itertools import batched, chain
 
@@ -1005,13 +1024,116 @@ def main(argv, *, collect_statistics=True, statistics=None):
         )
 
 
-def _compile_cli(argv, resources, *, collect_statistics, stats):
+def _parse_compile_args(
+    prog, argv, positional_args, check, test_shuffle, test_seed_index
+):
+    defaults = SimpleNamespace(
+        check=False,
+        tmp_dir="",
+        charset="",
+        allow_invalid=False,
+        debug=False,
+        no_os=False,
+        dat_repack=False,
+        no_angou=False,
+        no_lzss=False,
+        serial=False,
+        max_workers=None,
+        set_shuffle=None,
+        csv_path="",
+        gei=False,
+    )
+    if not check and not test_shuffle:
+        if not argv and positional_args is not None and len(positional_args) == 2:
+            defaults.input_dir, defaults.output_pck = positional_args
+            return defaults, None
+        if (
+            positional_args is None
+            and len(argv) == 2
+            and all(not token.startswith("-") or token == "-" for token in argv)
+        ):
+            defaults.input_dir, defaults.output_pck = argv
+            return defaults, None
+
     import argparse
 
+    class _ArgParser(argparse.ArgumentParser):
+        def error(self, message):
+            raise ValueError(message)
+
+    ap = _ArgParser(prog=prog, add_help=False, allow_abbrev=False)
+    ap.set_defaults(**vars(defaults))
+    ap.add_argument("input_dir")
+    if not check:
+        ap.add_argument("output_pck")
+    if test_shuffle:
+        ap.add_argument("test_dir")
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--tmp", dest="tmp_dir")
+    ap.add_argument("--charset", help="Force source charset (Python codec name).")
+    ap.add_argument(
+        "--allow-invalid",
+        action="store_true",
+        help="Replace invalid source bytes with U+FFFD when decoding.",
+    )
+    ap.add_argument(
+        "--debug",
+        action="store_true",
+        help="Keep temporary files for debugging purposes.",
+    )
+    ap.add_argument(
+        "--no-os",
+        action="store_true",
+        help="Omit the original-source section.",
+    )
+    ap.add_argument(
+        "--dat-repack",
+        action="store_true",
+        help="Repack existing .dat files in input_dir (skip .ss compilation).",
+    )
+    ap.add_argument("--no-angou", action="store_true", help="No encrypt/compress.")
+    ap.add_argument(
+        "--no-lzss",
+        action="store_true",
+        help="Disable scene LZSS and omit source chunks (official easy link behavior).",
+    )
+    ap.add_argument(
+        "--serial",
+        action="store_true",
+        help="Compile scene scripts sequentially. Packaging can use multiple workers.",
+    )
+    ap.add_argument(
+        "--max-workers",
+        type=int,
+        help="Maximum parallel workers for compilation (default: auto; parallel only).",
+    )
+    ap.add_argument(
+        "--set-shuffle",
+        dest="set_shuffle",
+        help=(
+            "Set initial MSVC-compatible shuffle seed for per-script string table order. "
+            "Accepts decimal or 0x... (default: 1; implies --serial)."
+        ),
+    )
+    ap.add_argument("--csv", dest="csv_path")
+    ap.add_argument("--gei", action="store_true", help="Only generate Gameexe.dat.")
+    parse_argv = argv
+    if positional_args is not None:
+        parse_argv = [*argv, "--", *positional_args]
+    try:
+        return ap.parse_args(parse_argv), None
+    except ValueError:
+        if test_seed_index is None:
+            raise
+    seeded_argv = list(parse_argv)
+    seed_token = seeded_argv.pop(test_seed_index)
+    args = ap.parse_args(seeded_argv)
+    return args, _parse_u32_token(seed_token, "--test-shuffle")
+
+
+def _compile_cli(argv, resources, *, collect_statistics, stats):
     prog = "siglus-ssu -c"
     test_shuffle = False
-    test_seed0 = 0
-    test_seed0_given = False
     test_seed_index = None
     test_dir = ""
     argv = list(argv)
@@ -1074,85 +1196,12 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
             return 2
     test_shuffle_prefix = "[test-shuffle]"
 
-    class _ArgParser(argparse.ArgumentParser):
-        def error(self, message):
-            raise ValueError(message)
-
-    ap = _ArgParser(prog=prog, add_help=False, allow_abbrev=False)
-    ap.add_argument("input_dir")
-    if not check:
-        ap.add_argument("output_pck")
-    if test_shuffle:
-        ap.add_argument("test_dir")
-    ap.add_argument("--check", action="store_true")
-    ap.add_argument("--tmp", dest="tmp_dir", default="")
-    ap.add_argument(
-        "--charset", default="", help="Force source charset (Python codec name)."
-    )
-    ap.add_argument(
-        "--allow-invalid",
-        action="store_true",
-        help="Replace invalid source bytes with U+FFFD when decoding.",
-    )
-    ap.add_argument(
-        "--debug",
-        action="store_true",
-        help="Keep temporary files for debugging purposes.",
-    )
-    ap.add_argument(
-        "--no-os",
-        action="store_true",
-        help="Omit the original-source section.",
-    )
-    ap.add_argument(
-        "--dat-repack",
-        action="store_true",
-        help="Repack existing .dat files in input_dir (skip .ss compilation).",
-    )
-    ap.add_argument("--no-angou", action="store_true", help="No encrypt/compress.")
-    ap.add_argument(
-        "--no-lzss",
-        action="store_true",
-        help="Disable scene LZSS and omit source chunks (official easy link behavior).",
-    )
-    ap.add_argument(
-        "--serial",
-        action="store_true",
-        help="Compile scene scripts sequentially. Packaging can use multiple workers.",
-    )
-    ap.add_argument(
-        "--max-workers",
-        type=int,
-        default=None,
-        help="Maximum parallel workers for compilation (default: auto; parallel only).",
-    )
-    ap.add_argument(
-        "--set-shuffle",
-        dest="set_shuffle",
-        default=None,
-        help=(
-            "Set initial MSVC-compatible shuffle seed for per-script string table order. "
-            "Accepts decimal or 0x... (default: 1; implies --serial)."
-        ),
-    )
-    ap.add_argument("--csv", dest="csv_path", default="")
-    ap.add_argument("--gei", action="store_true", help="Only generate Gameexe.dat.")
-    parse_argv = argv
-    if positional_args is not None:
-        parse_argv = [*argv, "--", *positional_args]
     try:
-        try:
-            a = ap.parse_args(parse_argv)
-        except ValueError:
-            if test_seed_index is None:
-                raise
-            seeded_argv = list(parse_argv)
-            seed_token = seeded_argv.pop(test_seed_index)
-            a = ap.parse_args(seeded_argv)
-            test_seed0 = _parse_u32_token(seed_token, "--test-shuffle")
-            test_seed0_given = True
+        a, test_seed0 = _parse_compile_args(
+            prog, argv, positional_args, check, test_shuffle, test_seed_index
+        )
     except ValueError as exc:
-        sys.stderr.write(f"{ap.prog}: error: {exc}\n")
+        sys.stderr.write(f"{prog}: error: {exc}\n")
         return 2
     if a.max_workers is not None and a.max_workers <= 0:
         sys.stderr.write(f"{prog}: error: --max-workers must be greater than zero\n")
@@ -1184,9 +1233,8 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
             sys.stderr.write(f"{prog}: error: {exc}\n")
             return 2
     force_serial_compile = bool(a.serial or (user_seed is not None))
-    if test_shuffle:
-        if (not test_seed0_given) and (user_seed is not None):
-            test_seed0 = int(user_seed) & 0xFFFFFFFF
+    if test_seed0 is None:
+        test_seed0 = 0 if user_seed is None else user_seed
     initial_seed = 1 if user_seed is None else user_seed
     try:
         inp = resolve_read_path(a.input_dir)

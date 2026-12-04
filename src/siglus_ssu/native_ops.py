@@ -20,6 +20,18 @@ def is_native_available() -> bool:
     return _USE_NATIVE and not _runtime._LEGACY_FULL
 
 
+def read_sources_native(paths):
+    if not is_native_available():
+        return None
+    reader = getattr(native_accel, "read_compile_sources", None)
+    if reader is None:
+        return None
+    try:
+        return reader(paths, min(8, os.cpu_count() or 1))
+    except OSError:
+        return None
+
+
 def compile_project_native(config, *, check=False):
     try:
         if check:
