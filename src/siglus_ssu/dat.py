@@ -7,14 +7,14 @@ import time
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+import siglus_ssu as _runtime
 from .path_policy import read_file_stat, resolve_read_path, validate_input_paths
 from . import const as C
 from .native_ops import (
-    build_decompile_hints_native,
-    decompile_source_native,
+    _disam_native_config,
     disassemble_scn_bytes_native,
-    disassemble_scene_dat_native,
     is_native_available,
+    native_accel,
 )
 from .common import (
     hx,
@@ -104,7 +104,9 @@ def _build_decompile_hints(bundles):
                     except StopIteration:
                         return
 
-            hints = build_decompile_hints_native(native_bundles())
+            hints = native_accel.build_decompile_hints(
+                _disam_native_config(), native_bundles()
+            )
             if hints is not None:
                 hints["cached_bundles"] = cached_bundles
             return hints
@@ -262,8 +264,13 @@ def dat_disassembly_bundle(
             header = parse_i32_header_checked(blob, C.SCN_HDR_FIELDS, C.SCN_HDR_SIZE)
             if not header or not (validated or scn_structure_valid(blob)):
                 return None
-            trace, complete = disassemble_scene_dat_native(
-                blob, header, pack_context, annotation_budget
+            trace, complete = native_accel.disassemble_scene_dat(
+                _disam_native_config(),
+                blob,
+                header,
+                pack_context,
+                annotation_budget,
+                _runtime._SCENE_STRING_XOR_MULTIPLIER,
             )
             return {
                 "dat_path": dat_path,
@@ -512,7 +519,9 @@ def _write_decompiled_ss(dat_path, bundle, out_dir, hints):
         stem = os.path.splitext(os.path.basename(str(dat_path)))[0]
         out_path = os.path.join(out_root, stem + ".ss")
         if "_native" in hints:
-            source = decompile_source_native(bundle, hints)
+            source = native_accel.decompile_source(
+                _disam_native_config(), bundle, hints["_native"]
+            )
         else:
             from .decompiler import _Decompiler
 
@@ -533,8 +542,6 @@ def process_dat_output_items(
         min(get_max_workers() * 2, 8) if decompile and is_native_available() else 1
     )
     if workers > 1:
-        from .native_ops import _disam_native_config
-
         _disam_native_config()
     ready_items = []
     written_paths = []

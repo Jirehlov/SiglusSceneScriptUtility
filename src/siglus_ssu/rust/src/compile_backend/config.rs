@@ -71,9 +71,8 @@ pub struct SourceAngouConfig {
 #[derive(FromPyObject)]
 #[pyo3(from_item_all)]
 pub struct CompileConstants {
-    pub form_code: HashMap<String, i32>,
-    #[pyo3(default)]
-    pub form_ids: HashMap<String, i32>,
+    #[pyo3(from_py_with = extract_form_codes)]
+    pub form_code: Vec<(String, i32)>,
     pub form_names: HashMap<String, String>,
     pub la_type: HashMap<String, i32>,
     pub op_code: HashMap<String, i32>,
@@ -119,10 +118,10 @@ impl CompileConstants {
     }
 
     pub fn form_id_of(&self, form: &str) -> Result<i32, String> {
-        self.form_ids
-            .get(form)
-            .copied()
-            .ok_or_else(|| format!("missing native compile form id: {form}"))
+        self.form_code
+            .binary_search_by(|(name, _)| name.as_str().cmp(form))
+            .map(|id| id as i32)
+            .map_err(|_| format!("missing native compile form id: {form}"))
     }
 
     pub fn la(&self, name: &str) -> Result<i32, String> {
@@ -149,8 +148,6 @@ impl CompileConstants {
 #[derive(FromPyObject)]
 #[pyo3(from_item_all)]
 pub struct CompileOptions {
-    #[pyo3(default)]
-    pub check: bool,
     pub dat_repack: bool,
     pub max_workers: Option<usize>,
     #[pyo3(item("set_shuffle"), from_py_with = extract_initial_seed)]
@@ -228,24 +225,25 @@ fn extract_initial_seed(value: &Bound<'_, PyAny>) -> PyResult<u32> {
         .map_err(|error: std::num::ParseIntError| PyValueError::new_err(error.to_string()))
 }
 
+fn extract_form_codes(value: &Bound<'_, PyAny>) -> PyResult<Vec<(String, i32)>> {
+    let mut forms: Vec<_> = value
+        .extract::<HashMap<String, i32>>()?
+        .into_iter()
+        .collect();
+    if i32::try_from(forms.len().saturating_sub(1)).is_err() {
+        return Err(PyValueError::new_err("native compile form id out of range"));
+    }
+    forms.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    Ok(forms)
+}
+
 pub fn parse_compile_constants(value: &Bound<'_, PyAny>) -> PyResult<CompileConstants> {
     super::ca::initialize_cp932(value.py())?;
-    let mut constants: CompileConstants = value.cast::<PyDict>()?.extract()?;
-    let mut names: Vec<_> = constants.form_code.keys().collect();
-    names.sort_unstable();
-    constants.form_ids.clear();
-    constants.form_ids.reserve(names.len());
-    for (index, name) in names.into_iter().enumerate() {
-        let id = i32::try_from(index)
-            .map_err(|_| PyValueError::new_err("native compile form id out of range"))?;
-        constants.form_ids.insert(name.clone(), id);
-    }
-    Ok(constants)
+    value.cast::<PyDict>()?.extract()
 }
 
 pub fn parse_compile_config(config: Bound<'_, PyAny>, check: bool) -> PyResult<CompileConfig> {
     let mut parsed: CompileConfig = config.cast::<PyDict>()?.extract()?;
-    parsed.options.check = check;
     if check {
         parsed.tmp_dir.clear();
         parsed.context.debug_outputs = false;

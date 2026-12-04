@@ -1491,9 +1491,7 @@ def _native_scan_document_result(
         )
     except Exception:
         return None
-    if not isinstance(result, dict) or result.get("has_diagnostics"):
-        return None
-    return result
+    return result if isinstance(result, dict) else None
 
 
 def _native_link_scan_result(
@@ -1509,25 +1507,18 @@ def _native_link_scan_result(
     unmapped_raw = result.get("unmapped_bindings")
     if (
         not isinstance(commands_raw, list)
+        or not isinstance(occurrences_raw, tuple)
         or not isinstance(unmapped_raw, list)
         or not all(isinstance(item, str) for item in unmapped_raw)
     ):
         return None
     try:
-        if isinstance(occurrences_raw, tuple):
-            symbols, positions = occurrences_raw
-            if (
-                not isinstance(symbols, list)
-                or not isinstance(positions, bytes)
-                or len(positions) % _OCCURRENCE_POSITION.size
-            ):
-                return None
-            occurrences = OccurrenceTable(symbols, positions)
-        elif isinstance(occurrences_raw, list):
-            occurrences = _pack_occurrences(
-                [SymbolOccurrence(*item) for item in occurrences_raw]
-            )
-        else:
+        symbols, positions = occurrences_raw
+        if (
+            not isinstance(symbols, list)
+            or not isinstance(positions, bytes)
+            or len(positions) % _OCCURRENCE_POSITION.size
+        ):
             return None
         return (
             False,
@@ -1536,7 +1527,7 @@ def _native_link_scan_result(
                 for item in commands_raw
                 if isinstance(item, dict)
             ],
-            occurrences,
+            OccurrenceTable(symbols, positions),
             unmapped_raw,
         )
     except Exception:

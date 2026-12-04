@@ -223,7 +223,7 @@ siglus-ssu -c --test-shuffle [seed0] [--csv <seed_csv>] <input_dir> <output_pck 
 | `--max-workers N` | 限制并行编译场景的工作数，须为正整数。各阶段的默认工作数为可用 CPU 数的一半，范围为 1–16。省略此选项时，Rust 后端可合用编译和打包的工作线程。Windows 上的 Python 后端最多用 61 个工作进程。`--serial` 优先。 |
 | `--set-shuffle SEED` | 设置字符串表乱序种子。接受 `0`–`0xFFFFFFFF` 的十进制或十六进制数值，默认 `1`，并启用 `--serial`。不能与 `--tmp` 同用。 |
 | `--tmp <tmp_dir>` | 复用指定目录进行增量编译。串行构建从首个变化的场景开始重新编译，以保持字符串表顺序。并发构建需要各用一个缓存目录。不能与 `--debug`、`--dat-repack`、`--no-angou`、`--no-lzss`、`--set-shuffle`、`--test-shuffle`、`--csv`、`--gei` 或全局 `--const-profile` 同用。 |
-| `--test-shuffle [seed0]` | 从 `seed0`（默认 `0`）搜索至 `0xFFFFFFFF`，找到任意一条与 `<test_dir>` 中全部参考 DAT 的字符串索引匹配的连续种子链。程序按固定的 Windows 文件名大小写映射查找同名 DAT，优先选用拼写完全一致的文件。可选种子后必须保留三个路径参数。省略种子时，可用 `--set-shuffle` 的值作为搜索起点。不能与 `--tmp` 或 `--gei` 同用。 |
+| `--test-shuffle [seed0]` | 从 `seed0`（默认 `0`）开始查找与 `<test_dir>` 中全部参考 DAT 的字符串索引匹配的连续种子链。编译器以 `0xFFFFFFFF` 为候选值上限，最多检查 `2^31` 个种子。仅最高位不同的种子会生成相同的字符串排列。程序按固定的 Windows 文件名大小写映射查找同名 DAT，优先选用拼写完全一致的文件。可选种子后必须保留三个路径参数。省略种子时，可用 `--set-shuffle` 的值作为搜索起点。不能与 `--tmp` 或 `--gei` 同用。 |
 | `--csv <seed_csv>` | 与 `--test-shuffle` 同用时，随链接后的 PCK 一并发布各场景的初始和最终种子。目录目标下的文件名为 `test_shuffle_seeds.csv`。 |
 | `--gei` | 只将 `Gameexe.ini` 编译为 `Gameexe.dat`，输出按目录处理。输入目录没有 `Gameexe.ini` 时，命令会警告并跳过输出。不能与 `--tmp` 或 `--test-shuffle` 同用。 |
 

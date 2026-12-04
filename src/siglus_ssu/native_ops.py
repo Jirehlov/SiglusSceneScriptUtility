@@ -23,11 +23,8 @@ def is_native_available() -> bool:
 def read_sources_native(paths):
     if not is_native_available():
         return None
-    reader = getattr(native_accel, "read_compile_sources", None)
-    if reader is None:
-        return None
     try:
-        return reader(paths, min(8, os.cpu_count() or 1))
+        return native_accel.read_compile_sources(paths, min(8, os.cpu_count() or 1))
     except OSError:
         return None
 
@@ -231,27 +228,6 @@ def disassemble_scn_bytes_native(
     )
     parse_status.update(result["status"])
     return result["result"]
-
-
-def disassemble_scene_dat_native(blob, fields, context, budget):
-    return native_accel.disassemble_scene_dat(
-        _disam_native_config(),
-        blob,
-        fields,
-        context,
-        budget,
-        _runtime._SCENE_STRING_XOR_MULTIPLIER,
-    )
-
-
-def build_decompile_hints_native(bundles):
-    return native_accel.build_decompile_hints(_disam_native_config(), bundles)
-
-
-def decompile_source_native(bundle, hints):
-    return native_accel.decompile_source(
-        _disam_native_config(), bundle, hints["_native"]
-    )
 
 
 def complete_payload_trace_native(trace, meta, pack_context, str_list):

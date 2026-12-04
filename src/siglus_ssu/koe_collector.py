@@ -361,7 +361,7 @@ _QUIET_COMMANDS = frozenset(
         ("g00buf", "load"),
         ("g00buflist", "free_all"),
         (
-            "global",
+            C.FM_GLOBAL,
             "capture capture_free disp frame get_line_no get_msg_back_count "
             "get_msg_back_size get_mwnd get_novel_mode get_scene_name get_title "
             "koe_check koe_check_get_chara_no koe_check_get_koe_no "
@@ -381,7 +381,7 @@ _QUIET_COMMANDS = frozenset(
             "wait_key yure yure_once",
         ),
         ("inteventlist", "resize"),
-        ("intlist", "get_size"),
+        (C.FM_INTLIST, "get_size"),
         ("key", "is_down is_up on_down on_down_up on_up"),
         ("mask", "create init"),
         (
@@ -391,7 +391,7 @@ _QUIET_COMMANDS = frozenset(
         ),
         ("mouse", "clear get_pos_x get_pos_y pos_x pos_y wheel"),
         (
-            "mwnd",
+            C.FM_MWND,
             "check_open get_close_anime_time get_close_anime_type get_filter_file "
             "get_open_anime_time get_open_anime_type get_waku_file get_window_pos_x "
             "get_window_pos_y init_filter_file init_waku_file init_window_pos "
@@ -444,11 +444,11 @@ _QUIET_COMMANDS = frozenset(
         ),
         ("se", "play stop"),
         (
-            "str",
+            C.FM_STR,
             "cnt find get_code left left_len len lower mid mid_len right search "
             "search_last substitute tonum upper",
         ),
-        ("strlist", "get_size"),
+        (C.FM_STRLIST, "get_size"),
         (
             "syscom",
             "change_save check_replay_koe copy_save end_save get_all_onoff "
@@ -1654,7 +1654,7 @@ class _Operands:
         ):
             prop = None
             if self.list_forms and member == "init" and not values:
-                form = self.int_form if owner == "intlist" else self.str_form
+                form = self.int_form if owner == C.FM_INTLIST else self.str_form
                 prop = self.user_property(i - 2, floor, self.list_forms[form])
             return _Effect("assign", (prop, None))
         if q in _FIXED_COMMANDS:

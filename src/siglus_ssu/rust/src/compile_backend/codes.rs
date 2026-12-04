@@ -208,12 +208,7 @@ pub struct RuntimeCodes {
 
 impl RuntimeCodes {
     pub fn from_constants(constants: &CompileConstants) -> Result<Arc<Self>, String> {
-        let mut form_bytecode = vec![0; constants.form_ids.len()];
-        let mut form_names = vec![String::new(); constants.form_ids.len()];
-        for (name, id) in &constants.form_ids {
-            form_bytecode[*id as usize] = constants.form_code[name];
-            form_names[*id as usize] = name.clone();
-        }
+        let (form_names, form_bytecode) = constants.form_code.iter().cloned().unzip();
         let mut codes = Self {
             forms: FormCodes::from_constants(constants)?,
             form_bytecode,

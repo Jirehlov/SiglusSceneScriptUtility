@@ -80,10 +80,16 @@ impl FormTable {
     }
 
     pub fn from_constants(constants: &CompileConstants) -> Result<Self, String> {
+        let form_code = constants
+            .form_code
+            .iter()
+            .enumerate()
+            .map(|(id, (name, _))| (name.clone(), id as i32))
+            .collect();
         let mut table = Self {
-            forms: Arc::new(vec![Arc::default(); constants.form_ids.len()]),
+            forms: Arc::new(vec![Arc::default(); constants.form_code.len()]),
             call_base: Arc::default(),
-            form_code: Arc::new(constants.form_ids.clone()),
+            form_code: Arc::new(form_code),
             call_form: constants.form_id_of(constants.form_name("FM_CALL")?)?,
         };
         let command_element_type = constants.element_type("ET_COMMAND")?;

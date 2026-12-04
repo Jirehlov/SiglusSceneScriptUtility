@@ -993,6 +993,7 @@ fn scene_semantic_error(
 
 fn write_gameexe_dat(
     config: &CompileConfig,
+    check: bool,
     source: &str,
     exe_key: Option<&[u8]>,
     stdout: &mut OutputLog<'_>,
@@ -1034,7 +1035,7 @@ fn write_gameexe_dat(
     }
     if parsed.text.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
         let gameexe_ini = &config.context.gameexe_ini;
-        let action = if config.options.check {
+        let action = if check {
             ""
         } else {
             "; generating Gameexe.dat anyway"
@@ -1043,7 +1044,7 @@ fn write_gameexe_dat(
             "siglus-ssu -c: warning: {gameexe_ini} is empty{action}"
         ))?;
     }
-    if config.options.check {
+    if check {
         return Ok(());
     }
     let mut payload = Vec::new();
@@ -1387,6 +1388,7 @@ fn prepare_scene<const FULL_STATS: bool>(
 
 fn finalize_scene<const FULL_STATS: bool>(
     config: &CompileConfig,
+    check: bool,
     mut prepared: PreparedScene,
     rand: &mut MsvcRand,
 ) -> Result<FinalizedScene, String> {
@@ -1434,11 +1436,7 @@ fn finalize_scene<const FULL_STATS: bool>(
     Ok(FinalizedScene {
         data: SceneData {
             stem: prepared.stem,
-            bytes: SceneBytes::Dat(if config.options.check {
-                Vec::new()
-            } else {
-                dat
-            }),
+            bytes: SceneBytes::Dat(if check { Vec::new() } else { dat }),
             command_labels: prepared.scene.cmd_label_list,
             read_flag_count: prepared.scene.read_flag_list.len(),
             compiled: true,
@@ -1509,6 +1507,7 @@ fn link_compiled_scenes<'a, const FULL_STATS: bool>(
 
 fn compile_project_inner<const FULL_STATS: bool>(
     config: &CompileConfig,
+    check: bool,
     stdout: &mut OutputLog<'_>,
     stage_times: &mut Vec<(String, f64)>,
 ) -> Result<ProjectOutput, String> {
@@ -1522,8 +1521,8 @@ fn compile_project_inner<const FULL_STATS: bool>(
     let key = config.context.exe_el_key.as_slice();
     let exe_key = (key.len() == 16).then_some(key);
     if let Some(source) = gameexe_source {
-        write_gameexe_dat(config, source, exe_key, stdout)?;
-    } else if !config.options.check {
+        write_gameexe_dat(config, check, source, exe_key, stdout)?;
+    } else if !check {
         stdout.push_warning(&format!(
             "siglus-ssu -c: warning: {gameexe_ini} not found; skipped Gameexe.dat"
         ))?;
@@ -1552,7 +1551,7 @@ fn compile_project_inner<const FULL_STATS: bool>(
     let link_workers = default_parallel_worker_count(config.context.scn_list.len());
     let mut inc_command_locations = vec![(0i32, 0i32); base_ia.commands.entries.len()];
     let mut inc_command_defined = vec![false; base_ia.commands.entries.len()];
-    let use_lzss = !config.options.check && config.context.lzss_mode && !config.context.easy_link;
+    let use_lzss = !check && config.context.lzss_mode && !config.context.easy_link;
     let bs_dir = Path::new(&config.tmp_dir).join("bs");
     if !config.tmp_dir.is_empty() {
         fs::create_dir_all(&bs_dir).map_err(|error| format_path_error(&bs_dir, error))?;
@@ -1663,7 +1662,7 @@ fn compile_project_inner<const FULL_STATS: bool>(
                                 &mut warnings,
                             )
                             .and_then(|scene| {
-                                finalize_scene::<FULL_STATS>(config, scene, worker_rand)
+                                finalize_scene::<FULL_STATS>(config, check, scene, worker_rand)
                             })
                             .and_then(|mut scene| {
                                 if combine_workers {
@@ -1771,7 +1770,7 @@ fn compile_project_inner<const FULL_STATS: bool>(
                     Some(stage_times),
                     &mut Vec::new(),
                 )?;
-                let scene = finalize_scene::<FULL_STATS>(config, scene, &mut rand)?;
+                let scene = finalize_scene::<FULL_STATS>(config, check, scene, &mut rand)?;
                 if config.cache.save_shuffle_seeds {
                     shuffle_seeds.push((task.key.clone(), rand.state));
                 }
@@ -1864,7 +1863,7 @@ fn compile_project_inner<const FULL_STATS: bool>(
             ));
         }
     }
-    if config.options.check {
+    if check {
         return Ok(ProjectOutput {
             scene_count: scene_records.len(),
             compiled_scene_count: config.cache.compiled_scene_files,
@@ -2010,12 +2009,10 @@ fn compile_project_inner<const FULL_STATS: bool>(
             .property_list
             .iter()
             .map(|property| IncPropertyPack {
-                form: config
-                    .constants
-                    .form_code
-                    .get(&property.form)
-                    .copied()
-                    .unwrap_or(0),
+                form: base_ia
+                    .form_table
+                    .form_code_of(&property.form)
+                    .map_or(0, |id| base_ia.codes.form_bytecode[id as usize]),
                 size: property.size,
             })
             .collect(),
@@ -2086,6 +2083,7 @@ fn compile_project_inner<const FULL_STATS: bool>(
 
 pub fn compile_project_streaming<F>(
     config: &CompileConfig,
+    check: bool,
     streamer: &mut F,
 ) -> Result<ProjectOutput, CompileFailure>
 where
@@ -2094,9 +2092,9 @@ where
     let mut stdout = OutputLog { streamer };
     let mut stage_times = Vec::new();
     let result = if config.cache.full_compile_stats {
-        compile_project_inner::<true>(config, &mut stdout, &mut stage_times)
+        compile_project_inner::<true>(config, check, &mut stdout, &mut stage_times)
     } else {
-        compile_project_inner::<false>(config, &mut stdout, &mut stage_times)
+        compile_project_inner::<false>(config, check, &mut stdout, &mut stage_times)
     };
     match result {
         Ok(output) => Ok(output),

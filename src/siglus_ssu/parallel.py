@@ -595,10 +595,9 @@ def find_shuffle_chain_seed(scene_indexes, seed0=0):
     if not targets:
         return seed0
     workers = get_max_workers()
-    search_native = getattr(native_accel, "find_shuffle_chain_seed", None)
-    if search_native is not None and is_native_available():
+    if is_native_available():
         sys.stderr.write("[test-shuffle] Accelerated by Rust\n")
-        return search_native(targets, seed0, workers)
+        return native_accel.find_shuffle_chain_seed(targets, seed0, workers)
     count = max(len(swaps) + 1 if swaps else len(index) for swaps, index in targets)
     search = targets, tuple(_shuffle_parameters(count))
     limit = min(1 << 32, seed0 + (1 << 31))

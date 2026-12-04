@@ -518,7 +518,7 @@ pub fn compile_project(
         }
         Ok(())
     };
-    match project::compile_project_streaming(&parsed, &mut stream_output) {
+    match project::compile_project_streaming(&parsed, check, &mut stream_output) {
         Ok(result) => {
             out.set_item("ok", true)?;
             let stats = PyDict::new(py);
