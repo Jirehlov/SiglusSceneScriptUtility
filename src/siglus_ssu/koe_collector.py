@@ -41,7 +41,6 @@ from .path_policy import (
     windows_filename_key,
 )
 
-_Z_OVK_RE = re.compile(r"^z([0-9]{4})\.ovk$", re.IGNORECASE)
 _WINDOWS_RESERVED_DIR_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{i}" for i in range(1, 10)}
@@ -4448,7 +4447,7 @@ def _format_koe_nos(koe_nos):
 def _index_ovk(voice_dir: str):
     scene_map = {}
     entries = {}
-    ovk_entry_map = {}
+    ovk_tables = {}
     z_files = 0
     entry_count = 0
     ovk_paths = []
@@ -4464,27 +4463,26 @@ def _index_ovk(voice_dir: str):
     for ovk_idx, full in enumerate(ovk_paths, 1):
         fn = os.path.basename(full)
         eprint(f"koe: indexing ovk {ovk_idx}/{len(ovk_paths)}: {fn}")
-        m = _Z_OVK_RE.match(fn)
-        if not m:
+        scene_no = sound.ovk_scene_no(fn)
+        if scene_no is None:
             continue
         validate_input_paths([full], seen=selected_paths)
         z_files += 1
-        scene_no = int(m.group(1))
         scene_map.setdefault(scene_no, full)
         try:
             with open_read(full) as source:
                 table = sound.read_ovk_table(source)
         except (OSError, EOFError, ValueError) as exc:
             raise ValueError(f"koe: could not read OVK index {full}: {exc}") from exc
-        ovk_entry_map[full] = {int(e.entry_no): e for e in table}
+        ovk_tables[full] = table
+        entry_count += len(table)
         for e in table:
-            entry_count += 1
             koe_no = scene_no * sound.KOE_ENTRIES_PER_SCENE + int(e.entry_no)
             entries.setdefault(koe_no, {})
     return (
         scene_map,
         entries,
-        ovk_entry_map,
+        ovk_tables,
         len(ovk_paths),
         z_files,
         entry_count,
@@ -4614,7 +4612,7 @@ def main(argv):
             eprint(str(e))
             return 2
     try:
-        scene_map, entries, ovk_entry_map, ovk_files, z_files, entry_count = _index_ovk(
+        scene_map, entries, ovk_tables, ovk_files, z_files, entry_count = _index_ovk(
             voice_dir
         )
     except (OSError, ValueError) as exc:
@@ -4623,7 +4621,7 @@ def main(argv):
     csv_path = ""
     if single_koe_no is None:
         csv_path = os.path.join(out_dir, "koe_master.csv")
-        read_paths.update(ovk_entry_map)
+        read_paths.update(ovk_tables)
         try:
             call_refs, scene_files = _scan_calls(scene_root, explicit_angou, read_paths)
             check_output_inputs([csv_path], read_paths)
@@ -4658,21 +4656,23 @@ def main(argv):
         nonlocal current_ovk
         scene_no, entry_no = divmod(koe_no, sound.KOE_ENTRIES_PER_SCENE)
         ovk_path = scene_map[scene_no]
-        entry = ovk_entry_map[ovk_path][entry_no]
         if current_ovk is None or current_ovk[0] != ovk_path:
             _close_current_ovk()
             source = open_read(ovk_path)
             try:
-                table = {
-                    entry.entry_no: entry for entry in sound.read_ovk_table(source)
-                }
-                if table != ovk_entry_map[ovk_path]:
+                table = sound.read_ovk_table(source)
+                if table != ovk_tables[ovk_path]:
                     raise OSError(f"OVK index changed since planning: {ovk_path}")
+                by_number = {}
+                for entry in table:
+                    by_number.setdefault(entry.entry_no, entry)
             except BaseException:
                 source.close()
                 raise
-            current_ovk = ovk_path, source
-        return entry, sound.extract_ogg_bytes_from_ovk_stream(current_ovk[1], entry)
+            current_ovk = ovk_path, source, by_number
+        _, source, by_number = current_ovk
+        entry = by_number[entry_no]
+        return entry, sound.extract_ogg_bytes_from_ovk_stream(source, entry)
 
     os.makedirs(out_dir, exist_ok=True)
     total_rows = 0

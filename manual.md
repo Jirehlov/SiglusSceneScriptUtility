@@ -528,11 +528,11 @@ siglus-ssu -k [--stats-only] --single KOE_NO <voice_dir> <output_dir>
 | Parameter | Description |
 |---|---|
 | `<scene_input>` | `Scene.pck`, a scene `.dat`, or a recursively scanned DAT directory. Not used with `--single`. |
-| `<voice_dir>` | One `zNNNN.ovk` archive, or a directory scanned for those archives at the immediate level. `NNNN` is the four-digit scene number. |
+| `<voice_dir>` | One `z%04d.ovk` archive, or a directory scanned for those archives at the immediate level. The scene number is padded to four digits when shorter. The `z` prefix is case-insensitive. When an archive repeats an entry number, the collector uses the first matching row in the OVK table. |
 | `<output_dir>` | Destination for audio and, in normal mode, `koe_master.csv`. |
 | `--angou VALUE` | [Decryption key source](#decryption-keys) for encrypted scene input. Not valid with `--single`. |
 | `--stats-only` | Write the CSV and summary without audio. With `--single`, write only the summary. |
-| `--single KOE_NO` | Extract one global voice number as `KOE(XXXXXXXXX).ogg` directly in the output directory, without CSV or character subdirectories. A missing entry returns `1`. |
+| `--single KOE_NO` | Extract one global voice number as `KOE(%09d).ogg` directly in the output directory, without CSV or character subdirectories. A missing entry returns `1`. |
 
 #### Output Structure
 
@@ -762,7 +762,7 @@ Trimming fails if decoding fails or the selected loop region contains no audio s
 
 Extraction uses `<basename>_<entry_no>.ogg` for a multi-entry OVK with strictly increasing entry numbers. For a single-entry OVK or a table with repeated or out-of-order entry numbers, the tool writes `<basename>.ovk.<position>.<entry_no>.ogg` for every entry. Positions start at 1. For example, `z0502.ovk.102.593.ogg` contains entry 593 from position 102. Creating or extracting OWP and OVK requires complete Ogg streams. OVK extraction reads all entries before publishing files. A changed index stops publication for that archive. The tool rolls back the archive's outputs if publishing fails.
 
-Creation groups files named `<basename>.ovk.<position>.<entry_no>.ogg` into `<basename>.ovk`. It writes the rows in position order, preserving entry numbers including repeats. Positions must be unique within an archive. A single file with this naming pattern can create a one-entry OVK, including when passed as the input file. With directory input, the tool also groups at least two `<basename>_<N>.ogg` files into `<basename>.ovk` in entry-number order. Other files become individual OWP files. Archives named `z%04d.ovk` require entry numbers in `0`–`99999`. The command reports the source file and number for an out-of-range entry and skips the affected archive. OVK creation and loop playback require a constant sample rate across the links of chained Ogg audio. Loop playback also requires the same codec and channel count across links, and the same bit depth for FLAC. For Vorbis, Opus, Speex, and FLAC, sample counts start at each link's audio origin.
+Creation groups files named `<basename>.ovk.<position>.<entry_no>.ogg` into `<basename>.ovk`. It writes the rows in position order, preserving entry numbers including repeats. Positions must be unique within an archive. A single file with this naming pattern can create a one-entry OVK, including when passed as the input file. With directory input, the tool also groups at least two `<basename>_<N>.ogg` files into `<basename>.ovk` in entry-number order. Other files become individual OWP files. For `z%04d.ovk` voice archives, the prefixes `z` and `Z` for the same scene number form one group. A group with mixed prefixes uses lowercase `z` in its archive name. Entry numbers must be in `0`–`99999`. The command reports the source file and number for an out-of-range entry and skips the affected archive. OVK creation and loop playback require a constant sample rate across the links of chained Ogg audio. Loop playback also requires the same codec and channel count across links, and the same bit depth for FLAC. For Vorbis, Opus, Speex, and FLAC, sample counts start at each link's audio origin.
 
 #### Loop Playback
 

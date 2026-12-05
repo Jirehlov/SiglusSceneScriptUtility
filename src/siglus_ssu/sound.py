@@ -1,4 +1,5 @@
 from __future__ import annotations
+import re
 import struct
 import sys
 from array import array
@@ -434,7 +435,15 @@ class OVKEntry:
 
 
 KOE_ENTRIES_PER_SCENE = 100000
+_KOE_OVK_NAME_RE = re.compile(
+    r"z([0-9]{4}|[1-9][0-9]{4,})\.ovk", re.ASCII | re.IGNORECASE
+)
 _OVK_ENTRY_STRUCT = struct.Struct("<IIii")
+
+
+def ovk_scene_no(filename: str) -> int | None:
+    match = _KOE_OVK_NAME_RE.fullmatch(filename)
+    return int(match[1]) if match else None
 
 
 def read_ovk_table(f) -> List[OVKEntry]:

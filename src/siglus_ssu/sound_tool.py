@@ -151,13 +151,6 @@ class _OvkCompareEntry:
     error: str = ""
 
 
-def _ovk_scene_no(path: str) -> int | None:
-    m = re.fullmatch(r"z(\d{4})\.ovk", os.path.basename(path), flags=re.IGNORECASE)
-    if not m:
-        return None
-    return int(m.group(1))
-
-
 def _ovk_koe_no_label(key, scene_no: int | None) -> str:
     entry_no, _occurrence = key
     if scene_no is None:
@@ -215,8 +208,8 @@ def _compare_ovk(p1: str, p2: str) -> int:
     print()
     print(_fmt_kv("koe_count_1", len(e1)))
     print(_fmt_kv("koe_count_2", len(e2)))
-    scene_no1 = _ovk_scene_no(p1)
-    scene_no2 = _ovk_scene_no(p2)
+    scene_no1 = sound.ovk_scene_no(os.path.basename(p1))
+    scene_no2 = sound.ovk_scene_no(os.path.basename(p2))
     if scene_no1 is not None:
         print(_fmt_kv("scene_no_1", scene_no1))
     if scene_no2 is not None:
@@ -1607,13 +1600,20 @@ def main(argv) -> int:
                 )
             else:
                 position = int(indexed["position"]) if indexed else None
-                group = (rel_dir, match["base"], position is not None)
-                groups.setdefault(group, []).append(
-                    (int(match["no"]), src_path, position)
+                archive = match["base"] + ".ovk"
+                key = (
+                    windows_filename_key(archive)
+                    if sound.ovk_scene_no(archive) is not None
+                    else archive
                 )
-        for (rel_dir, base, indexed), items in sorted(groups.items()):
+                group = (rel_dir, key, position is not None)
+                spelling, items = groups.setdefault(group, (archive, []))
+                if spelling != archive:
+                    groups[group] = (key, items)
+                items.append((int(match["no"]), src_path, position))
+        for (rel_dir, _, indexed), (archive, items) in sorted(groups.items()):
             if indexed or len(items) > 1:
-                tasks.append((os.path.join(out_root, rel_dir, base + ".ovk"), items))
+                tasks.append((os.path.join(out_root, rel_dir, archive), items))
             else:
                 source = items[0][1]
                 stem = os.path.splitext(os.path.basename(source))[0]
@@ -1630,10 +1630,7 @@ def main(argv) -> int:
             if out_path.endswith(".owp"):
                 data = sound.encode_ogg_to_owp_bytes(read_bytes(items[0][1]))
             else:
-                is_koe = re.fullmatch(
-                    r"z(?:[0-9]{4}|[1-9][0-9]{4,})\.ovk",
-                    windows_filename_key(os.path.basename(out_path)),
-                )
+                is_koe = sound.ovk_scene_no(os.path.basename(out_path)) is not None
                 files_by_order = {}
                 for no, path, position in items:
                     order = no if position is None else position

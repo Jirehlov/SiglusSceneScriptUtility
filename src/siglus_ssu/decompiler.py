@@ -44,7 +44,7 @@ def _line_target(line):
     return line[1] if type(line) is tuple else None
 
 
-def _materialize_lines(lines):
+def _materialize_lines(lines, eof_line):
     out = []
     cur = 1
     for line in lines or []:
@@ -52,6 +52,9 @@ def _materialize_lines(lines):
         target = _line_target(line)
         if target is not None and target == cur - 1 and out and out[-1]:
             out[-1] = out[-1].rstrip() + ("\t" + text.lstrip() if text else "")
+            continue
+        if 0 < eof_line < cur and target is None and text.strip() == "}" and out[-1]:
+            out[-1] = out[-1].rstrip() + "}"
             continue
         if target is not None and target > cur:
             gap = target - cur
@@ -3342,7 +3345,7 @@ class _Decompiler:
         body_lines = _merge_same_target_lines(body_lines)
         body_lines = _drop_empty_same_target_placeholders(body_lines)
         body_lines = self._restore_terminal_eof_line(body_lines, eof_line)
-        materialized = _materialize_lines(body_lines)
+        materialized = _materialize_lines(body_lines, eof_line)
         materialized = _inject_lines_into_blank_run(
             materialized, _scene_inc_block_lines(self.scene_inc_lines)
         )

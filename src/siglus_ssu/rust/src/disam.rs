@@ -1308,7 +1308,7 @@ pub(crate) mod decompiler {
             body = native_line_postprocess(rt, instance, pass, body)?;
         }
         body = native_late_line_pass(rt, instance, LateLinePass::RestoreEof(eof), body)?;
-        let lines = materialize_source_lines(body);
+        let lines = materialize_source_lines(body, eof);
         let block = scene_inc_block_lines(&instance.scene_inc_lines);
         let lines = inject_lines_into_blank_run(lines, block);
         let lines = rt.restore_string_pool(instance, lines)?;
@@ -5712,7 +5712,7 @@ impl SourceLine {
     }
 }
 
-fn materialize_source_lines(lines: Vec<SourceLine>) -> Vec<SourceText> {
+fn materialize_source_lines(lines: Vec<SourceLine>, eof: i64) -> Vec<SourceText> {
     let mut out: Vec<SourceText> = vec![];
     let mut current = 1i64;
     for line in lines {
@@ -5726,6 +5726,15 @@ fn materialize_source_lines(lines: Vec<SourceLine>) -> Vec<SourceText> {
             } else {
                 source_concat(&[&previous.chars, &[9], &next.chars])
             });
+            continue;
+        }
+        if eof > 0
+            && current > eof
+            && line.target.is_none()
+            && trim_source_chars(&line.text.chars) == [125]
+            && let Some(previous) = out.last_mut().filter(|line| !line.chars.is_empty())
+        {
+            append_source_text(previous, &[125]);
             continue;
         }
         if let Some(target) = line.target.filter(|target| *target > current) {
