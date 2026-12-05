@@ -239,6 +239,7 @@ _STANDALONE_VOICES = frozenset(
     | {"koe.play", "koe.play_wait", "koe.play_wait_key", "se.play_by_koe_no"}
 )
 _HISTORY_TEXT = "msgbk.add_msg"
+_NAME_ALIAS = "global.namae"
 _COMMAND_KINDS = {
     **dict.fromkeys(_WINDOW_VOICES, "voice"),
     **dict.fromkeys(_STANDALONE_VOICES, "standalone"),
@@ -250,6 +251,7 @@ _COMMAND_KINDS = {
 }
 _NON_BMP = re.compile("[\ud800-\udfff\U00010000-\U0010ffff]")
 _STRING_OPERATIONS = {
+    "math.tostr_by_code": (C.FM_STR, ((C.FM_INT,),)),
     "str.cnt": (C.FM_INT, ((),)),
     "str.mid": (C.FM_STR, ((C.FM_INT,), (C.FM_INT, C.FM_INT))),
     "str.search": (C.FM_INT, ((C.FM_STR,),)),
@@ -298,7 +300,18 @@ _END_SCENE = frozenset(
     }
 )
 _WINDOW_WRITES = frozenset(
-    {"name", "text", "voice", "next", "newline", "indent", "r", "close", "hide"}
+    {
+        "name",
+        "text",
+        "voice",
+        "next",
+        "newline",
+        "indent",
+        "r",
+        "close",
+        "hide",
+        "pause",
+    }
 )
 _WINDOW_MODES = {
     "msg_block": "open",
@@ -311,7 +324,7 @@ _WINDOW_MODES = {
     "next_msg": "next",
     "nl": "newline",
     "nli": "newline",
-    "pp": "wait",
+    "pp": "pause",
     "wait_msg": "wait",
     "msg_pp_block": "wait",
     "ruby": "wait",
@@ -478,7 +491,9 @@ _QUIET_COMMANDS = frozenset(
 )
 _IGNORED_TRACE_COMMANDS = tuple(
     sorted(
-        _QUIET_COMMANDS.difference(_STRING_OPERATIONS, {"pcmch.play", "pcmch.ready"})
+        _QUIET_COMMANDS.difference(
+            _STRING_OPERATIONS, {_NAME_ALIAS, "pcmch.play", "pcmch.ready"}
+        )
         | {
             f"{owner}.{member}"
             for owner in (C.FM_GLOBAL, C.FM_MWND)
@@ -556,6 +571,17 @@ class _CallArgument:
 
 
 @dataclass(frozen=True, slots=True)
+class _CallResult:
+    pc: int
+    form: int
+
+
+@dataclass(frozen=True, slots=True)
+class _NameAlias:
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
 class _Flag:
     bank: int
     index: object
@@ -630,7 +656,14 @@ class _IntRange:
 _Operation = namedtuple(
     "_Operation", "opcode operands compares_strings", defaults=(False,)
 )
-_SYMBOLIC_VALUES = (*_SCALAR_REFERENCES, _Operation)
+_SYMBOLIC_VALUES = (*_SCALAR_REFERENCES, _Operation, _CallResult, _NameAlias)
+
+
+def _uses_call_result(value):
+    return isinstance(value, _CallResult) or (
+        isinstance(value, _Operation)
+        and any(_uses_call_result(part) for part in value.operands)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -700,6 +733,24 @@ def _body_text(pieces):
     return rendered
 
 
+def _explicit_history_text(effects):
+    name = ""
+    if effects and effects[0].kind == "history_name":
+        name = effects[0].args[0]
+        effects = effects[1:]
+    if (
+        type(name) is not str
+        or not effects
+        or any(
+            item.kind != "history_text" or type(item.args[0]) is not str
+            for item in effects
+        )
+    ):
+        return None
+    body = "".join(item.args[0] for item in effects)
+    return (name, body) if body else None
+
+
 def _compare_strings(opcode, left, right, *, exact=False):
     left, right = ascii_lower(left), ascii_lower(right)
     if exact:
@@ -730,6 +781,12 @@ def _bmp_length(text):
 
 def _string_operation(opcode, args):
     text = args[0]
+    if opcode == "math.tostr_by_code":
+        if type(text) is int:
+            code = text & 0xFFFF
+            if code and not 0xD800 <= code <= 0xDFFF:
+                return chr(code)
+        return None
     length = _bmp_length(text) if type(text) is str else None
     if length is None:
         return None
@@ -758,6 +815,8 @@ def _concrete_ref(ref, facts):
 def _evaluate(value, bindings=()):
     if value is None or type(value) in (str, int):
         return value
+    if isinstance(value, (_CallResult, _NameAlias)):
+        return bindings.get(value) if type(bindings) is dict else None
     if isinstance(value, _SCALAR_REFERENCES):
         if not bindings:
             return None
@@ -801,7 +860,7 @@ def _record_expression(value):
         return lambda fields: _operate(
             opcode, tuple(arg(fields) for arg in args), exact_strings=True
         )
-    if isinstance(value, _SCALAR_REFERENCES):
+    if isinstance(value, (*_SCALAR_REFERENCES, _CallResult, _NameAlias)):
         if isinstance(value, _Flag) and type(value.index) is not int:
             return lambda fields: _evaluate(value, fields)
         return lambda fields: (
@@ -902,7 +961,7 @@ def _discard_facts(facts, writes):
 
 @lru_cache(maxsize=8192)
 def _assign_facts(facts, target, value):
-    if target is None:
+    if target is None or isinstance(target, _NameAlias):
         return tuple(
             item for item in facts if item[0] in (_SELECTED_WINDOW, _HISTORY_ENABLED)
         )
@@ -1332,6 +1391,7 @@ class _Operands:
         self.assignment_paths = dict(assignments)
         self.offsets = memoryview(positions).cast("I")
         self.calls = {row[0]: row for row in commands}
+        self.results = {}
         self.strings = bundle["str_list"]
         self.int_form = C.resolve_form_code(C.FM_INT)
         self.str_form = C.resolve_form_code(C.FM_STR)
@@ -1351,7 +1411,7 @@ class _Operands:
         self.call_banks = {self.int_form: C.ELM_CALL_L, self.str_form: C.ELM_CALL_K}
         self.cur_call = C.ELM_GLOBAL_CUR_CALL
         history = any(row[1] == _HISTORY_TEXT for row in commands)
-        self.string_operations = operations if history else {}
+        self.string_operations = operations
         self.list_forms = list_forms if history else {}
         self.string_banks = {C.ELM_GLOBAL_S, C.ELM_GLOBAL_M} if history else set()
 
@@ -1385,6 +1445,18 @@ class _Operands:
         return _SceneProperty(slot, declared, scene) if declared in forms else None
 
     def reference(self, i, floor, form, depth=0):
+        if form == self.str_form and self.list_forms and i - 3 >= floor:
+            command = self.calls.get(self.offsets[i])
+            if (
+                command is not None
+                and command[1] == _NAME_ALIAS
+                and len(command[4]) == 1
+                and not command[5]
+                and type(command[4][0]) is str
+                and self.pushed_int(i - 2) == C.ELM_GLOBAL_NAMAE
+                and self.ops[i - 3] == C.CD_ELM_POINT
+            ):
+                return _NameAlias(command[4][0]), i - 4
         prop = self.user_property(i, floor, (form,))
         if prop is not None:
             return prop, i - 2
@@ -1480,13 +1552,36 @@ class _Operands:
                 return value, start
         elif op == C.CD_COPY:
             return self.switch_operand(i, floor, form, depth)
-        elif op == C.CD_COMMAND and self.string_operations:
+        elif op == C.CD_COMMAND:
             command = self.calls.get(pc)
             if command is None:
                 return None, i
-            _, name, code, _, _, named = command
-            spec = self.string_operations.get(name)
+            _, name, code, _, values, named = command
+            spec = (
+                self.string_operations.get(name)
+                if self.list_forms or name == "math.tostr_by_code"
+                else None
+            )
             if spec is None:
+                if (
+                    code is not None
+                    and not named
+                    and len(values) <= 64
+                    and split_element_code(code)[0] == C.ELM_OWNER_USER_CMD
+                    and I32_STRUCT.unpack_from(self.data, pc + 5)[0] == len(values)
+                    and I32_PAIR_STRUCT.unpack_from(self.data, pc + 9 + 4 * len(values))
+                    == (0, form)
+                ):
+                    _, start = self.arguments(i, floor, values, depth + 1)
+                    if (
+                        start is not None
+                        and start > floor
+                        and self.pushed_int(start) == code
+                        and self.ops[start - 1] == C.CD_ELM_POINT
+                    ):
+                        result = _CallResult(pc, form)
+                        self.results[pc] = result
+                        return result, start - 2
                 return None, i
             overload, count = I32_PAIR_STRUCT.unpack_from(self.data, pc + 1)
             output, overloads = spec
@@ -1507,6 +1602,14 @@ class _Operands:
                 self.int_form,
                 code,
             ):
+                if name == "math.tostr_by_code":
+                    if (
+                        start - 2 >= floor
+                        and self.pushed_int(start - 1) == C.ELM_GLOBAL_MATH
+                        and self.ops[start - 2] == C.CD_ELM_POINT
+                    ):
+                        return _Operation(name, args), start - 3
+                    return None, i
                 receiver, end = self.reference(
                     start - 1, floor, self.str_form, depth + 1
                 )
@@ -1637,6 +1740,7 @@ class _Operands:
                 file_name == ""
                 and named.get("bgm_name", "") == ""
                 and value is not None
+                and not _uses_call_result(value)
             ):
                 return _Effect("standalone", (value,))
         mode = _WINDOW_MODES.get(member) if owner in (C.FM_GLOBAL, C.FM_MWND) else None
@@ -1722,9 +1826,13 @@ class _VoiceScene:
         self.number = bundle["scene_no"]
         self.z_labels = bundle["z_label_list"]
         self.commands = dict(bundle["meta"]["cmd_label_list"])
+        command_names = bundle["meta"]["scn_cmd_names"]
+        self.ascii_command_names = all(
+            name is not None and name.isascii() for name in command_names
+        )
         self.command_names = {
             ascii_lower(name): i + bundle["pack_context"].get("inc_command_cnt", 0)
-            for i, name in enumerate(bundle["meta"]["scn_cmd_names"])
+            for i, name in enumerate(command_names)
             if name and name.isascii()
         }
         self.ranges = bundle["command_ranges"]
@@ -1748,7 +1856,8 @@ class _VoiceScene:
             )
         )
         self.parameters = {}
-        for pc in self.ranges:
+        self.projection_defaults = {}
+        for pc, stop in self.ranges.items():
             j = bisect_left(offsets, pc)
             if j == len(ops) or offsets[j] != pc:
                 continue
@@ -1759,10 +1868,35 @@ class _VoiceScene:
                 j += 1
             if ops[j] == C.CD_ARG:
                 self.parameters[pc] = tuple(params)
+                if not reader.list_forms:
+                    continue
+                values = []
+                slot = len(params)
+                last = bisect_left(offsets, stop)
+                j += 1
+                while j < last and ops[j] in (C.CD_NL, C.CD_DEC_PROP):
+                    if ops[j] == C.CD_DEC_PROP:
+                        form = reader.integer_at(offsets[j])
+                        if form not in (reader.int_form, reader.str_form):
+                            break
+                        values.append(
+                            (
+                                _Parameter(form, slot),
+                                "" if form == reader.str_form else 0,
+                            )
+                        )
+                        slot += 1
+                    j += 1
+                later = ops.find(bytes((C.CD_DEC_PROP,)), j, last)
+                self.projection_defaults[pc] = (
+                    tuple(values),
+                    stop if later < 0 else offsets[later],
+                )
         self.events = []
         self.ref_sites = []
         self.after_close = set()
         self.layout_sites = set()
+        self.object_writes = set()
         self.local_writes = {}
         self.toggles = set()
         branches = []
@@ -1828,7 +1962,7 @@ class _VoiceScene:
                     )
                     if (
                         ref is None
-                        and reader.string_operations
+                        and reader.list_forms
                         and reader.emote_chara_assignment(start, floor)
                     ):
                         continue
@@ -1844,18 +1978,30 @@ class _VoiceScene:
                             if owner == C.ELM_OWNER_CALL_PROP:
                                 self.local_writes[len(self.events)] = slot
                         elif (
-                            len(path) == 5
-                            and forms[0] == reader.int_ref
+                            len(path) >= 5
                             and path[0] in _STAGE_RECEIVERS
                             and path[1] == C.ELM_STAGE_OBJECT
                             and path[2] == C.ELM_ARRAY
-                            and path[4] in _LAYOUT_PROPERTIES
                         ):
-                            self.layout_sites.add(len(self.events))
+                            self.object_writes.add(len(self.events))
+                            if (
+                                len(path) == 5
+                                and forms[0] == reader.int_ref
+                                and path[4] in _LAYOUT_PROPERTIES
+                            ):
+                                self.layout_sites.add(len(self.events))
                 else:
                     effect = _UNKNOWN
             elif op in (C.CD_RETURN, C.CD_EOF):
-                effect = _Effect("return" if op == C.CD_RETURN else "end")
+                if op == C.CD_RETURN:
+                    args = ()
+                    if reader.list_forms and reader.integer_at(pc) == 1:
+                        form = I32_STRUCT.unpack_from(reader.data, pc + 5)[0]
+                        if form in (reader.int_form, reader.str_form):
+                            args = (reader.scalar(i - 1, floor, form)[0],)
+                    effect = _Effect("return", args)
+                else:
+                    effect = _Effect("end")
                 floor = i + 1
             else:
                 effect = _UNKNOWN
@@ -1869,6 +2015,7 @@ class _VoiceScene:
                 _Instruction(pc, None if line == KOE_NO_LINE else line, effect)
             )
         self.pcs = tuple(ins.pc for ins in self.events)
+        self.call_results = reader.results
         for i in branches:
             pc, line, effect = self.events[i]
             target, taken, condition = effect.args
@@ -1963,12 +2110,64 @@ class _VoiceScene:
         return (
             i > 0
             and i not in self.entries
-            and self.predecessors[i] == [i - 1]
+            and (self.predecessors[i] == [i - 1] or i not in self.reachable)
             and self.events[i - 1].effect == _Effect("open")
             and self.events[i].effect.kind == "voice"
             and self.events[i].effect.window is None
             and not self.events[i].effect.waits_for_voice
         )
+
+    def waited_message(self, i):
+        window = self.events[i].effect.window
+        if (
+            i + 1 >= len(self.events)
+            or self.events[i + 1].effect != _Effect("close", (True,), window)
+            or i + 1 in self.entries
+            or self.predecessors[i + 1] != [i]
+        ):
+            return None
+        return self.previous_message(i)
+
+    def resumed_speaker(self, i):
+        if (
+            i < 2
+            or i + 2 >= len(self.events)
+            or not self.starts_message(i)
+            or self.events[i - 2].effect != _Effect("pause")
+            or self.events[i + 1].effect != _Effect("open")
+            or self.events[i + 2].effect.kind != "text"
+            or self.events[i + 2].effect.window is not None
+            or any(
+                j in self.entries or self.predecessors[j] != [j - 1]
+                for j in (i - 1, i + 1, i + 2)
+            )
+        ):
+            return ""
+        message = self.previous_message(i - 2)
+        return message[0] if message is not None else ""
+
+    def previous_message(self, i):
+        window = self.events[i].effect.window
+        pieces = []
+        while i not in self.entries and self.predecessors[i] == [i - 1]:
+            i -= 1
+            effect = self.events[i].effect
+            if effect.window != window:
+                break
+            if effect.kind == "open":
+                continue
+            if effect.kind == "newline":
+                pieces.append(None)
+            elif effect.kind == "text" and type(effect.args[0]) is str:
+                pieces.append(effect.args[0])
+            elif effect.kind == "name" and type(effect.args[0]) is str and pieces:
+                body = _body_text(tuple(reversed(pieces)))
+                if body:
+                    return effect.args[0], body
+                break
+            else:
+                break
+        return None
 
     def layout_join(self, index, window, current, facts):
         pending = {j: {()} for j in self.successors(index, facts)}
@@ -2272,6 +2471,11 @@ class _VoiceProgram:
             if row["name"] and row["name"].isascii()
         }
         self.global_commands = context.get("inc_command_cnt", 0)
+        self.complete_command_names = (
+            len(context.get("scene_names", ())) == len(numbers) > 0
+            and len(context.get("inc_command_defs", ())) == self.global_commands
+            and all(row["name"].isascii() for row in context["inc_command_defs"])
+        )
         self._routine_cache = {}
         self._routine_tails = {}
         self._control_cache = {}
@@ -2281,18 +2485,26 @@ class _VoiceProgram:
         self._incoming_paths = None
         self._prefix_branches = {}
         self._record_code = {}
+        self._projections = {}
         self._name_parameters = {}
-        self.record_writers = {
-            scope: definition
-            for sn, scene in enumerate(scenes)
-            for pc in scene.record_points
-            if (
-                definition := self.record_definition(
-                    scope := (sn, pc, scene.ranges[pc])
-                )
-            )
-            is not None
-        }
+        self.record_writers = {}
+        for sn, scene in enumerate(scenes):
+            for pc, points in scene.record_points.items():
+                if len(points) != 1:
+                    continue
+                (point,) = points
+                scope = (sn, pc, scene.ranges[pc])
+                definition = self.record_definition(scope, point)
+                if definition is None:
+                    kinds = {
+                        ins.effect.kind for ins in scene.events[scene.index(pc) : point]
+                    }
+                    if (
+                        not {"history_next", "history_name"}.issubset(kinds)
+                        or "history_voice" in kinds
+                    ):
+                        continue
+                self.record_writers[scope] = definition
         self.has_forwarded_voice = any(
             scene.events[i].effect.kind in _VOICE_KINDS
             and _evaluate(scene.events[i].effect.args[0]) is None
@@ -2347,6 +2559,22 @@ class _VoiceProgram:
                     )
         return ()
 
+    def missing_schedule(self, sn, effect):
+        if (
+            effect.kind != "schedule"
+            or not self.complete_command_names
+            or not self.scenes[sn].ascii_command_names
+        ):
+            return False
+        (name,) = effect.args
+        key = ascii_lower(name)
+        return (
+            bool(name)
+            and name.isascii()
+            and key not in self.command_names
+            and key not in self.scenes[sn].command_names
+        )
+
     def controls(self, scope, *, empty_message=False):
         start = (scope, empty_message)
         if start in self._control_cache:
@@ -2395,7 +2623,7 @@ class _VoiceProgram:
                     continue
                 if kind in _CALL_EFFECTS:
                     targets = self.routine_targets(s, ins.effect)
-                    if not targets:
+                    if not targets and not self.missing_schedule(s, ins.effect):
                         break
                     pending.extend(target for target, _ in targets)
                 elif kind in (
@@ -2412,7 +2640,11 @@ class _VoiceProgram:
                         boundaries |= {kind}
                 elif kind == "assign":
                     ref = ins.effect.args[0]
-                    if ref is None:
+                    if (
+                        ref is None
+                        and i not in scene.object_writes
+                        or isinstance(ref, _NameAlias)
+                    ):
                         writes = None
                     elif (
                         isinstance(ref, (_Flag, _SceneProperty)) and writes is not None
@@ -2430,7 +2662,7 @@ class _VoiceProgram:
                 ):
                     if kind == "set_window":
                         boundaries |= {kind}
-                elif kind not in ("branch", "indent"):
+                elif kind not in ("branch", "indent", "pause"):
                     break
                 entries.extend(scene.successors(i))
             else:
@@ -2451,7 +2683,7 @@ class _VoiceProgram:
     def expand(self, sn, effect, active=(), *, allow_close=False, history=False):
         targets = self.routine_targets(sn, effect)
         if not targets:
-            return None
+            return _Routine(()) if self.missing_schedule(sn, effect) else None
         result = None
         for scope, args in targets:
             control = self.controls(scope)
@@ -2614,8 +2846,13 @@ class _VoiceProgram:
                 continue
             if kind == "assign":
                 assigned = _concrete_ref(values[0], env)
-                env = _assign_facts(env, *values)
-                if assigned is None:
+                if i not in scene.object_writes:
+                    env = _assign_facts(env, *values)
+                if (
+                    assigned is None
+                    and i not in scene.object_writes
+                    or isinstance(assigned, _NameAlias)
+                ):
                     writes = None
                 elif writes is not None and isinstance(
                     assigned, (_Flag, _SceneProperty)
@@ -2642,7 +2879,7 @@ class _VoiceProgram:
                         if routine.writes is None or writes is None
                         else writes | routine.writes
                     )
-                else:
+                elif kind != "pause":
                     if kind == "history_mode":
                         env = _set_history_mode(env, values[0])
                         if writes is not None:
@@ -2711,13 +2948,9 @@ class _VoiceProgram:
             return len(params), parameter.slot
         return None
 
-    def record_definition(self, scope):
+    def record_definition(self, scope, i):
         sn, pc, end = scope
         scene = self.scenes[sn]
-        points = scene.record_points.get(pc, ())
-        if len(points) != 1:
-            return None
-        (i,) = points
         first, last = scene.index(pc), scene.index(end)
         advance = i - 2
         if (
@@ -2807,83 +3040,214 @@ class _VoiceProgram:
             pending.extend(successors)
         return stop, parser, argument, speaker, body, prints_to_window
 
-    def parse_record_fields(self, scope, source, known, speaker, body):
+    def project_fields(
+        self,
+        scope,
+        args,
+        *,
+        known=(),
+        capture=(),
+        record=False,
+        printed=False,
+        active=(),
+    ):
         sn, pc, end = scope
         scene = self.scenes[sn]
+        parameters = scene.parameters.get(pc, ())
+        if (
+            len(parameters) != len(args)
+            or not end
+            or scope in active
+            or len(active) >= 12
+        ):
+            return None
         first, last = scene.index(pc), scene.index(end)
         if scope not in self._record_code:
             self._record_code[scope] = tuple(
                 _record_expression(effect.args[-1])
-                if effect.kind in ("assign", "branch")
+                if effect.kind in ("assign", "branch", "return") and effect.args
                 else None
                 for i in range(first, last)
                 for effect in (scene.events[i].effect,)
             )
         code = self._record_code[scope]
+        defaults, declaration = scene.projection_defaults.get(pc, ((), end))
         fields = dict(known)
-        (parameter,) = scene.parameters[pc]
-        fields[parameter] = source
-        scalar_forms = (C.resolve_form_code(C.FM_INT), C.resolve_form_code(C.FM_STR))
-        pending = [(first, fields, True)]
+        if not capture:
+            fields.update(defaults)
+            last = min(last, scene.index(declaration))
+        fields.update(zip(parameters, args))
+        pending = [(first, fields, True, None, None)]
         merged = set()
-        steps = min(16384, 512 + 32 * len(source))
-        resolved_name = resolved_body = None
+        steps = min(16384, 512 + 32 * sum(len(v) for v in args if type(v) is str))
+        answers = set()
+        allowed = {"hide", "clear", "set_window", "stage_copy"} if record else ()
+        scalar_forms = C.resolve_form_code(C.FM_INT), C.resolve_form_code(C.FM_STR)
         while pending:
-            i, fields, forward = pending.pop()
-            while first <= i < last and steps > 0:
+            i, fields, forward, name, history_name = pending.pop()
+            while first <= i < last and steps:
                 steps -= 1
                 previous = scene.predecessors[i]
                 if forward and len(previous) > 1:
-                    state = (i, frozenset(fields.items()))
+                    state = (i, frozenset(fields.items()), name, history_name)
                     if state in merged:
                         break
                     merged.add(state)
-                effect = scene.events[i].effect
-                if effect.kind == "return":
-                    name, text = fields.get(speaker), fields.get(body)
-                    if type(text) is not str or not text:
-                        return None
-                    if resolved_body is not None and resolved_body != text:
-                        return None
-                    resolved_name = (
-                        name if resolved_body is None or resolved_name == name else None
-                    )
-                    resolved_body = text
+                ins = scene.events[i]
+                effect = ins.effect
+                kind, values = effect.kind, effect.args
+                formula = code[i - first]
+                if kind == "return":
+                    if capture:
+                        speaker, body = capture
+                        text = fields.get(body)
+                        if type(text) is not str or not text:
+                            return None
+                        answers.add((fields.get(speaker), text))
+                    else:
+                        value = formula(fields) if formula else None
+                        if not record:
+                            answers.add(value)
+                        elif (
+                            printed
+                            and type(value) is str
+                            and value
+                            and name is not None
+                        ):
+                            answers.add((name, value))
+                        elif value != -1:
+                            return None
                     break
-                if effect.kind == "branch":
-                    dest, taken, _ = effect.args
+                if kind == "branch":
+                    dest, taken, _ = values
                     next_index = dest
                     if taken is not None and dest != i + 1:
-                        value = code[i - first](fields)
+                        value = formula(fields)
                         if type(value) is not int:
-                            pending.append((dest, fields.copy(), forward and dest > i))
+                            if record:
+                                for j, bindings in scene.paths(
+                                    i, tuple(fields.items())
+                                ):
+                                    pending.append(
+                                        (
+                                            j,
+                                            dict(bindings),
+                                            forward and j > i,
+                                            name,
+                                            history_name,
+                                        )
+                                    )
+                                break
+                            pending.append(
+                                (
+                                    dest,
+                                    fields.copy(),
+                                    forward and dest > i,
+                                    name,
+                                    history_name,
+                                )
+                            )
                             next_index = i + 1
                         elif bool(value) != taken:
                             next_index = i + 1
                     forward = forward and next_index > i
                     i = next_index
                     continue
-                if effect.kind != "assign":
+                if kind == "assign":
+                    ref = _concrete_ref(values[0], fields)
+                    if ref is None:
+                        if i not in scene.object_writes:
+                            return None
+                    elif (
+                        capture
+                        and isinstance(ref, _SceneProperty)
+                        and ref.form not in scalar_forms
+                    ):
+                        return None
+                    else:
+                        value = formula(fields)
+                        if value is None:
+                            fields.pop(ref, None)
+                        else:
+                            fields[ref] = value
+                elif capture:
                     return None
-                target = effect.args[0]
-                ref = _concrete_ref(target, fields)
-                if (
-                    ref is None
-                    or isinstance(ref, _SceneProperty)
-                    and ref.form not in scalar_forms
-                ):
+                elif kind in _CALL_EFFECTS:
+                    bound = tuple(_evaluate(value, fields) for value in values)
+                    evaluated = _Effect(kind, bound)
+                    targets = self.routine_targets(sn, evaluated)
+                    if len(targets) != 1:
+                        if targets or not self.missing_schedule(sn, evaluated):
+                            return None
+                    else:
+                        ((target, params),) = targets
+                        control = self.controls(target, empty_message=record)
+                        if (
+                            control is None
+                            or not control[0].issubset(allowed)
+                            or (not record or kind == "schedule")
+                            and control[2]
+                        ):
+                            return None
+                        result = scene.call_results.get(ins.pc)
+                        if result is not None:
+                            value = self.project_value(
+                                target, params, active=(*active, scope)
+                            )
+                            if value is None:
+                                fields.pop(result, None)
+                            else:
+                                fields[result] = value
+                        if control[1] is None:
+                            fields = {
+                                ref: value
+                                for ref, value in fields.items()
+                                if isinstance(ref, (_Parameter, _CallResult))
+                            }
+                        elif control[1]:
+                            fields = dict(
+                                _discard_facts(tuple(fields.items()), control[1])
+                            )
+                elif record and kind == "history_next" and history_name is None:
+                    history_name = ""
+                elif record and kind == "history_name" and history_name is not None:
+                    history_name = _evaluate(values[0], fields)
+                    if type(history_name) is not str:
+                        return None
+                elif record and kind == "history_text" and history_name is not None:
+                    value = _evaluate(values[0], fields)
+                    if type(value) is not str or not value:
+                        return None
+                    answers.add((history_name, value))
+                    break
+                elif record and printed and kind == "name" and effect.window is None:
+                    raw = _evaluate(values[0], fields)
+                    if type(raw) is not str or name is not None:
+                        return None
+                    name = fields.get(_NameAlias(raw), raw)
+                elif not record or kind not in ("open", "hide", "set_window", "pause"):
                     return None
-                value = code[i - first](fields)
-                if value is None:
-                    fields.pop(ref, None)
-                else:
-                    fields[ref] = value
                 i += 1
             else:
                 return None
-        if resolved_body is None:
-            return None
-        return resolved_name if type(resolved_name) is str else "", resolved_body
+        if capture and answers:
+            bodies = {body for _, body in answers}
+            if len(bodies) == 1:
+                names = {name for name, _ in answers}
+                name = next(iter(names)) if len(names) == 1 else None
+                return name if type(name) is str else "", next(iter(bodies))
+        return next(iter(answers)) if len(answers) == 1 else None
+
+    def project_value(self, scope, args, *, active=(), record=False, printed=False):
+        key = (scope, args, active, record, printed)
+        if key not in self._projections:
+            value = self.project_fields(
+                scope, args, active=active, record=record, printed=printed
+            )
+            if len(self._projections) >= 8192:
+                return value
+            self._projections[key] = value
+        return self._projections[key]
 
     def display_controls(self, sn, effect, targets=None):
         kind = effect.kind
@@ -2898,6 +3262,7 @@ class _VoiceProgram:
                 "hide",
                 "indent",
                 "open",
+                "pause",
             ) or effect == _Effect("text", ("",)):
                 return frozenset()
             return None
@@ -2937,15 +3302,13 @@ class _VoiceProgram:
             targets = None
             if effect.kind in _CALL_EFFECTS:
                 targets = self.routine_targets(sn, effect)
-                if (
-                    len(targets) == 1
-                    and (definition := self.record_writers.get(targets[0][0]))
-                    is not None
-                ):
-                    if writer is not None:
-                        return None
-                    writer = (targets[0], definition)
-                    continue
+                if len(targets) == 1:
+                    ((scope, args),) = targets
+                    if scope in self.record_writers:
+                        if writer is not None:
+                            return None
+                        writer = (scope, args, i, self.record_writers[scope])
+                        continue
             boundaries = self.display_controls(sn, effect, targets)
             if boundaries is None:
                 return None
@@ -2956,14 +3319,28 @@ class _VoiceProgram:
             pending.extend(successors)
         if writer is None:
             return None
-        (scope, args), (stop, parser, argument, speaker, body, prints_to_window) = (
-            writer
-        )
-        if (
-            prints_to_window
-            and changed_window
-            or not any(type(value) is str and value for value in args)
-        ):
+        scope, args, call, definition = writer
+        if not any(type(value) is str and value for value in args):
+            return None
+        if definition is None:
+            result = scene.call_results.get(scene.events[call].pc)
+            printed = (
+                result is not None
+                and call + 1 < len(scene.events)
+                and scene.predecessors[call + 1] == [call]
+                and call + 1 not in scene.entries
+                and scene.events[call + 1].effect == _Effect("text", (result,))
+            )
+            if changed_window and printed:
+                return None
+            return self.project_value(
+                scope,
+                tuple(_evaluate(value) for value in args),
+                record=True,
+                printed=printed,
+            )
+        stop, parser, argument, speaker, body, prints_to_window = definition
+        if prints_to_window and changed_window:
             return None
         prefix = self.routine_effects(scope, args, (scope,), stop=stop)
         if prefix is None or prefix.effects:
@@ -2971,7 +3348,9 @@ class _VoiceProgram:
         text = _evaluate(argument, prefix.values)
         if type(text) is not str or not text:
             return None
-        return self.parse_record_fields(parser, text, prefix.values, speaker, body)
+        return self.project_fields(
+            parser, (text,), known=prefix.values, capture=(speaker, body)
+        )
 
     def history_record_fields(self, sn, call, voice):
         if call.kind not in _SCRIPT_CALLS:
@@ -2993,22 +3372,7 @@ class _VoiceProgram:
             or effects[-1].kind != "history_next"
         ):
             return None
-        payload = effects[1:-1]
-        name = ""
-        if payload[0].kind == "history_name":
-            name = payload[0].args[0]
-            payload = payload[1:]
-        if (
-            type(name) is not str
-            or not payload
-            or any(
-                item.kind != "history_text" or type(item.args[0]) is not str
-                for item in payload
-            )
-        ):
-            return None
-        body = "".join(item.args[0] for item in payload)
-        return (name, body) if body else None
+        return _explicit_history_text(effects[1:-1])
 
     def matching_history_record(self, sn, start):
         scene = self.scenes[sn]
@@ -3247,6 +3611,151 @@ class _VoiceProgram:
                         has_text = None
         options.add((name, body))
 
+    def flag_before(self, sn, start, flag):
+        scene = self.scenes[sn]
+        pending = [start]
+        seen = set()
+        value = None
+        witness = ((flag, 0),)
+        while pending:
+            i = pending.pop()
+            if i in seen:
+                continue
+            if (
+                i in scene.entries
+                or not scene.predecessors[i]
+                or len(seen) >= _MAX_FLOW_STATES
+            ):
+                return None
+            seen.add(i)
+            for j in scene.predecessors[i]:
+                effect = scene.events[j].effect
+                kind, args = effect.kind, effect.args
+                found = None
+                if kind == "branch":
+                    dest, taken, condition = args
+                    if taken is not None and dest != j + 1:
+                        facts = _branch_facts(
+                            condition, taken if dest == i else not taken, ()
+                        )
+                        found = _evaluate(flag, facts or ())
+                elif kind == "assign":
+                    target, assigned = args
+                    if target is None and j not in scene.object_writes:
+                        return None
+                    if isinstance(target, _Flag) and target.bank == flag.bank:
+                        index = _evaluate(target.index)
+                        if type(index) is not int:
+                            return None
+                        if index == flag.index:
+                            found = _evaluate(assigned)
+                            if type(found) is not int:
+                                return None
+                elif kind in _CALL_EFFECTS:
+                    targets = self.routine_targets(sn, effect)
+                    if not targets and not self.missing_schedule(sn, effect):
+                        return None
+                    for scope, _ in targets:
+                        control = self.controls(scope)
+                        if control is None or not _discard_facts(witness, control[1]):
+                            return None
+                elif kind == "unknown":
+                    return None
+                if found is None:
+                    pending.append(j)
+                elif value is not None and value != found:
+                    return None
+                else:
+                    value = found
+        return value
+
+    def multi_message(self, sn, start):
+        scene = self.scenes[sn]
+        events = scene.events
+        if (
+            start < 2
+            or start + 1 >= len(events)
+            or events[start - 2].effect != _Effect("multi")
+            or not scene.starts_message(start)
+            or start - 1 in scene.entries
+            or start in scene.reachable
+            and scene.predecessors[start - 1] != [start - 2]
+        ):
+            return None
+
+        def speaker(effect):
+            if effect.kind == "call":
+                routine = self.expand(sn, effect)
+                if routine is None:
+                    return None
+                effects = routine.effects
+                if effects[:1] == (_Effect("open"),):
+                    effects = effects[1:]
+                if len(effects) != 1:
+                    return None
+                (effect,) = effects
+            if (
+                effect.kind == "name"
+                and effect.window is None
+                and type(effect.args[0]) is str
+            ):
+                return effect.args[0]
+            return None
+
+        first = start + 1
+        if first in scene.entries:
+            return None
+        if events[first].effect == _Effect("open"):
+            first += 1
+        if first >= len(events) or first in scene.entries:
+            return None
+        heading = speaker(events[first].effect)
+        if not heading:
+            return None
+        pending = [(first + 1, (), ())]
+        visited = set()
+        result = None
+        while pending:
+            state = pending.pop()
+            if state in visited:
+                continue
+            i, body, segments = state
+            if (
+                i >= len(events)
+                or i in scene.entries
+                or len(visited) >= _MAX_FLOW_STATES
+            ):
+                return None
+            visited.add(state)
+            effect = events[i].effect
+            kind, args = effect.kind, effect.args
+            if effect.window is not None:
+                return None
+            if kind == "text" and type(args[0]) is str:
+                body += (args[0],)
+            elif kind == "newline" and body:
+                body += (None,)
+            elif kind in ("next", "r"):
+                text = _body_text(body)
+                if not text:
+                    return None
+                segments += (getattr(text, "rendered", text),)
+                body = ()
+                if kind == "r":
+                    if len(segments) < 2 or result is not None and segments != result:
+                        return None
+                    result = segments
+                    continue
+            elif kind in ("open", "branch", "indent", "pause", "newline"):
+                pass
+            elif body or speaker(effect) is None:
+                return None
+            for j in scene.successors(i):
+                if j <= i:
+                    return None
+                pending.append((j, body, segments))
+        return None if result is None else {(heading, text) for text in result}
+
     def dialogue(
         self,
         sn,
@@ -3260,9 +3769,33 @@ class _VoiceProgram:
         incomplete=False,
     ):
         if kind == "voice" and not prior and not after:
+            scene = self.scenes[sn]
+            if scene.events[start].effect.waits_for_voice:
+                waited = scene.waited_message(start)
+                if waited is not None:
+                    name, body = waited
+                    return {(name, getattr(body, "rendered", body))}
             record = self.explicit_record(sn, start)
             if record is not None:
                 return {record}
+            if not self.has_ignore_r and (grouped := self.multi_message(sn, start)):
+                return grouped
+            if incomplete and start + 1 < len(scene.events):
+                following = scene.events[start + 1].effect
+                if following.kind == "branch":
+                    refs = _references(following.args[2])
+                    if len(refs) == 1:
+                        (flag,) = refs
+                        if (
+                            isinstance(flag, _Flag)
+                            and type(flag.index) is int
+                            and any(_evaluate(flag, facts) is None for facts in paths)
+                            and (value := self.flag_before(sn, start, flag)) is not None
+                        ):
+                            paths = {
+                                (*_discard_facts(facts, {flag}), (flag, value))
+                                for facts in paths
+                            }
         windows = defaultdict(set)
         for facts in paths:
             current = next(
@@ -3291,13 +3824,30 @@ class _VoiceProgram:
         outcomes = set()
         common = None
         for (target, current), states in windows.items():
-            result = (
-                {("", "")}
-                if target is False
-                else self.follow_dialogue(
+            result = {("", "")}
+            if target is not False:
+                result = self.follow_dialogue(
                     sn, start, kind, prior, after, states, target, current, incomplete
                 )
-            )
+                if result is None and len(states) > 1:
+                    pending = iter(states)
+                    first = next(pending)
+                    shared = set(first)
+                    for facts in pending:
+                        shared.intersection_update(facts)
+                    result = self.follow_dialogue(
+                        sn,
+                        start,
+                        kind,
+                        prior,
+                        after,
+                        (tuple(fact for fact in first if fact in shared),),
+                        target,
+                        current,
+                        True,
+                    )
+                if result is None:
+                    result = {("", "")}
             outcomes.update(result)
             if incomplete:
                 common = (
@@ -3318,6 +3868,8 @@ class _VoiceProgram:
             flag, prior = False, ()
         else:
             name, flag = self.before_window(sn, start, window, current)
+            if name == "" and not prior and not after:
+                name = scene.resumed_speaker(start)
             body = ()
             cut = 0
             selected = current
@@ -3385,7 +3937,9 @@ class _VoiceProgram:
             if key in visited:
                 continue
             visited.add(key)
-            if len(visited) > _MAX_FLOW_STATES or i >= len(scene.events):
+            if len(visited) > _MAX_FLOW_STATES:
+                return None
+            if i >= len(scene.events):
                 return {("", "")}
             if not effects:
                 effect = scene.events[i].effect
@@ -3432,6 +3986,18 @@ class _VoiceProgram:
                     routine = self.expand(
                         sn, evaluated, allow_close=not history, history=history
                     )
+                    if (
+                        routine is not None
+                        and state.body
+                        and state.possible_cut is None
+                        and routine.effects == (_Effect("optional_close"),)
+                        and evaluated.kind == "call"
+                        and len(evaluated.args) > 1
+                        and all(type(value) in (int, str) for value in evaluated.args)
+                        and (resolved := self.expand(sn, evaluated)) is not None
+                        and not resolved.effects
+                    ):
+                        routine = resolved
                     if (
                         routine is None
                         and not history
@@ -3683,6 +4249,8 @@ class _VoiceProgram:
                     paths, incomplete = (), False
                     if reachable and (not known_id or kind != "standalone"):
                         paths, incomplete = self.inputs(sn, i)
+                    elif known_id and kind == "voice" and scene.starts_message(i):
+                        paths, incomplete = ((),), True
                     if known_id:
                         bindings = {literal: paths}
                     else:
@@ -3821,18 +4389,25 @@ class _VoiceProgram:
                     continue
                 prefix = events[:j]
                 suffix = events[j + 1 :]
-                refs[koe_no].update(
-                    self.dialogue(
-                        sn,
-                        i,
-                        kind,
-                        prefix,
-                        suffix,
-                        after_paths,
-                        event.window,
-                        incomplete=incomplete,
-                    )
+                pairs = self.dialogue(
+                    sn,
+                    i,
+                    kind,
+                    prefix,
+                    suffix,
+                    after_paths,
+                    event.window,
+                    incomplete=incomplete,
                 )
+                if (
+                    kind == "history_voice"
+                    and pairs == {("", "")}
+                    and (not incomplete or args == effect.args)
+                    and prefix == (_Effect("history_next"),)
+                    and (record := _explicit_history_text(suffix)) is not None
+                ):
+                    pairs = {record}
+                refs[koe_no].update(pairs)
         yield from refs.items()
 
 
