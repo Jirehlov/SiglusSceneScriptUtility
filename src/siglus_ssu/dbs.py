@@ -3,7 +3,7 @@ import sys
 import csv
 import re
 from heapq import nsmallest
-from . import const as C
+from . import ascii_lower, const as C
 from .native_ops import (
     is_native_available,
     lzss_pack,
@@ -12,7 +12,7 @@ from .native_ops import (
     msvcrt_rand_byte,
     xor_cycle_inplace,
 )
-from .common import content_digest, open_atomic_output, read_bytes
+from .common import content_digest, open_atomic_output, parse_integer, read_bytes
 from .path_policy import open_read
 
 
@@ -343,14 +343,19 @@ def _msvcrt_rand_byte() -> int:
     return value
 
 
+_DECIMAL_PREFIX = re.compile(
+    rf"^[{C.UNICODE_WHITESPACE}]*([+-]?[{C.UNICODE_DECIMAL_RANGES}]+)"
+)
+
+
 def _wtoi_prefix(s, *, call_location=None):
     if s is None:
         return None
-    m = re.match(r"^[\s]*([+-]?\d+)", str(s))
+    m = _DECIMAL_PREFIX.match(str(s))
     if not m:
         return None
     try:
-        value = int(m.group(1), 10)
+        value = parse_integer(m.group(1))
     except ValueError:
         value = None
     if call_location is not None and (
@@ -386,10 +391,10 @@ def _read_official_csv(csv_path: str):
     for i, row in enumerate(rows):
         if not row:
             continue
-        k = (row[0] or "").strip().upper()
-        if k == "#DATANO" and datano_i is None:
+        k = ascii_lower(row[0].strip(C.UNICODE_WHITESPACE))
+        if k == "#datano" and datano_i is None:
             datano_i = i
-        if k == "#DATATYPE" and datatype_i is None:
+        if k == "#datatype" and datatype_i is None:
             datatype_i = i
         if datano_i is not None and datatype_i is not None:
             break
@@ -408,13 +413,18 @@ def _read_official_csv(csv_path: str):
         )
         if call_no is None:
             continue
-        t = (datatype_row[ci] if ci < len(datatype_row) else "").strip().upper()
-        if t == "S":
+        datatype = (datatype_row[ci] if ci < len(datatype_row) else "").strip(
+            C.UNICODE_WHITESPACE
+        )
+        t = ascii_lower(datatype)
+        if t == "s":
             dt = 83
-        elif t == "V":
+        elif t == "v":
             dt = 86
         else:
-            raise ValueError(f"invalid datatype for call number {int(call_no)}: {t!r}")
+            raise ValueError(
+                f"invalid datatype for call number {int(call_no)}: {datatype!r}"
+            )
         col_specs.append((ci, int(call_no), int(dt)))
     if not col_specs:
         raise ValueError("no columns found in #DATANO/#DATATYPE")

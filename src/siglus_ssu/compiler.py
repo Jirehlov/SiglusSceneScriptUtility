@@ -51,6 +51,7 @@ from .common import (
     has_option,
     empty_macro_stat_counts,
     norm_charset,
+    parse_integer,
     format_scene_name,
     merge_macro_stat_counts,
     scene_string_xor_key,
@@ -1104,7 +1105,7 @@ def _parse_compile_args(
     )
     ap.add_argument(
         "--max-workers",
-        type=int,
+        type=parse_integer,
         help="Maximum parallel workers for compilation (default: auto; parallel only).",
     )
     ap.add_argument(

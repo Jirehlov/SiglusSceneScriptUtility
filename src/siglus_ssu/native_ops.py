@@ -1,6 +1,7 @@
 from functools import lru_cache
 from itertools import islice
 import os
+import re
 import struct
 import math
 
@@ -197,6 +198,15 @@ def _disam_native_config_cached(profile, _scene_string_xor_multiplier):
             "constants": constants,
             "tables": scn_expression_tables(profile),
             "compiler": _native_compile_constants_config(),
+            "source_character_classes": (
+                [ord(ch) for ch in C.UNICODE_WHITESPACE],
+                [
+                    (ord(first), ord(last or first))
+                    for first, last in re.findall(
+                        r"(.)(?:-(.))?", C.UNICODE_WORD_RANGES
+                    )
+                ],
+            ),
         }
     )
 

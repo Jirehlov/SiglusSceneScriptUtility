@@ -182,7 +182,9 @@ def _usage_short():
 
 
 def _parse_scene_string_xor_multiplier(value):
-    text = value.strip()
+    from .const import UNICODE_WHITESPACE
+
+    text = value.strip(UNICODE_WHITESPACE)
     if text.startswith(("0x", "0X")):
         digits = text[2:]
         base = 16
@@ -246,9 +248,11 @@ def _consume_global_options(argv):
         i += 1
     profile = None
     if const_profile is not None:
-        value = str(const_profile).strip()
+        from .common import parse_integer
+        from .const import UNICODE_WHITESPACE
+
         try:
-            profile = int(value, 0)
+            profile = parse_integer(const_profile.strip(UNICODE_WHITESPACE), 0)
         except ValueError as exc:
             raise ValueError(f"invalid --const-profile value: {const_profile}") from exc
         if profile not in CONST_PROFILE_IDS:

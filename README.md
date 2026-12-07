@@ -8,5 +8,7 @@ See the **[English Manual](https://github.com/Jirehlov/SiglusSceneScriptUtility/
 
 ## License
 
-This project is dual-licensed under the **Unlicense** or **BSD Zero Clause
-License (0BSD)**. You may choose either license.
+The source code is available under your choice of the **Unlicense** or the
+**BSD Zero Clause License (0BSD)**. The fixed character tables derived from the
+Unicode Character Database 18.0.0 are covered by the **Unicode License
+(Unicode-3.0)**. See [LICENSE](https://github.com/Jirehlov/SiglusSceneScriptUtility/blob/main/LICENSE).

@@ -2,7 +2,10 @@ import csv
 import struct
 import io
 import ntpath
+import re
+from collections import Counter, defaultdict, namedtuple
 from contextlib import nullcontext, redirect_stdout
+from functools import lru_cache
 from heapq import nsmallest
 import itertools
 from pathlib import PureWindowsPath
@@ -497,7 +500,7 @@ def _scene_script_id_keys(name):
         if not item:
             continue
         _stem, ext = ntpath.splitext(item)
-        if ext.casefold() == ".ss" and item not in out:
+        if ascii_lower(ext) == ".ss" and item not in out:
             out.append(item)
     return out
 
@@ -747,7 +750,7 @@ def iter_pck_scene_dat_items(
     else:
         exe_el = bytes(scene_exe_el)
     data_start = hdr["scn_data_list_ofs"]
-    scene_data = memoryview(blob) if headers_only else blob
+    scene_data = memoryview(blob) if headers_only or defer_decode else blob
     data_key = "header" if headers_only else "blob"
     for scn_no, (nm, (offset, size)) in enumerate(zip(scn_names, data_entries)):
         if wanted_scene_names is not None and ascii_lower(nm) not in wanted_scene_names:
@@ -805,7 +808,9 @@ def _collect_pck_read_flag_stats(
             stats["read_flags_scenes"] += 1
             scene_counts.append((nm, cnt))
     stats["top5_read_flags_scenes"] = nsmallest(
-        5, scene_counts, key=lambda item: (-item[1], item[0].casefold(), item[0])
+        5,
+        scene_counts,
+        key=lambda item: (-item[1], windows_filename_key(item[0]), item[0]),
     )
     return stats
 
@@ -846,23 +851,123 @@ def _write_pck_word_csv(csv_path: str, rows) -> None:
             )
 
 
-def _count_pck_dialogue(texts):
+_NAME_PLACEHOLDER_RE = re.compile(
+    r"([\uFF05\uFF0A][\uFF21-\uFF3A]{1,2})[\uFF10-\uFF19]*"
+)
+
+
+def _count_pck_dialogue(outputs, name_keys):
+    def replace_name(match):
+        return " " if match[1] in name_keys else match[0]
+
     lines = 0
     count = 0
     skipped = 0
-    for text in texts:
-        if text is None:
+    for output in outputs:
+        if output is None:
             skipped += 1
-        elif text:
+        elif type(output) is int:
             lines += 1
+            count += output
+        elif output:
+            lines += 1
+            text = (
+                _NAME_PLACEHOLDER_RE.sub(replace_name, output) if name_keys else output
+            )
+            skipped += text != output
             count += count_text_units(text)
-    row = {"status": "ok", "lines": lines, "count": count}
+    row = {"status": "ok", "lines": lines, "count": count, "error": ""}
     if skipped:
         row.update(
             status="partial",
             error=f"could not statically evaluate {skipped} dialogue expression(s)",
         )
     return row
+
+
+def _count_pck_dialogue_rows(rows, name_keys):
+    for row in rows:
+        texts = row.pop("texts", None)
+        if texts is not None:
+            row.update(_count_pck_dialogue(texts, name_keys))
+
+
+def _pck_resolved_dialogue_texts(uses, program, number):
+    missing = [(i, pc) for i, (text, pc) in enumerate(uses) if text is None]
+    texts = [text for text, _ in uses]
+    if missing:
+        recovered = program.dialogue_values(number, (pc for _, pc in missing))
+        for i, pc in missing:
+            texts[i] = recovered.get(pc)
+        program.remember_dialogue_outputs(
+            number, ((i, pc) for i, pc in missing if texts[i] is None)
+        )
+    return texts
+
+
+def _pck_add_forwarded_dialogues(program, rows, read_scene):
+    pending = set(program.forwarded)
+    acyclic = dict(program.direct_dialogue_scopes())
+    expected = dict.fromkeys(acyclic, 0)
+    unreadable = False
+    history = None
+    int_form = C.resolve_form_code(C.FM_INT)
+    prefix = struct.pack("<BBi", C.CD_ELM_POINT, C.CD_PUSH, int_form)
+    if program.history_entries:
+        history = prefix + struct.pack("<i", C.ELM_GLOBAL_FARCALL)[:-1]
+    candidates = defaultdict(set)
+    while pending or history:
+        local = defaultdict(dict)
+        shared = {}
+        for scope in pending:
+            number, start, _ = scope
+            for command, pc in program.scenes[number].commands.items():
+                if pc == start:
+                    code = C.create_elm_code(C.ELM_OWNER_USER_CMD, 0, command)
+                    patterns = (
+                        shared if command < program.global_commands else local[number]
+                    )
+                    patterns[command] = prefix + struct.pack("<i", code), scope
+        pending = set()
+        if shared or local or history:
+            for number, row in enumerate(rows):
+                patterns = shared | local.get(number, {})
+                if not (patterns or history):
+                    continue
+                if "texts" not in row or not (blob := read_scene(number)):
+                    unreadable = True
+                    continue
+                matched = set()
+                for cmd, (signature, scope) in patterns.items():
+                    if scope in expected:
+                        count = blob.count(signature[1:])
+                        if not count:
+                            continue
+                        expected[scope] += count
+                    if signature in blob:
+                        matched.add(cmd)
+                if matched:
+                    candidates[number].update(matched)
+                    pending.update(program.note_forwarded_calls(number, matched))
+                elif history and history in blob:
+                    candidates.setdefault(number, set())
+        history = None
+    completed = dict.fromkeys(acyclic, 0)
+    for number, commands in candidates.items():
+        rows[number]["texts"].extend(
+            program.forwarded_dialogues(number, commands, completed)
+        )
+    if unreadable:
+        return
+    for scope, count in expected.items():
+        slots = program.forwarded_slots[scope]
+        if (
+            (not count or acyclic[scope])
+            and completed[scope] == count
+            and program.forwarded[scope] == slots.keys()
+        ):
+            for slot in slots.values():
+                rows[scope[0]]["texts"][slot] = ""
 
 
 def _pck_cd_word_rows(
@@ -874,25 +979,31 @@ def _pck_cd_word_rows(
 ) -> dict:
     from . import dat as _dat
     from . import textmap as _textmap
+    from .koe_collector import word_dialogue_program
 
-    stats = {
-        "rows": [],
-        "scene_files": 0,
-        "parsed_scene_files": 0,
-        "cd_text_dialogue_lines": 0,
-        "cd_text_dialogue_count": 0,
-    }
+    rows = []
+    items = list(
+        iter_pck_scene_dat_items(
+            blob,
+            input_pck=input_pck,
+            hdr=hdr,
+            scene_exe_el=scene_exe_el,
+            scene_directory=scene_directory,
+            defer_decode=True,
+        )
+    )
+
+    @lru_cache(maxsize=4)
+    def read_scene(number):
+        return _decode_scene_blob(items[number]["blob"], hdr, scene_exe_el)
+
+    program = (
+        word_dialogue_program(items[0]["pack_context"], read_scene) if items else None
+    )
     global_elements = None
-    for item in iter_pck_scene_dat_items(
-        blob,
-        input_pck=input_pck,
-        hdr=hdr,
-        scene_exe_el=scene_exe_el,
-        scene_directory=scene_directory,
-    ):
-        stats["scene_files"] += 1
+    for item in items:
         row = {"type": "dat", "path": str(item.get("relpath") or "")}
-        scn_blob = item.get("blob")
+        scn_blob = read_scene(item["scene_no"])
         if not scn_blob:
             row.update(
                 status="failed",
@@ -900,7 +1011,7 @@ def _pck_cd_word_rows(
                 count=None,
                 error="scene data could not be decoded",
             )
-            stats["rows"].append(row)
+            rows.append(row)
             continue
         bundle = _dat.dat_disassembly_bundle(
             scn_blob,
@@ -909,6 +1020,7 @@ def _pck_cd_word_rows(
             scene_no=item.get("scene_no"),
             scene_name=item.get("scene_name"),
             emit_text=False,
+            trace_profile="literal_dialogues",
         )
         if not bundle or not bundle.get("complete"):
             row.update(
@@ -917,29 +1029,176 @@ def _pck_cd_word_rows(
                 count=None,
                 error="scene data could not be parsed",
             )
-            stats["rows"].append(row)
+            rows.append(row)
             continue
-        if global_elements is None:
-            context = bundle["pack_context"]
-            global_elements = context.get("_global_elements")
+        program.note_dialogue_commands(item["scene_no"], scn_blob)
+        texts = bundle.get("literal_dialogues")
+        if texts is None:
             if global_elements is None:
-                global_elements = scene_global_elements(
-                    context.get("inc_property_defs"), context.get("inc_command_defs")
+                context = bundle["pack_context"]
+                global_elements = context.get("_global_elements")
+                if global_elements is None:
+                    global_elements = scene_global_elements(
+                        context.get("inc_property_defs"),
+                        context.get("inc_command_defs"),
+                    )
+            uses = list(
+                _textmap.iter_dat_string_uses(
+                    bundle, with_text=True, global_elements=global_elements
                 )
-        uses = _textmap.iter_dat_string_uses(
-            bundle, with_text=True, global_elements=global_elements
+            )
+            texts = _pck_resolved_dialogue_texts(uses, program, item["scene_no"])
+        row["texts"] = texts
+        rows.append(row)
+    if program is not None:
+        _pck_add_forwarded_dialogues(program, rows, read_scene)
+        _count_pck_dialogue_rows(rows, program.name_keys)
+    return {
+        "rows": rows,
+        "scene_files": len(rows),
+        "parsed_scene_files": sum(row["status"] == "ok" for row in rows),
+        "cd_text_dialogue_lines": sum(row["lines"] or 0 for row in rows),
+        "cd_text_dialogue_count": sum(row["count"] or 0 for row in rows),
+    }
+
+
+_WordSource = namedtuple("_WordSource", "path raw previous commands compiled row")
+
+
+def _pck_word_source_project(ctx):
+    from .BS import scene_include_names
+    from .common import read_compile_source
+    from .native_ops import _disam_native_config
+
+    directory = ctx["scn_path"]
+    try:
+        config = _disam_native_config()
+        return config.dialogue_project(
+            [
+                read_compile_source(
+                    ctx,
+                    resolve_read_path(os.path.join(directory, name), kind="file"),
+                )
+                for name in scene_include_names(directory)
+            ]
         )
-        row.update(_count_pck_dialogue(text for _, text in uses))
-        if row["status"] == "ok":
-            stats["parsed_scene_files"] += 1
-        stats["cd_text_dialogue_lines"] += int(row.get("lines", 0) or 0)
-        stats["cd_text_dialogue_count"] += int(row.get("count", 0) or 0)
-        stats["rows"].append(row)
-    return stats
+    except Exception:
+        return None
+
+
+def _pck_resolve_source_dialogues(files, iad, native_project):
+    import siglus_ssu as _runtime
+
+    from . import BS, dat as _dat, textmap as _textmap
+    from .koe_collector import word_dialogue_program
+
+    names = []
+    definitions = defaultdict(list)
+    for number, source in enumerate(files):
+        names.append(os.path.splitext(os.path.basename(source.path))[0])
+        for command in source.commands:
+            definitions[command].append(number)
+    properties = [
+        {
+            "id": i,
+            "name": prop["name"],
+            "form": C.resolve_form_code(prop["form"]),
+            "size": prop["size"],
+        }
+        for i, prop in enumerate(iad["property_list"])
+    ]
+    commands = [
+        {
+            "id": entry["id"],
+            "name": name,
+            "scn_no": definitions[entry["id"]][0],
+            "offset": None,
+        }
+        for name, entry in iad["commands"].items()
+        if len(definitions[entry["id"]]) == 1
+    ]
+    context = {
+        "scene_names": names,
+        "inc_property_cnt": iad["inc_property_cnt"],
+        "inc_property_defs": properties,
+        "inc_command_cnt": iad["inc_command_cnt"],
+        "inc_command_defs": commands,
+    }
+    global_elements = scene_global_elements(properties, commands)
+    context["_global_elements"] = global_elements
+
+    @lru_cache(maxsize=4)
+    def read_scene(number):
+        source = files[number]
+        if source.compiled is not None:
+            return source.compiled
+        path = source.path
+        text = decode_text_auto(source.raw, stop_at_dos_eof=True)[0]
+        if native_project is not None:
+            try:
+                return native_project.compile_scene(
+                    text,
+                    C.SCN_HDR_FIELDS,
+                    C.SCN_HDR_SIZE,
+                    _runtime._SCENE_STRING_XOR_MULTIPLIER,
+                )
+            except (ValueError, RuntimeError):
+                pass
+        ctx = {"source_texts": {os.path.basename(path): text}}
+        try:
+            result = BS.compile_one_pipeline(ctx, path, iad, log=False, dat_only=True)
+            return result["out_scn"]
+        except RuntimeError:
+            return None
+
+    program = word_dialogue_program(context, read_scene)
+    for number, source in enumerate(files):
+        row = source.row
+        previous = source.previous
+        native_pending = "texts" not in row
+        if not native_pending and previous is None:
+            continue
+        data = read_scene(number)
+        bundle = (
+            _dat.dat_disassembly_bundle(
+                data,
+                pack_context=context,
+                scene_no=number,
+                emit_text=False,
+                trace_profile="literal_dialogues",
+            )
+            if data
+            else None
+        )
+        if bundle and bundle["complete"]:
+            program.note_dialogue_commands(number, data)
+            texts = bundle.get("literal_dialogues")
+            if texts is None:
+                uses = list(
+                    _textmap.iter_dat_string_uses(
+                        bundle, with_text=True, global_elements=global_elements
+                    )
+                )
+                if native_pending or Counter(previous) == Counter(
+                    value for value, _ in uses
+                ):
+                    texts = _pck_resolved_dialogue_texts(uses, program, number)
+            if texts is not None:
+                row["texts"] = texts
+        elif native_pending:
+            try:
+                text = decode_text_auto(source.raw, stop_at_dos_eof=True)[0]
+                texts, _, _ = _textmap.collect_dialogue_texts(text, iad)
+                row["texts"] = texts
+            except RuntimeError as exc:
+                row.update(status="failed", lines=None, count=None, error=str(exc))
+    _pck_add_forwarded_dialogues(program, [source.row for source in files], read_scene)
+    return program.name_keys
 
 
 def _pck_ss_word_rows(blob: bytes, hdr) -> dict:
     import tempfile
+    import siglus_ssu as _runtime
 
     from . import textmap as _textmap
 
@@ -991,7 +1250,7 @@ def _pck_ss_word_rows(blob: bytes, hdr) -> dict:
                     )
                 out_path = written_path
             restored_paths.setdefault(windows_filename_key(out_path), out_path)
-            if os.path.splitext(out_path)[1].lower() == ".ss":
+            if ascii_lower(os.path.splitext(out_path)[1]) == ".ss":
                 key = (os.path.abspath(out_path), rel_display)
                 if key not in seen_ss_paths:
                     seen_ss_paths.add(key)
@@ -999,25 +1258,59 @@ def _pck_ss_word_rows(blob: bytes, hdr) -> dict:
         if not ss_paths:
             return stats
         iad_cache = {}
+
+        def get_iad(ctx):
+            directory = ctx["scn_path"]
+            if directory not in iad_cache:
+                with redirect_stdout(io.StringIO()):
+                    iad_cache[directory] = _textmap.BS.build_ia_data(ctx)
+            return iad_cache[directory]
+
+        native_projects = {} if is_native_available() else None
+        source_groups = defaultdict(list)
         for ss_path, rel_display, raw in sorted(
-            ss_paths, key=lambda p: str(p[1]).casefold()
+            ss_paths, key=lambda p: windows_filename_key(p[1])
         ):
             stats["ss_source_files"] += 1
             row = {"type": "ss", "path": rel_display}
             try:
-                text, encoding, _ = decode_text_auto(raw, stop_at_dos_eof=True)
-                ctx = {
-                    "scn_path": os.path.dirname(os.path.abspath(ss_path)),
-                    "utf8": bool(str(encoding or "").startswith("utf-8")),
-                }
-                key = (ctx["scn_path"], ctx["utf8"])
-                iad_base = iad_cache.get(key)
-                if iad_base is None:
-                    with redirect_stdout(io.StringIO()):
-                        iad_base = _textmap.BS.build_ia_data(ctx)
-                    iad_cache[key] = iad_base
-                texts = _textmap.collect_dialogue_texts(text, iad_base)
-                row.update(_count_pck_dialogue(texts))
+                text = decode_text_auto(raw, stop_at_dos_eof=True)[0]
+                directory = os.path.dirname(os.path.abspath(ss_path))
+                ctx = {"scn_path": directory}
+                texts = commands = compiled = None
+                analyze_output = False
+                if native_projects is not None:
+                    if directory not in native_projects:
+                        native_projects[directory] = _pck_word_source_project(ctx)
+                    project = native_projects[directory]
+                    if project is not None:
+                        try:
+                            texts, commands, compiled = project.analyze_dialogues(
+                                text,
+                                C.SCN_HDR_FIELDS,
+                                C.SCN_HDR_SIZE,
+                                _runtime._SCENE_STRING_XOR_MULTIPLIER,
+                            )
+                        except Exception:
+                            pass
+                if commands is None:
+                    texts, commands, analyze_output = _textmap.collect_dialogue_texts(
+                        text, get_iad(ctx)
+                    )
+                if texts is not None:
+                    row["texts"] = texts
+                source_groups[directory].append(
+                    _WordSource(
+                        ss_path,
+                        raw,
+                        texts
+                        if analyze_output or texts is not None and None in texts
+                        else None,
+                        commands,
+                        compiled,
+                        row,
+                    )
+                )
             except Exception as exc:
                 row.update(
                     status="failed",
@@ -1025,10 +1318,31 @@ def _pck_ss_word_rows(blob: bytes, hdr) -> dict:
                     count=None,
                     error=str(exc) or type(exc).__name__,
                 )
-                stats["ss_failed_files"] += 1
-            stats["ss_dialogue_lines"] += int(row.get("lines", 0) or 0)
-            stats["ss_dialogue_count"] += int(row.get("count", 0) or 0)
             stats["rows"].append(row)
+        name_keys = set()
+        for directory, files in source_groups.items():
+            if any(
+                source.previous is not None or "texts" not in source.row
+                for source in files
+            ):
+                try:
+                    iad = get_iad({"scn_path": directory})
+                except (OSError, RuntimeError) as exc:
+                    for source in files:
+                        if "texts" not in source.row:
+                            source.row.update(
+                                status="failed", lines=None, count=None, error=str(exc)
+                            )
+                else:
+                    name_keys.update(
+                        _pck_resolve_source_dialogues(
+                            files, iad, (native_projects or {}).get(directory)
+                        )
+                    )
+        _count_pck_dialogue_rows(stats["rows"], name_keys)
+    stats["ss_failed_files"] = sum(row["status"] == "failed" for row in stats["rows"])
+    stats["ss_dialogue_lines"] = sum(row["lines"] or 0 for row in stats["rows"])
+    stats["ss_dialogue_count"] = sum(row["count"] or 0 for row in stats["rows"])
     return stats
 
 
@@ -1409,8 +1723,8 @@ def compare_pck(
         if sid is None:
             sid = _scene_script_id_get(sid2, name)
         if sid is None:
-            return (0, str(name).casefold(), str(name))
-        return (1, int(sid), str(name).casefold(), str(name))
+            return (0, windows_filename_key(name), str(name))
+        return (1, int(sid), windows_filename_key(name), str(name))
 
     exe_el1 = b""
     exe_el2 = b""
@@ -1571,8 +1885,8 @@ def compare_pck(
             parts.append(int(part))
         name = row[0]
         if not parts:
-            return (0, name.casefold(), name)
-        return (1, min(parts), name.casefold(), name)
+            return (0, windows_filename_key(name), name)
+        return (1, min(parts), windows_filename_key(name), name)
 
     if show_ids:
         rows = sorted(rows, key=_row_sort_key)

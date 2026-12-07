@@ -5,7 +5,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import unicodedata
 from contextlib import suppress
 from dataclasses import dataclass
 from itertools import pairwise
@@ -21,6 +20,7 @@ from .common import (
     fmt_kv as _fmt_kv,
     hx,
     parse_main_argv,
+    parse_integer,
     prepare_batch_paths,
     content_digest,
     read_bytes,
@@ -35,6 +35,7 @@ from .common import (
     first_option_token,
     is_option_token,
 )
+from . import const as C
 from . import sound
 from . import GEI
 from .path_policy import (
@@ -329,9 +330,14 @@ def _compare_ovk(p1: str, p2: str) -> int:
     return 1 if read_errors else 0
 
 
+_BGM_SPACE = rf"[{C.UNICODE_WHITESPACE}]*"
+_BGM_DIGITS = rf"[{C.UNICODE_DECIMAL_RANGES}]+"
+_BGM_SEPARATOR = rf"{_BGM_SPACE},{_BGM_SPACE}"
 _BGM_RE = re.compile(
-    r'^\s*#BGM\.\d+\s*=\s*"(?P<name>[^"]*)"\s*,\s*"(?P<fn>[^"]+)"\s*,\s*(?P<start>-?\d+)\s*,\s*(?P<end>-?\d+)\s*,\s*(?P<rep>-?\d+)\s*$',
-    re.IGNORECASE,
+    rf'^{_BGM_SPACE}#BGM\.{_BGM_DIGITS}{_BGM_SPACE}={_BGM_SPACE}"(?P<name>[^"]*)"'
+    rf'{_BGM_SEPARATOR}"(?P<fn>[^"]+)"{_BGM_SEPARATOR}(?P<start>-?{_BGM_DIGITS})'
+    rf"{_BGM_SEPARATOR}(?P<end>-?{_BGM_DIGITS}){_BGM_SEPARATOR}(?P<rep>-?{_BGM_DIGITS}){_BGM_SPACE}$",
+    re.ASCII | re.IGNORECASE,
 )
 
 
@@ -346,20 +352,20 @@ class _BgmLoopEntry:
 def _parse_bgm_table(gameexe_ini_text: str):
     table = {}
     for raw_line in (gameexe_ini_text or "").splitlines():
-        line = raw_line.strip()
+        line = raw_line.strip(C.UNICODE_WHITESPACE)
         if not line or not line.startswith("#"):
             continue
         m = _BGM_RE.match(line)
         if not m:
             continue
-        name = (m.group("name") or "").strip()
-        fn = (m.group("fn") or "").strip()
+        name = m.group("name").strip(C.UNICODE_WHITESPACE)
+        fn = m.group("fn").strip(C.UNICODE_WHITESPACE)
         if not name or not fn:
             continue
         try:
-            start = int(m.group("start"))
-            end = int(m.group("end"))
-            rep = int(m.group("rep"))
+            start = parse_integer(m.group("start"))
+            end = parse_integer(m.group("end"))
+            rep = parse_integer(m.group("rep"))
         except (TypeError, ValueError):
             continue
         table.setdefault(windows_filename_key(fn), []).append(
@@ -772,13 +778,18 @@ def _format_playlist_help(has_playlist: bool) -> str:
     return "commands: " + ", ".join(parts) + " (ASCII only)"
 
 
+_TERMINAL_WIDTH = re.compile(rf"([{C.UNICODE_MARK_RANGES}])|[{C.UNICODE_WIDE_RANGES}]")
+
+
+def _terminal_character_width(ch):
+    match = _TERMINAL_WIDTH.fullmatch(ch)
+    if match is None:
+        return 1
+    return 0 if match[1] is not None else 2
+
+
 def _terminal_text_width(text: str) -> int:
-    total = 0
-    for ch in str(text or ""):
-        if unicodedata.category(ch).startswith("M"):
-            continue
-        total += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-    return total
+    return sum(map(_terminal_character_width, str(text or "")))
 
 
 def _terminal_text_cells(text: str) -> list[tuple[str, int]]:
@@ -786,14 +797,15 @@ def _terminal_text_cells(text: str) -> list[tuple[str, int]]:
     current = ""
     current_width = 0
     for ch in str(text or ""):
-        if unicodedata.category(ch).startswith("M"):
+        char_width = _terminal_character_width(ch)
+        if not char_width:
             if current:
                 current += ch
             continue
         if current:
             cells.append((current, current_width))
         current = ch
-        current_width = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        current_width = char_width
     if current:
         cells.append((current, current_width))
     return cells
@@ -1579,7 +1591,7 @@ def main(argv) -> int:
             return rc
         tasks = []
         groups = {}
-        suffix_re = re.compile(r"(?P<base>.+)_(?P<no>-?\d+)")
+        suffix_re = re.compile(rf"(?P<base>.+)_(?P<no>-?[{C.UNICODE_DECIMAL_RANGES}]+)")
         indexed_re = re.compile(
             r"(?P<base>.+)\.ovk\.(?P<position>[0-9]+)\.(?P<no>-?[0-9]+)",
             re.ASCII | re.IGNORECASE,
@@ -1610,7 +1622,7 @@ def main(argv) -> int:
                 spelling, items = groups.setdefault(group, (archive, []))
                 if spelling != archive:
                     groups[group] = (key, items)
-                items.append((int(match["no"]), src_path, position))
+                items.append((parse_integer(match["no"]), src_path, position))
         for (rel_dir, _, indexed), (archive, items) in sorted(groups.items()):
             if indexed or len(items) > 1:
                 tasks.append((os.path.join(out_root, rel_dir, archive), items))

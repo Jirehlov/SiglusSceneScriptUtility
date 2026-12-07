@@ -2,11 +2,12 @@ import csv
 import operator
 import os
 import re
-from bisect import bisect_left
-from collections import defaultdict, deque, namedtuple
+from bisect import bisect_left, bisect_right
+from collections import Counter, OrderedDict, defaultdict, deque, namedtuple
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import chain, product
+
 from . import const as C
 from . import dat
 from . import pck
@@ -16,6 +17,7 @@ from .common import (
     I32_PAIR_STRUCT,
     I32_STRUCT,
     ascii_lower,
+    parse_integer,
     to_i32,
     iter_named_command_args,
     scn_expression_tables,
@@ -42,11 +44,8 @@ from .path_policy import (
 )
 
 _WINDOWS_RESERVED_DIR_NAMES = frozenset(
-    {"CON", "PRN", "AUX", "NUL"}
-    | {f"COM{i}" for i in range(1, 10)}
-    | {f"LPT{i}" for i in range(1, 10)}
-    | {f"COM{i}" for i in "¹²³"}
-    | {f"LPT{i}" for i in "¹²³"}
+    {"con", "prn", "aux", "nul"}
+    | {f"{prefix}{digit}" for prefix in ("com", "lpt") for digit in "123456789¹²³"}
 )
 _KOE_RESERVED_DIR_NAMES = frozenset({"unreferenced", "koe_master.csv"})
 
@@ -70,9 +69,9 @@ def _safe_role_dir_name(value) -> str:
         else:
             parts.append(char)
     name = "".join(parts)
-    device_base = raw.split(".", 1)[0].rstrip(" ").upper()
+    device_base = windows_filename_key(raw.split(".", 1)[0].rstrip(" "))
     if (
-        name.casefold() in _KOE_RESERVED_DIR_NAMES
+        windows_filename_key(name) in _KOE_RESERVED_DIR_NAMES
         or device_base in _WINDOWS_RESERVED_DIR_NAMES
     ):
         name = f"%5F{name}"
@@ -82,13 +81,6 @@ def _safe_role_dir_name(value) -> str:
 def _progress_koe(count: int, koe_no: int):
     if count == 1 or count % 100 == 0:
         eprint(f"koe: processing {count}: KOE({int(koe_no):09d})")
-
-
-def _try_int(value):
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _duration_from_path(path: str):
@@ -107,7 +99,7 @@ def _duration_from_ovk_entry_ogg(entry, ogg: bytes):
 
 def _iter_scene_dat_paths(scene_root: str):
     if os.path.isfile(scene_root):
-        if scene_root.lower().endswith(".dat"):
+        if ascii_lower(scene_root).endswith(".dat"):
             return [scene_root]
         return []
     if not os.path.isdir(scene_root):
@@ -115,7 +107,7 @@ def _iter_scene_dat_paths(scene_root: str):
     out = []
     for base, _dirs, files in walk_read_directory(scene_root):
         for name in files:
-            if name.lower().endswith(".dat"):
+            if ascii_lower(name).endswith(".dat"):
                 out.append(os.path.join(base, name))
     out.sort()
     return out
@@ -143,10 +135,8 @@ def _bundle_relpath(bundle, scene_root: str):
 
 
 def _iter_scene_bundles(scene_root: str, explicit_angou: str, read_paths):
-    if os.path.isfile(scene_root) and os.path.basename(scene_root).lower().endswith(
-        ".pck"
-    ):
-        pck_name = os.path.basename(scene_root)
+    pck_name = os.path.basename(scene_root)
+    if os.path.isfile(scene_root) and ascii_lower(pck_name).endswith(".pck"):
         read_paths.add(scene_root)
         blob = read_bytes(scene_root)
         if not looks_like_siglus_pck(blob):
@@ -235,10 +225,11 @@ _STANDALONE_VOICES = frozenset(
         for owner in (C.FM_GLOBAL, C.FM_MWND)
         for name in ("exkoe", "exkoe_play_wait", "exkoe_play_wait_key")
     }
-    | {"koe.play", "koe.play_wait", "koe.play_wait_key", "se.play_by_koe_no"}
+    | {"se.play_by_koe_no"}
 )
 _HISTORY_TEXT = "msgbk.add_msg"
 _NAME_ALIAS = "global.namae"
+_NAME_DELIMITERS = re.compile(rf"[{C.UNICODE_BRACKET_QUOTE_RANGES}]")
 _COMMAND_KINDS = {
     **dict.fromkeys(_WINDOW_VOICES, "voice"),
     **dict.fromkeys(_STANDALONE_VOICES, "standalone"),
@@ -247,13 +238,22 @@ _COMMAND_KINDS = {
     _HISTORY_TEXT: "history_text",
     "msgbk.insert_msg": "history_insert",
     "global.farcall": "farcall",
+    "syscom.call_ex": "farcall_ex",
 }
+_PLAYBACK_WAITS = frozenset(
+    ("global.koe_wait", "global.koe_wait_key", "global.timewait", "global.timewait_key")
+)
 _NON_BMP = re.compile("[\ud800-\udfff\U00010000-\U0010ffff]")
 _STRING_OPERATIONS = {
     "math.tostr_by_code": (C.FM_STR, ((C.FM_INT,),)),
     "str.cnt": (C.FM_INT, ((),)),
     "str.mid": (C.FM_STR, ((C.FM_INT,), (C.FM_INT, C.FM_INT))),
     "str.search": (C.FM_INT, ((C.FM_STR,),)),
+}
+_DIALOGUE_OPERATIONS = {
+    "str.left": (C.FM_STR, ((C.FM_INT,),)),
+    "math.tostr": (C.FM_STR, ((C.FM_INT,),)),
+    "math.limit": (C.FM_INT, ((C.FM_INT, C.FM_INT, C.FM_INT),)),
 }
 _LIST_FORMS = {
     C.FM_INT: (C.FM_INTLIST, C.FM_INTLISTREF),
@@ -262,7 +262,7 @@ _LIST_FORMS = {
 _VOICE_KINDS = frozenset({"voice", "history_voice", "standalone"})
 _SCRIPT_CALLS = frozenset({"call", "farcall", "gosub"})
 _REFERENCE_EFFECTS = _VOICE_KINDS | _SCRIPT_CALLS
-_CALL_EFFECTS = _SCRIPT_CALLS | {"schedule"}
+_CALL_EFFECTS = _SCRIPT_CALLS | {"farcall_ex", "schedule"}
 _FACT_CHECKPOINTS = _CALL_EFFECTS | {
     "assign",
     "branch",
@@ -289,15 +289,6 @@ _STACK_ONLY = frozenset(
         C.CD_OPERATE_2,
     }
 )
-_END_SCENE = frozenset(
-    {
-        "global.jump",
-        "global.owari",
-        "global.title",
-        "global.return_to_menu",
-        "system.end",
-    }
-)
 _WINDOW_WRITES = frozenset(
     {
         "name",
@@ -310,6 +301,17 @@ _WINDOW_WRITES = frozenset(
         "close",
         "hide",
         "pause",
+    }
+)
+_DIALOGUE_PRESENTATION = (
+    _WINDOW_WRITES
+    | _VOICE_KINDS
+    | {
+        "open",
+        "set_window",
+        "history_next",
+        "history_name",
+        "history_text",
     }
 )
 _WINDOW_MODES = {
@@ -337,7 +339,6 @@ _WINDOW_MODES = {
     "open": "wait",
     "open_wait": "wait",
     "open_nowait": "wait",
-    "end_open": "wait",
     "set_face": "wait",
     "clear_face": "wait",
     "start_slide_msg": "wait",
@@ -345,8 +346,6 @@ _WINDOW_MODES = {
     "msgbtn": "wait",
     "color": "wait",
     "size": "wait",
-    "moji_size": "wait",
-    "moji_color": "wait",
 }
 _QUIET_COMMANDS = frozenset(
     f"{owner}.{name}"
@@ -354,43 +353,40 @@ _QUIET_COMMANDS = frozenset(
         ("allevent", "check end wait"),
         (
             "bgm",
-            "check fade get_play_pos pause play play_oneshot ready resume set_volume "
+            "check get_play_pos pause play play_oneshot ready resume set_volume "
             "set_volume_max set_volume_min stop wait_fade wait_fade_key",
         ),
         ("bgmtable", "set_listen_by_name"),
         ("cgtable", "get_flag_no_by_name set_look_by_name"),
         (
             "counter",
-            "check_active check_value get get_value reset set start start_frame "
-            "start_frame_loop start_frame_loop_real start_loop start_loop_real "
-            "start_real stop wait wait_key wait_real wait_real_key",
+            "check_active check_value get reset set start start_frame "
+            "start_frame_loop start_frame_loop_real start_real stop wait wait_key",
         ),
         ("database", "check_item find_num find_str get_num get_str"),
         ("effect", "init"),
         ("excall", "check_alloc is_excall"),
-        ("frameaction", "check end is_end_action stop"),
+        ("frameaction", "end is_end_action"),
         ("frameactionlist", "get_size resize"),
         ("g00buf", "load"),
         ("g00buflist", "free_all"),
         (
             C.FM_GLOBAL,
-            "capture capture_free disp frame get_line_no get_msg_back_count "
-            "get_msg_back_size get_mwnd get_novel_mode get_scene_name get_title "
-            "koe_check koe_check_get_chara_no koe_check_get_koe_no "
+            "capture capture_free disp frame get_line_no get_mwnd get_scene_name "
+            "get_title koe_check koe_check_get_chara_no koe_check_get_koe_no "
             "koe_check_is_ex_koe koe_get_volume koe_set_volume koe_set_volume_max "
-            "koe_set_volume_min koe_wait koe_wait_key mouse_clear namae nop "
-            "savepoint set_title set_waku timewait timewait_key wait_bgm wait_se "
-            "wait_wipe wipe_end",
+            "koe_set_volume_min koe_wait koe_wait_key namae nop savepoint set_title "
+            "set_waku timewait timewait_key wait_wipe wipe_end",
         ),
         (
             "group",
-            "end get_decided_no get_hit_no get_size init start start_cancel stop",
+            "end get_decided_no get_hit_no init start start_cancel",
         ),
-        ("input", "check_mouse_down check_mouse_up clear next"),
+        ("input", "clear next"),
         (
             "intevent",
-            "check end loop loop_real set set_real start stop turn turn_once wait "
-            "wait_key yure yure_once",
+            "check end loop loop_real set set_real turn turn_once wait wait_key yure "
+            "yure_once",
         ),
         ("inteventlist", "resize"),
         (C.FM_INTLIST, "get_size"),
@@ -398,8 +394,8 @@ _QUIET_COMMANDS = frozenset(
         ("mask", "create init"),
         (
             "math",
-            "abs cos limit linear max min rand random sin sqrt timetable tostr "
-            "tostr_by_code tostr_zen tostr_zenkaku tostr_zero",
+            "abs cos limit linear max min rand sin sqrt timetable tostr tostr_by_code "
+            "tostr_zen tostr_zero",
         ),
         ("mouse", "clear get_pos_x get_pos_y pos_x pos_y wheel"),
         (
@@ -413,52 +409,48 @@ _QUIET_COMMANDS = frozenset(
         ),
         (
             "object",
-            "change_file create create_child create_copy create_copy_from "
-            "create_movie create_movie_loop create_number create_rect create_string "
-            "create_weather exist_type free get_button_hit_state get_file_name "
-            "get_pat_cnt get_size_x get_size_y get_size_z get_type init load_gan "
-            "pause_movie resume_movie set_button set_button_pushkeep "
-            "set_button_state_disable set_button_state_normal "
+            "change_file create create_copy_from create_movie create_movie_loop "
+            "create_number create_rect create_string create_weather exist_type free "
+            "get_button_hit_state get_file_name get_pat_cnt get_size_x get_size_y "
+            "get_size_z get_type init load_gan pause_movie resume_movie set_button "
+            "set_button_pushkeep set_button_state_disable set_button_state_normal "
             "set_button_state_select set_center set_center_rep "
-            "set_child_sort_type_default set_clip set_disp set_layer set_number "
-            "set_number_param set_patno set_pos set_pos_x set_pos_y set_rotate "
-            "set_scale set_src_clip set_string set_string_param set_tr "
-            "set_weather_param_type_a set_weather_param_type_b set_x set_y start_gan "
-            "start_movie stop_gan stop_movie wait_movie wait_movie_key",
+            "set_child_sort_type_default set_clip set_number set_number_param set_pos "
+            "set_rotate set_scale set_src_clip set_string set_string_param "
+            "set_weather_param_type_a set_weather_param_type_b start_gan wait_movie "
+            "wait_movie_key",
         ),
-        ("objectlist", "get_size init resize"),
+        ("objectlist", "get_size resize"),
         ("pcm", "play stop"),
         (
             "pcmch",
             "check pause play play_loop ready resume set_volume set_volume_max "
             "set_volume_min stop wait wait_fade wait_fade_key wait_key",
         ),
-        ("pcmevent", "check get_status start_loop start_oneshot start_random stop"),
+        ("pcmevent", "check start_loop start_oneshot start_random stop"),
         (
             "quake",
             "check end start start_all start_all_nowait start_all_wait "
             "start_all_wait_key start_nowait start_wait start_wait_key wait wait_key",
         ),
-        ("screen", "get_height get_width shake shake_stop"),
+        ("screen", "shake"),
         (
             "script",
             "check_skip end_auto_mode end_bgmfade get_message_speed "
-            "get_msg_back_flag set_auto_mode_moji_cnt set_auto_savepoint_off "
-            "set_auto_savepoint_on set_ctrl_skip_disable set_ctrl_skip_enable "
-            "set_end_msg_by_key_disable set_end_msg_by_key_enable set_message_nowait "
-            "set_message_nowait_flag set_message_speed set_message_speed_default "
-            "set_message_wait_off set_mouse_disp_off set_mouse_disp_on "
+            "set_auto_mode_moji_cnt set_auto_savepoint_off set_auto_savepoint_on "
+            "set_ctrl_skip_disable set_ctrl_skip_enable set_end_msg_by_key_disable "
+            "set_end_msg_by_key_enable set_message_nowait_flag set_message_speed "
+            "set_message_speed_default set_mouse_disp_off set_mouse_disp_on "
             "set_msg_async_mode_off set_msg_async_mode_on set_msg_async_mode_on_once "
             "set_msg_back_disable set_msg_back_enable set_mwnd_anime_off_flag "
             "set_shortcut_disable set_shortcut_enable set_skip_disable "
-            "set_skip_enable set_skip_trigger set_skip_trigger_off "
-            "set_skip_trigger_on",
+            "set_skip_enable set_skip_trigger",
         ),
         ("se", "play stop"),
         (
             C.FM_STR,
-            "cnt find get_code left left_len len lower mid mid_len right search "
-            "search_last substitute tonum upper",
+            "cnt get_code left left_len len lower mid mid_len right search "
+            "search_last tonum upper",
         ),
         (C.FM_STRLIST, "get_size"),
         (
@@ -481,9 +473,8 @@ _QUIET_COMMANDS = frozenset(
         ),
         (
             "system",
-            "check_active check_debug_flag check_file_exist "
-            "check_file_exist_save_dir check_key_on debug_messagebox_ok "
-            "debug_messagebox_yes_no debug_write_log get_language get_time",
+            "check_active check_debug_flag check_file_exist check_file_exist_save_dir "
+            "debug_messagebox_ok debug_write_log get_language",
         ),
     )
     for name in members.split()
@@ -491,7 +482,9 @@ _QUIET_COMMANDS = frozenset(
 _IGNORED_TRACE_COMMANDS = tuple(
     sorted(
         _QUIET_COMMANDS.difference(
-            _STRING_OPERATIONS, {_NAME_ALIAS, "pcmch.play", "pcmch.ready"}
+            _STRING_OPERATIONS,
+            _PLAYBACK_WAITS,
+            {_NAME_ALIAS, "pcmch.play", "pcmch.ready"},
         )
         | {
             f"{owner}.{member}"
@@ -509,6 +502,15 @@ _KOE_FILTER = (
     _IGNORED_TRACE_COMMANDS,
     bytes(sorted(_STACK_ONLY)),
     (C.ELM_GLOBAL_CUR_CALL, *_STAGE_RECEIVERS),
+)
+_DIALOGUE_FILTER = (
+    tuple(name for name in _KOE_FILTER[0] if name not in _DIALOGUE_OPERATIONS),
+    *_KOE_FILTER[1:],
+)
+_HISTORY_FILTER = tuple(
+    name
+    for name in _DIALOGUE_FILTER[0]
+    if name not in ("object.create", "script.set_auto_mode_moji_cnt")
 )
 _INT_UNARY = {
     C.OP_PLUS: operator.pos,
@@ -581,6 +583,22 @@ class _NameAlias:
 
 
 @dataclass(frozen=True, slots=True)
+class _NameTemplate:
+    parts: tuple[str | _NameAlias, ...]
+    single_unit_names: bool = False
+    sampled_unit: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _TemplateOffset:
+    offset: int
+    widths: frozenset[tuple[_NameAlias, int]]
+
+
+_PROJECTED_SCALARS = (int, str, _NameTemplate, _TemplateOffset)
+
+
+@dataclass(frozen=True, slots=True)
 class _Flag:
     bank: int
     index: object
@@ -591,7 +609,7 @@ class _SceneProperty:
     index: int
     form: int
     scene: str | int | None
-    subscript: int | None = None
+    subscript: object = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -674,13 +692,11 @@ class _Effect:
 
 
 _FIXED_COMMANDS = {
-    **dict.fromkeys(_END_SCENE, _Effect("end")),
+    **dict.fromkeys(("global.jump", "global.owari"), _Effect("end")),
     "msgbk.go_next_msg": _Effect("history_next"),
     "global.clear_msgbk": _Effect("history_clear"),
-    "msgbk.clear": _Effect("history_clear"),
     "script.set_msg_back_on": _Effect("history_mode", (True,)),
     "script.set_msg_back_off": _Effect("history_mode", (False,)),
-    "msgbk.add_pct": _Effect("history_edge"),
     "script.ignore_r_on": _Effect("ignore_r", (True,)),
     "script.ignore_r_off": _Effect("ignore_r", (False,)),
     "global.wipe": _Effect("stage_copy"),
@@ -688,9 +704,6 @@ _FIXED_COMMANDS = {
     "global.wipe_all": _Effect("stage_copy"),
     "global.mask_wipe_all": _Effect("stage_copy"),
     "global.koe_stop": _Effect("optional_close"),
-    "script.set_novel_on": _Effect("window"),
-    "script.set_novel_off": _Effect("window"),
-    "global.set_novel": _Effect("window"),
 }
 
 
@@ -706,6 +719,10 @@ class _Routine:
 
 
 _Instruction = namedtuple("_Instruction", "pc line effect")
+_HistoryEntry = namedtuple(
+    "_HistoryEntry",
+    "entry parser anchor scope argument body speaker render_arg bindings arrivals",
+)
 _FormattedBody = namedtuple("_FormattedBody", "rendered source")
 _Dialogue = namedtuple(
     "_Dialogue",
@@ -717,11 +734,15 @@ _HISTORY_ENABLED = object()
 _MAX_FLOW_STATES = 2048
 
 
-def _body_text(pieces):
+def _body_text(pieces, *, trailing_layout=False):
     if not pieces:
         return ""
     end = len(pieces)
-    while end and pieces[end - 1] is None:
+    while end and (
+        pieces[end - 1] is None
+        or trailing_layout
+        and not pieces[end - 1].strip(" \u3000")
+    ):
         end -= 1
     visible = pieces[:end]
     rendered = "".join("\n" if piece is None else piece for piece in visible)
@@ -764,7 +785,7 @@ def _compare_strings(opcode, left, right, *, exact=False):
         and right.isascii()
         or opcode in (C.OP_EQUAL, C.OP_NOT_EQUAL)
         and all(
-            char.isascii() or char.lower() == char.upper()
+            ord(char) not in C.UNICODE_NON_ASCII_CASE_MAPPED
             for text in (left, right)
             for char in text
         )
@@ -778,7 +799,150 @@ def _bmp_length(text):
     return None if _NON_BMP.search(text) else len(text)
 
 
-def _string_operation(opcode, args):
+def _combine_offsets(left, right, sign=1):
+    if type(right) is int:
+        if type(left) is int:
+            return to_i32(left + sign * right)
+        return _TemplateOffset(to_i32(left.offset + sign * right), left.widths)
+    if type(left) is int:
+        if sign == 1:
+            return _TemplateOffset(to_i32(left + right.offset), right.widths)
+        return _TemplateOffset(
+            to_i32(left - right.offset),
+            frozenset((name, -width) for name, width in right.widths),
+        )
+    offset = to_i32(left.offset + sign * right.offset)
+    if sign == -1 and left.widths == right.widths:
+        return offset
+    widths = dict(left.widths)
+    for name, width in right.widths:
+        widths[name] = widths.get(name, 0) + sign * width
+    reduced = frozenset((name, width) for name, width in widths.items() if width)
+    return _TemplateOffset(offset, reduced) if reduced else offset
+
+
+def _compare_template_offsets(opcode, left, right):
+    delta = _combine_offsets(left, right, -1)
+    compare = _INT_BINARY[opcode]
+    if type(delta) is int:
+        return int(compare(delta, 0))
+    lower = (
+        delta.offset if all(width >= 0 for _, width in delta.widths) else float("-inf")
+    )
+    upper = (
+        delta.offset if all(width <= 0 for _, width in delta.widths) else float("inf")
+    )
+    if opcode in (C.OP_EQUAL, C.OP_NOT_EQUAL):
+        return int(opcode == C.OP_NOT_EQUAL) if lower > 0 or upper < 0 else None
+    smaller, larger = compare(lower, 0), compare(upper, 0)
+    return int(smaller) if smaller == larger else None
+
+
+def _template_text(parts, single_unit_names, *, read_code_unit=False):
+    merged = []
+    for part in parts:
+        if not part:
+            continue
+        if type(part) is str and merged and type(merged[-1]) is str:
+            merged[-1] += part
+        else:
+            merged.append(part)
+    if not merged:
+        return ""
+    if len(merged) == 1 and type(merged[0]) is str:
+        return merged[0]
+    if any(type(part) is str and _bmp_length(part) is None for part in merged):
+        return None
+    sampled = read_code_unit and single_unit_names and len(merged) == 1
+    return _NameTemplate(tuple(merged), single_unit_names, sampled)
+
+
+def _template_names(text):
+    if not isinstance(text, _NameTemplate):
+        return ()
+    return tuple(part for part in text.parts if isinstance(part, _NameAlias))
+
+
+def _template_width(part, single_unit_names):
+    if type(part) is str:
+        return len(part)
+    if single_unit_names:
+        return 1
+    return _TemplateOffset(0, frozenset(((part, 1),)))
+
+
+def _split_template(parts, position, single_unit_names):
+    if type(position) is int and position <= 0:
+        return (), parts
+    offset = 0
+    for index, part in enumerate(parts):
+        distance = _combine_offsets(position, offset, -1)
+        if distance == 0:
+            return parts[:index], parts[index:]
+        if type(distance) is int and type(part) is str and 0 < distance < len(part):
+            return (*parts[:index], part[:distance]), (
+                part[distance:],
+                *parts[index + 1 :],
+            )
+        offset = _combine_offsets(offset, _template_width(part, single_unit_names))
+    distance = _combine_offsets(position, offset, -1)
+    return (parts, ()) if type(distance) is int and distance >= 0 else None
+
+
+@lru_cache(maxsize=4096)
+def _template_string_operation(opcode, args, read_code_unit):
+    template = args[0]
+    parts = template.parts
+    single = template.single_unit_names
+    if opcode in ("str.cnt", "str.search"):
+        needle = None
+        if opcode == "str.search":
+            if type(args[1]) is not str:
+                return None
+            needle = ascii_lower(args[1])
+            if not needle:
+                return 0
+        offset = 0
+        for part in parts:
+            if needle is not None and type(part) is str:
+                index = ascii_lower(part).find(needle)
+                if index >= 0:
+                    return _combine_offsets(offset, index)
+            offset = _combine_offsets(offset, _template_width(part, single))
+        if needle is None:
+            return None if single and len(parts) == 1 else offset
+        if len(parts) > 1 and _NAME_DELIMITERS.fullmatch(needle):
+            return -1
+        if all(
+            ascii_lower(part.name).startswith(needle)
+            for part in parts
+            if isinstance(part, _NameAlias)
+        ):
+            return -1
+        return None
+    start, *lengths = (0, args[1]) if opcode == "str.left" else args[1:]
+    if type(start) not in (int, _TemplateOffset):
+        return None
+    split = _split_template(parts, start, single)
+    if split is None:
+        return None
+    _, suffix = split
+    if not lengths:
+        return _template_text(suffix, single)
+    (length,) = lengths
+    if type(length) not in (int, _TemplateOffset):
+        return None
+    if type(start) is int and start < 0:
+        length = _combine_offsets(start, length)
+    split = _split_template(suffix, length, single)
+    return (
+        _template_text(split[0], single, read_code_unit=read_code_unit)
+        if split is not None
+        else None
+    )
+
+
+def _string_operation(opcode, args, *, read_code_unit=False):
     text = args[0]
     if opcode == "math.tostr_by_code":
         if type(text) is int:
@@ -786,9 +950,14 @@ def _string_operation(opcode, args):
             if code and not 0xD800 <= code <= 0xDFFF:
                 return chr(code)
         return None
+    if type(text) is _NameTemplate:
+        return _template_string_operation(opcode, args, read_code_unit)
     length = _bmp_length(text) if type(text) is str else None
     if length is None:
         return None
+    if opcode == "str.left":
+        size = args[1]
+        return text[: max(size, 0)] if type(size) is int else None
     if opcode == "str.cnt":
         return length
     if opcode == "str.search":
@@ -808,6 +977,15 @@ def _concrete_ref(ref, facts):
     if isinstance(ref, _Flag) and type(ref.index) is not int:
         index = _evaluate(ref.index, facts)
         return _Flag(ref.bank, index) if type(index) is int and index >= 0 else None
+    if (
+        isinstance(ref, _SceneProperty)
+        and ref.subscript is not None
+        and type(ref.subscript) is not int
+    ):
+        index = _evaluate(ref.subscript, facts)
+        if type(index) is not int or index < 0:
+            return None
+        return _SceneProperty(ref.index, ref.form, ref.scene, index)
     return ref
 
 
@@ -825,7 +1003,7 @@ def _evaluate(value, bindings=()):
             if type(bindings) is dict
             else next((data for param, data in bindings if param == ref), None)
         )
-        return bound if type(bound) in (int, str) else None
+        return bound if type(bound) in _PROJECTED_SCALARS else None
     if not isinstance(value, _Operation):
         return value
     return _operate(
@@ -856,20 +1034,29 @@ def _record_expression(value):
             return lambda fields: _operate(
                 opcode, (operand(fields),), exact_strings=True
             )
+        if opcode == "str.mid" and len(args) == 3 and value.operands[-1] == 1:
+            receiver, start, _ = args
+            return lambda fields: _string_operation(
+                opcode, (receiver(fields), start(fields), 1), read_code_unit=True
+            )
         return lambda fields: _operate(
             opcode, tuple(arg(fields) for arg in args), exact_strings=True
         )
     if isinstance(value, (*_SCALAR_REFERENCES, _CallResult, _NameAlias)):
-        if isinstance(value, _Flag) and type(value.index) is not int:
+        if (isinstance(value, _Flag) and type(value.index) is not int) or (
+            isinstance(value, _SceneProperty)
+            and value.subscript is not None
+            and type(value.subscript) is not int
+        ):
             return lambda fields: _evaluate(value, fields)
         return lambda fields: (
-            item if type(item := fields.get(value)) in (str, int) else None
+            item if type(item := fields.get(value)) in _PROJECTED_SCALARS else None
         )
     return lambda fields: value
 
 
 def _operate(opcode, args, *, exact_strings=False):
-    if opcode in _STRING_OPERATIONS:
+    if opcode in _STRING_OPERATIONS or opcode == "str.left":
         return _string_operation(opcode, args)
     if all(type(arg) is int for arg in args):
         op = (_INT_UNARY if len(args) == 1 else _INT_BINARY).get(opcode)
@@ -891,6 +1078,48 @@ def _operate(opcode, args, *, exact_strings=False):
                 return a >> b
             mask = (1 << 32) - 1
             return to_i32(a << b if opcode == C.OP_SL else (a & mask) >> b)
+    if len(args) == 2:
+        left, right = args
+        if type(left) is _TemplateOffset or type(right) is _TemplateOffset:
+            if type(left) not in (int, _TemplateOffset) or type(right) not in (
+                int,
+                _TemplateOffset,
+            ):
+                return None
+            if opcode == C.OP_PLUS:
+                return _combine_offsets(left, right)
+            if opcode == C.OP_MINUS:
+                return _combine_offsets(left, right, -1)
+            if opcode in _NEGATED_COMPARISON:
+                return _compare_template_offsets(opcode, left, right)
+            return None
+        if type(left) is _NameTemplate or type(right) is _NameTemplate:
+            if (
+                opcode == C.OP_PLUS
+                and type(left) in (str, _NameTemplate)
+                and type(right) in (str, _NameTemplate)
+            ):
+                before = left.parts if type(left) is _NameTemplate else (left,)
+                after = right.parts if type(right) is _NameTemplate else (right,)
+                single = (
+                    type(left) is _NameTemplate
+                    and left.single_unit_names
+                    or type(right) is _NameTemplate
+                    and right.single_unit_names
+                )
+                return _template_text((*before, *after), single)
+            if left == right and opcode in _NEGATED_COMPARISON:
+                return int(_INT_BINARY[opcode](0, 0))
+            if opcode in (C.OP_EQUAL, C.OP_NOT_EQUAL) and (
+                type(left) is _NameTemplate
+                and left.sampled_unit
+                and type(right) is str
+                or type(right) is _NameTemplate
+                and right.sampled_unit
+                and type(left) is str
+            ):
+                return int(opcode == C.OP_NOT_EQUAL)
+            return None
     if len(args) == 2 and type(args[0]) is str:
         left, right = args
         if type(right) is str:
@@ -908,6 +1137,12 @@ def _operate(opcode, args, *, exact_strings=False):
 def _references(value):
     if isinstance(value, _Flag) and type(value.index) is not int:
         return {value} | _references(value.index)
+    if (
+        isinstance(value, _SceneProperty)
+        and value.subscript is not None
+        and type(value.subscript) is not int
+    ):
+        return {value} | _references(value.subscript)
     if isinstance(value, _SCALAR_REFERENCES):
         return {value}
     if isinstance(value, _Operation):
@@ -935,7 +1170,7 @@ def _discard_facts(facts, writes):
     properties = {
         (ref.scene, ref.index)
         for ref in writes
-        if isinstance(ref, _SceneProperty) and ref.subscript is None
+        if isinstance(ref, _SceneProperty) and type(ref.subscript) is not int
     }
     if not banks and not properties:
         return tuple(
@@ -1373,7 +1608,9 @@ def _operand_tables(_profile):
                 form_code(form),
                 tuple(tuple(map(form_code, args)) for args in overloads),
             )
-            for name, (form, overloads) in _STRING_OPERATIONS.items()
+            for name, (form, overloads) in (
+                _STRING_OPERATIONS | _DIALOGUE_OPERATIONS
+            ).items()
         },
         {
             form_code(form): tuple(map(form_code, list_forms))
@@ -1383,7 +1620,8 @@ def _operand_tables(_profile):
 
 
 class _Operands:
-    def __init__(self, bundle, blob):
+    def __init__(self, bundle, blob, *, dialogue=False):
+        self.dialogue = dialogue
         h = bundle["header"]
         self.data = memoryview(blob)[h["scn_ofs"] : h["scn_ofs"] + h["scn_size"]]
         positions, self.ops, self.sites, commands, assignments = bundle["trace"]
@@ -1409,7 +1647,7 @@ class _Operands:
         self.flag_banks, operations, list_forms = _operand_tables(C.CONST_PROFILE)
         self.call_banks = {self.int_form: C.ELM_CALL_L, self.str_form: C.ELM_CALL_K}
         self.cur_call = C.ELM_GLOBAL_CUR_CALL
-        history = any(row[1] == _HISTORY_TEXT for row in commands)
+        history = dialogue or any(row[1] == _HISTORY_TEXT for row in commands)
         self.string_operations = operations
         self.list_forms = list_forms if history else {}
         self.string_banks = {C.ELM_GLOBAL_S, C.ELM_GLOBAL_M} if history else set()
@@ -1426,6 +1664,26 @@ class _Operands:
         operand = self.push(i)
         if operand is not None and operand[0] == self.int_form:
             return operand[1]
+        return None
+
+    def traced_assignment(self, path, form):
+        root, member, *indices = path
+        if root == self.cur_call:
+            if not indices and member is not None:
+                owner, slot = split_element_code(member)
+                if owner == C.ELM_OWNER_CALL_PROP:
+                    return _Parameter(form, slot)
+            if (
+                len(indices) == 2
+                and member == self.call_banks.get(form)
+                and indices[0] == C.ELM_ARRAY
+                and indices[1] is not None
+            ):
+                return _CallArgument(form, indices[1])
+        if len(indices) == 1 and member == C.ELM_ARRAY:
+            banks = self.flag_banks if form == self.int_form else self.string_banks
+            if root in banks:
+                return _Flag(root, indices[0])
         return None
 
     def user_property(self, i, floor, forms):
@@ -1488,13 +1746,21 @@ class _Operands:
             if owner == C.ELM_OWNER_CALL_PROP:
                 return _Parameter(form, number), i - 3
         banks = self.flag_banks if form == self.int_form else self.string_banks
-        if i - 3 >= floor and banks:
+        if i - 3 >= floor and (banks or self.dialogue and form in self.list_forms):
             if slot is None:
                 index, start = self.scalar(i, floor, self.int_form, depth + 1)
             else:
                 index, start = slot, i - 1
             if index is None or type(index) is int and index < 0 or start - 2 < floor:
                 return None, i
+            if self.dialogue and self.pushed_int(start) == C.ELM_ARRAY:
+                prop = self.user_property(
+                    start - 1, floor, self.list_forms.get(form, ())
+                )
+                if prop is not None:
+                    return _SceneProperty(
+                        prop.index, form, prop.scene, index
+                    ), start - 3
             bank = self.pushed_int(start - 1)
             if (
                 bank in banks
@@ -1601,7 +1867,7 @@ class _Operands:
                 self.int_form,
                 code,
             ):
-                if name == "math.tostr_by_code":
+                if name.startswith("math."):
                     if (
                         start - 2 >= floor
                         and self.pushed_int(start - 1) == C.ELM_GLOBAL_MATH
@@ -1725,6 +1991,14 @@ class _Operands:
         q = name or ""
         owner, _, member = q.partition(".")
         named = named or {}
+        if self.dialogue and owner == C.FM_GLOBAL and code == C.ELM_GLOBAL__IAPP_DUMMY:
+            return None
+        if (
+            q == "global.__iapp_dummy2"
+            and values
+            and values[0] == C.IAPPDC_TABLE_FLAG_SET
+        ):
+            return None
         if q in ("frameaction.start", "frameaction.start_real"):
             if len(values) >= 2 and type(values[1]) is str:
                 return _Effect("schedule", (values[1],))
@@ -1743,17 +2017,15 @@ class _Operands:
             ):
                 return _Effect("standalone", (value,))
         mode = _WINDOW_MODES.get(member) if owner in (C.FM_GLOBAL, C.FM_MWND) else None
-        if q in _QUIET_COMMANDS or mode == "wait":
+        if q in _QUIET_COMMANDS:
             return None
         if q in (
             "intlist.init",
             "strlist.init",
             "intlist.clear",
-            "strlist.clear",
             "intlist.resize",
             "strlist.resize",
             "intlist.sets",
-            "str.cat",
         ):
             prop = None
             if self.list_forms and member == "init" and not values:
@@ -1804,7 +2076,7 @@ class _Operands:
             and self.push(cursor) == (self.int_form, code)
             else None
         )
-        if explicit and window is None:
+        if explicit and window is None and not (self.dialogue and kind == "text"):
             return _Effect("standalone", args) if kind == "voice" else _UNKNOWN
         if kind in ("text", "name", "history_text", "history_name", "history_insert"):
             args = (args[0] if len(args) == 1 else None,)
@@ -1818,11 +2090,8 @@ class _Operands:
         )
 
 
-class _VoiceScene:
-    def __init__(self, bundle, blob, root):
-        self.path = _bundle_relpath(bundle, root)
-        self.name = bundle["scene_name"]
-        self.number = bundle["scene_no"]
+class _ScriptScene:
+    def __init__(self, bundle, blob, root, *, dialogue=False):
         self.z_labels = bundle["z_label_list"]
         self.commands = dict(bundle["meta"]["cmd_label_list"])
         command_names = bundle["meta"]["scn_cmd_names"]
@@ -1835,7 +2104,7 @@ class _VoiceScene:
             if name and name.isascii()
         }
         self.ranges = bundle["command_ranges"]
-        reader = _Operands(bundle, blob)
+        reader = _Operands(bundle, blob, dialogue=dialogue)
         ops, offsets = reader.ops, reader.offsets
         labels = bundle["label_list"]
         gosubs = set()
@@ -1892,12 +2161,38 @@ class _VoiceScene:
                     stop if later < 0 else offsets[later],
                 )
         self.events = []
-        self.ref_sites = []
-        self.after_close = set()
-        self.layout_sites = set()
         self.object_writes = set()
         self.local_writes = {}
-        self.toggles = set()
+        if dialogue:
+            self.non_command_entries = set(self.z_labels) | gosubs | {0}
+            self.bytecode = reader.data, ops, offsets
+            self.dialogue_sites = {}
+            self.name_keys = {
+                values[0]
+                for _, qualified, code, _, values, named in reader.calls.values()
+                if qualified == _NAME_ALIAS
+                and code == C.ELM_GLOBAL_NAMAE
+                and not named
+                and len(values) == 1
+                and type(values[0]) is str
+                and values[0]
+            }
+            self.reference_calls = set()
+            self.farcall_forms = {}
+            self.object_creates = []
+            self.message_timing = []
+            self.external_writes = set()
+        else:
+            self.path = _bundle_relpath(bundle, root)
+            self.name = bundle["scene_name"]
+            self.number = bundle["scene_no"]
+            self.ref_sites = []
+            self.after_close = set()
+            self.caption_starts = set()
+            self.waited_voices = set()
+            self.layout_sites = set()
+            self.toggles = set()
+            self.ignore_states = None
         branches = []
         history_texts = []
         preceding_close = False
@@ -1913,18 +2208,85 @@ class _VoiceScene:
                 if command is None:
                     preceding_close = False
                     continue
+                if dialogue and command[1] in (
+                    "object.create",
+                    "script.set_auto_mode_moji_cnt",
+                ):
+                    args, start = reader.arguments(i, floor, command[4])
+                    if start is not None and args:
+                        sites = (
+                            self.object_creates
+                            if command[1] == "object.create"
+                            else self.message_timing
+                        )
+                        sites.append((pc, args[0]))
                 effect = reader.command(i, floor, command)
-                if command[1] == "mwnd.set_waku":
-                    self.layout_sites.add(len(self.events))
-                if preceding_close and effect is not None:
-                    self.after_close.add(len(self.events))
-                preceding_close = (
-                    effect is not None
-                    and effect.kind == "hide"
-                    and not (command[1] or "").endswith(".end_close")
-                )
+                if not dialogue:
+                    if (
+                        command[1] == "global.__iapp_dummy"
+                        and command[2] == C.ELM_GLOBAL__IAPP_DUMMY
+                        and tuple(command[4][:2])
+                        == (C.IAPPDC_TEXT_DUMMY, C.IAPPDC_TEXT_DUMMY_CODE_NORMAL)
+                    ):
+                        self.caption_starts.add(len(self.events))
+                    elif (
+                        self.caption_starts
+                        and command[1] in _PLAYBACK_WAITS
+                        and self.events[-1].effect.kind == "voice"
+                        and (
+                            not command[4]
+                            or type(command[4][0]) is int
+                            and command[4][0] > 0
+                        )
+                    ):
+                        self.waited_voices.add(len(self.events) - 1)
+                    if command[1] == "mwnd.set_waku":
+                        self.layout_sites.add(len(self.events))
+                    if preceding_close and effect is not None:
+                        self.after_close.add(len(self.events))
+                    preceding_close = (
+                        effect is not None
+                        and effect.kind == "hide"
+                        and not (command[1] or "").endswith(".end_close")
+                    )
                 if effect is None:
                     continue
+                if dialogue and effect.kind in _CALL_EFFECTS:
+                    count = I32_STRUCT.unpack_from(reader.data, pc + 5)[0]
+                    forms = tuple(
+                        form
+                        for (form,) in I32_STRUCT.iter_unpack(
+                            reader.data[pc + 9 : pc + 9 + 4 * count]
+                        )
+                    )
+                    if reader.int_ref in forms or reader.str_ref in forms:
+                        self.reference_calls.add(len(self.events))
+                    if (
+                        effect.kind == "farcall"
+                        and not command[5]
+                        and len(effect.args) == count
+                        and all(
+                            form in (reader.int_form, reader.str_form) for form in forms
+                        )
+                    ):
+                        self.farcall_forms[pc] = forms[::-1]
+                if (
+                    dialogue
+                    and effect == _Effect("assign", (None, None))
+                    and (command[1] or "").startswith(("intlist.", "strlist."))
+                ):
+                    start = ops.rfind(bytes((C.CD_NL,)), floor, i)
+                    if (
+                        start >= floor
+                        and start + 2 < i
+                        and ops[start + 1] == C.CD_ELM_POINT
+                        and reader.pushed_int(start + 2) == C.ELM_GLOBAL_EXCALL
+                    ):
+                        self.external_writes.add(len(self.events))
+                if dialogue and command[1] in ("global.print", "mwnd.print"):
+                    self.dialogue_sites[pc] = len(self.events)
+                    if effect is _UNKNOWN:
+                        effect = _Effect("text", (None,))
             elif op in _FLOW:
                 condition = None
                 if op != C.CD_GOTO:
@@ -1943,6 +2305,8 @@ class _VoiceScene:
             elif op in (C.CD_TEXT, C.CD_NAME):
                 text, _ = reader.scalar(i - 1, floor, reader.str_form)
                 effect = _Effect("text" if op == C.CD_TEXT else "name", (text,))
+                if dialogue and op == C.CD_TEXT:
+                    self.dialogue_sites[pc] = len(self.events)
             elif op in (C.CD_GOSUB, C.CD_GOSUBSTR):
                 lid, count = I32_PAIR_STRUCT.unpack_from(reader.data, pc + 1)
                 args, _ = reader.arguments(i, floor, [None] * min(count, 64))
@@ -1965,9 +2329,13 @@ class _VoiceScene:
                         and reader.emote_chara_assignment(start, floor)
                     ):
                         continue
-                    effect = _Effect("assign", (ref, value))
                     path = reader.assignment_paths.get(pc)
+                    if dialogue and ref is None and path is not None:
+                        ref = reader.traced_assignment(path, forms[1])
+                    effect = _Effect("assign", (ref, value))
                     if path is not None:
+                        if dialogue and path[0] == C.ELM_GLOBAL_EXCALL:
+                            self.external_writes.add(len(self.events))
                         if (
                             len(path) == 2
                             and path[0] == C.ELM_GLOBAL_CUR_CALL
@@ -1977,14 +2345,14 @@ class _VoiceScene:
                             if owner == C.ELM_OWNER_CALL_PROP:
                                 self.local_writes[len(self.events)] = slot
                         elif (
-                            len(path) >= 5
+                            (len(path) == 5 or dialogue and len(path) > 5)
                             and path[0] in _STAGE_RECEIVERS
                             and path[1] == C.ELM_STAGE_OBJECT
                             and path[2] == C.ELM_ARRAY
                         ):
                             self.object_writes.add(len(self.events))
                             if (
-                                len(path) == 5
+                                not dialogue
                                 and forms[0] == reader.int_ref
                                 and path[4] in _LAYOUT_PROPERTIES
                             ):
@@ -2006,10 +2374,11 @@ class _VoiceScene:
                 effect = _UNKNOWN
             if effect.kind == "history_text":
                 history_texts.append(len(self.events))
-            elif effect.kind in _REFERENCE_EFFECTS:
-                self.ref_sites.append(len(self.events))
-            elif effect.kind in ("ignore_r", "history_mode"):
-                self.toggles.add(effect)
+            elif not dialogue:
+                if effect.kind in _REFERENCE_EFFECTS:
+                    self.ref_sites.append(len(self.events))
+                elif effect.kind in ("ignore_r", "history_mode"):
+                    self.toggles.add(effect)
             self.events.append(
                 _Instruction(pc, None if line == KOE_NO_LINE else line, effect)
             )
@@ -2030,7 +2399,6 @@ class _VoiceScene:
                     self.record_points[command_starts[end - 1]].append(i)
         self.entries = frozenset(self.index(pc) for pc in starts)
         self.predecessors = [[] for _ in self.events]
-        self.ignore_states = None
         self.reachable = set()
         pending = list(self.entries)
         count = len(self.events)
@@ -2050,6 +2418,8 @@ class _VoiceScene:
                 if i + 1 < count:
                     self.predecessors[i + 1].append(i)
                 i += 1
+        if dialogue:
+            return
         self.fact_points = list(range(len(self.events)))
         for i, previous in enumerate(self.predecessors):
             if i not in self.entries and len(previous) == 1:
@@ -2145,9 +2515,22 @@ class _VoiceScene:
         message = self.previous_message(i - 2)
         return message[0] if message is not None else ""
 
-    def previous_message(self, i):
+    def mobile_caption(self, i):
+        if (
+            i < 2
+            or i not in self.waited_voices
+            or not self.starts_message(i)
+            or i - 1 in self.entries
+            or self.predecessors[i - 1] != [i - 2]
+            or self.events[i - 2].effect != _Effect("r")
+        ):
+            return None
+        return self.previous_message(i - 2, caption=True)
+
+    def previous_message(self, i, *, caption=False):
         window = self.events[i].effect.window
         pieces = []
+        name = None
         while i not in self.entries and self.predecessors[i] == [i - 1]:
             i -= 1
             effect = self.events[i].effect
@@ -2155,15 +2538,20 @@ class _VoiceScene:
                 break
             if effect.kind == "open":
                 continue
+            if caption and i in self.caption_starts:
+                body = _body_text(tuple(reversed(pieces)))
+                return (name or "", body) if body else None
+            if name is not None:
+                break
             if effect.kind == "newline":
                 pieces.append(None)
             elif effect.kind == "text" and type(effect.args[0]) is str:
                 pieces.append(effect.args[0])
             elif effect.kind == "name" and type(effect.args[0]) is str and pieces:
-                body = _body_text(tuple(reversed(pieces)))
-                if body:
-                    return effect.args[0], body
-                break
+                name = effect.args[0]
+                if not caption:
+                    body = _body_text(tuple(reversed(pieces)))
+                    return (name, body) if body else None
             else:
                 break
         return None
@@ -2446,16 +2834,185 @@ class _IncomingPaths:
         return arrivals
 
 
-class _VoiceProgram:
-    def __init__(self, scenes, context):
+def _dialogue_storage(ref):
+    if isinstance(ref, _SceneProperty):
+        return (_SceneProperty, ref.scene, ref.index)
+    if isinstance(ref, _Flag):
+        return (_Flag, ref.bank)
+    return ref
+
+
+def _dialogue_dependencies(events, positions):
+    reads = set()
+    writes = defaultdict(set)
+    for ins in events:
+        kind, args = ins.effect.kind, ins.effect.args
+        if kind in _CALL_EFFECTS or kind == "unknown":
+            return None
+        if kind == "branch" or ins.pc in positions:
+            reads.update(map(_dialogue_storage, _references(args[-1])))
+        elif kind == "assign" and args[0] is not None:
+            target, value = args
+            dependencies = _references(value)
+            if isinstance(target, _SceneProperty):
+                dependencies = dependencies | _references(target.subscript)
+            elif isinstance(target, _Flag):
+                dependencies = dependencies | _references(target.index)
+            writes[_dialogue_storage(target)].update(
+                map(_dialogue_storage, dependencies)
+            )
+    pending = list(reads)
+    while pending:
+        for dependency in writes.get(pending.pop(), ()):
+            if dependency not in reads:
+                reads.add(dependency)
+                pending.append(dependency)
+    return reads
+
+
+def _contains_text(value, ref):
+    return value == ref or (
+        isinstance(value, _Operation)
+        and value.opcode == C.OP_PLUS
+        and any(_contains_text(item, ref) for item in value.operands)
+    )
+
+
+def _history_fields(scene, first, stop, fields, *, arrivals=None):
+    if not first <= stop <= first + 128:
+        return None
+    if arrivals is not None and first not in arrivals:
+        return False
+    skipped = False
+    entries = {first: fields}
+    for i in range(first, stop):
+        fields = entries.pop(i, None)
+        if fields is None:
+            continue
+        effect = scene.events[i].effect
+        if i in scene.external_writes:
+            fields = {
+                ref: value
+                for ref, value in fields.items()
+                if isinstance(ref, _CallArgument)
+            }
+        elif effect.kind == "assign" and i not in scene.object_writes:
+            target, value = effect.args
+            fields = _assign_dialogue_value(fields, target, _evaluate(value, fields))
+        elif (
+            effect.kind in _SCRIPT_CALLS
+            and arrivals is None
+            and i not in scene.reference_calls
+        ):
+            fields = {
+                ref: value
+                for ref, value in fields.items()
+                if isinstance(ref, _CallArgument)
+            }
+        elif effect.kind == "unknown" and arrivals is None:
+            fields = {}
+        elif effect.kind not in _DIALOGUE_PRESENTATION and effect.kind not in (
+            "branch",
+            "assign",
+        ):
+            return None
+        for dest in scene.successors(i, fields):
+            if arrivals is not None and dest not in arrivals:
+                skipped = True
+                continue
+            if not i < dest <= stop:
+                return None
+            previous = entries.get(dest)
+            entries[dest] = (
+                fields.copy()
+                if previous is None
+                else {
+                    ref: value
+                    for ref, value in previous.items()
+                    if fields.get(ref) == value
+                }
+            )
+    if skipped:
+        return None if stop in entries else False
+    return entries.get(stop)
+
+
+def _assign_dialogue_value(fields, target, value):
+    if target is None:
+        return {}
+    ref = _concrete_ref(target, fields)
+    if ref is None or isinstance(ref, _SceneProperty) and ref.subscript is None:
+        fields = dict(_discard_facts(tuple(fields.items()), {target}))
+    if ref is not None:
+        if type(value) in _PROJECTED_SCALARS:
+            fields[ref] = value
+        else:
+            fields.pop(ref, None)
+    return fields
+
+
+class _DialogueScenes(OrderedDict):
+    def __init__(self, context, read_scene):
+        super().__init__()
+        self.context = context
+        self.read_scene = read_scene
+
+    def __getitem__(self, number):
+        scene = super().__getitem__(number)
+        self.move_to_end(number)
+        return scene
+
+    def __missing__(self, number):
+        blob = self.read_scene(number)
+        scene = None
+        if blob:
+            name = self.context["scene_names"][number]
+            bundle = dat.dat_disassembly_bundle(
+                blob,
+                name + ".dat",
+                pack_context=self.context,
+                scene_no=number,
+                scene_name=name,
+                emit_text=False,
+                trace_profile="koe",
+                koe_filter=(
+                    _HISTORY_FILTER
+                    if all(marker in blob for marker in self.history_markers)
+                    else _DIALOGUE_FILTER[0],
+                    _DIALOGUE_FILTER[1],
+                    (
+                        *_DIALOGUE_FILTER[2],
+                        *_operand_tables(C.CONST_PROFILE)[0],
+                        C.ELM_GLOBAL_S,
+                        C.ELM_GLOBAL_M,
+                        C.ELM_GLOBAL_EXCALL,
+                    ),
+                ),
+            )
+            if bundle and bundle["complete"]:
+                scene = _ScriptScene(bundle, blob, "", dialogue=True)
+        self[number] = scene
+        if len(self) > 32:
+            self.popitem(last=False)
+        return scene
+
+
+class _ScriptProgram:
+    def __init__(self, scenes, context, *, word_analysis=False):
         self.scenes = scenes
+        self.word_analysis = word_analysis
         by_name = defaultdict(list)
         numbers = {}
-        for i, scene in enumerate(scenes):
-            name = scene.name or os.path.splitext(os.path.basename(scene.path))[0]
-            by_name[ascii_lower(name)].append(i)
-            if scene.number is not None:
-                numbers[scene.number] = i
+        if word_analysis:
+            for i, name in enumerate(context.get("scene_names", ())):
+                by_name[ascii_lower(name)].append(i)
+                numbers[i] = i
+        else:
+            for i, scene in enumerate(scenes):
+                name = scene.name or os.path.splitext(os.path.basename(scene.path))[0]
+                by_name[ascii_lower(name)].append(i)
+                if scene.number is not None:
+                    numbers[scene.number] = i
         self.names = {
             name: values[0] for name, values in by_name.items() if len(values) == 1
         }
@@ -2473,18 +3030,43 @@ class _VoiceProgram:
         self.complete_command_names = (
             len(context.get("scene_names", ())) == len(numbers) > 0
             and len(context.get("inc_command_defs", ())) == self.global_commands
-            and all(row["name"].isascii() for row in context["inc_command_defs"])
+            and all(
+                row["name"].isascii() for row in context.get("inc_command_defs", ())
+            )
         )
+        self._control_cache = {}
+        self._record_code = {}
+        self._projections = {}
+        if word_analysis:
+            self._dialogue_dependencies = {}
+            self._return_tails = {}
+            self.forwarded = defaultdict(set)
+            self.forwarded_slots = defaultdict(dict)
+            self.history_entries = {}
+            self.name_keys = set()
+            self._history_aliases = {}
+            int_form = C.resolve_form_code(C.FM_INT)
+
+            def signature(*elements):
+                return bytes((C.CD_ELM_POINT,)) + b"".join(
+                    bytes((C.CD_PUSH,)) + I32_PAIR_STRUCT.pack(int_form, element)
+                    for element in elements
+                )
+
+            self.name_marker = signature(C.ELM_GLOBAL_NAMAE)
+            self.history_markers = (
+                signature(C.ELM_GLOBAL_MSGBK, C.ELM_MSGBK_ADD_NAMAE),
+                signature(C.ELM_GLOBAL_SCRIPT, C.ELM_SCRIPT_SET_AUTO_MODE_MOJI_CNT),
+            )
+            scenes.history_markers = self.history_markers
+            return
         self._routine_cache = {}
         self._routine_tails = {}
-        self._control_cache = {}
         self._forward_cache = {}
         self._incoming_calls = {}
         self._input_scene = None
         self._incoming_paths = None
         self._prefix_branches = {}
-        self._record_code = {}
-        self._projections = {}
         self._name_parameters = {}
         self.record_writers = {}
         for sn, scene in enumerate(scenes):
@@ -2514,7 +3096,7 @@ class _VoiceProgram:
         self.has_ignore_r = _Effect("ignore_r", (True,)) in toggles
         self.has_history_off = _Effect("history_mode", (False,)) in toggles
 
-    def routine_targets(self, sn, effect):
+    def routine_targets(self, sn, effect, *, farcall_scenes=None):
         kind, args = effect.kind, effect.args
         if kind in ("call", "schedule"):
             if kind == "schedule":
@@ -2534,21 +3116,29 @@ class _VoiceProgram:
                 target = self.commands.get(cmd)
                 if target is None:
                     return ()
-                s, pc = target
+                s, expected = target
             else:
-                s = sn
-                pc = self.scenes[s].commands.get(cmd)
-            if pc is None:
+                s, expected = sn, None
+            scene = self.scenes[s]
+            if scene is None:
                 return ()
-            return (((s, pc, self.scenes[s].ranges.get(pc)), tuple(values)),)
+            pc = scene.commands.get(cmd) if expected is None else expected
+            if pc is None or self.word_analysis and scene.commands.get(cmd) != pc:
+                return ()
+            return (((s, pc, scene.ranges.get(pc)), tuple(values)),)
         if kind == "gosub":
             pc, *values = args
             return (((sn, pc, None), tuple(values)),)
-        if kind == "farcall" and args and type(args[0]) is str:
+        if kind in ("farcall", "farcall_ex") and args and type(args[0]) is str:
             scene = self.names.get(ascii_lower(args[0]))
             z = args[1] if len(args) > 1 else 0
-            if scene is not None:
-                labels = self.scenes[scene].z_labels
+            if scene is not None and (
+                farcall_scenes is None or scene in farcall_scenes
+            ):
+                target = self.scenes[scene]
+                if target is None:
+                    return ()
+                labels = target.z_labels
                 if type(z) is int:
                     if 0 <= z < len(labels):
                         return (((scene, labels[z], None), args[2:]),)
@@ -2557,6 +3147,632 @@ class _VoiceProgram:
                         ((scene, pc, None), args[2:]) for pc in dict.fromkeys(labels)
                     )
         return ()
+
+    def dialogue_values(self, sn, positions=(), *, call_sites=()):
+        scene = self.scenes[sn]
+        if scene is None:
+            return {}
+        outputs = {
+            scene.dialogue_sites[pc]: pc
+            for pc in positions
+            if pc in scene.dialogue_sites
+            and scene.events[scene.dialogue_sites[pc]].effect.args[0] is not None
+        }
+        if not outputs and not call_sites:
+            return {}
+        printed_results = {
+            arg
+            for i in outputs
+            if isinstance(arg := scene.events[i].effect.args[0], _CallResult)
+        }
+        inputs = {i: {} for i in scene.entries}
+        pending = deque(sorted(inputs))
+        queued = set(inputs)
+        texts = {}
+        steps = 4 * len(scene.events)
+        while pending:
+            i = pending.popleft()
+            queued.remove(i)
+            fields = inputs[i].copy()
+            while i < len(scene.events):
+                steps -= 1
+                if steps < 0:
+                    return {}
+                ins = scene.events[i]
+                kind, args = ins.effect.kind, ins.effect.args
+                if i in call_sites:
+                    bound = tuple(_evaluate(arg, fields) for arg in args)
+                    previous = texts.get(ins.pc, bound)
+                    texts[ins.pc] = tuple(
+                        value if value == old else None
+                        for value, old in zip(bound, previous)
+                    )
+                if i in outputs:
+                    value = (
+                        fields.get((args[0],)) if args[0] in printed_results else None
+                    )
+                    if value is None:
+                        value = _evaluate(args[0], fields)
+                    pc = outputs[i]
+                    text = str(value) if type(value) in (int, str) else None
+                    texts[pc] = text if texts.get(pc, text) == text else None
+                elif kind == "assign":
+                    if i not in scene.object_writes:
+                        fields = _assign_dialogue_value(
+                            fields, args[0], _evaluate(args[1], fields)
+                        )
+                elif kind in _CALL_EFFECTS and (fields or ins.pc in scene.call_results):
+                    result = scene.call_results.get(ins.pc)
+                    bound = tuple(_evaluate(arg, fields) for arg in args)
+                    targets = (
+                        ()
+                        if i in scene.reference_calls
+                        else self.routine_targets(sn, _Effect(kind, bound))
+                    )
+                    control = None
+                    value = None
+                    printed = None
+                    if len(targets) == 1:
+                        ((target, params),) = targets
+                        control = self.controls(target)
+                        if (
+                            result is not None
+                            and control is not None
+                            and not control[0]
+                            and not control[2]
+                        ):
+                            value = self.project_value(target, params)
+                        if value is None and result in printed_results:
+                            callee = self.scenes[target[0]]
+                            if target[1] in callee.record_points:
+                                printed = self.project_value(
+                                    target, params, record=True, printed=True
+                                )
+                    if control is None or control[1] is None:
+                        fields.clear()
+                    elif control[1]:
+                        fields = dict(_discard_facts(tuple(fields.items()), control[1]))
+                    if result is not None:
+                        if result in printed_results:
+                            if printed is None:
+                                fields.pop((result,), None)
+                            else:
+                                fields[(result,)] = printed
+                        if type(value) in (str, int):
+                            fields[result] = value
+                        else:
+                            fields.pop(result, None)
+                elif kind == "unknown":
+                    fields.clear()
+                successors = scene.successors(i, fields)
+                if (
+                    successors == (i + 1,)
+                    and i + 1 < len(scene.events)
+                    and i + 1 not in scene.entries
+                    and scene.predecessors[i + 1] == [i]
+                ):
+                    i += 1
+                    continue
+                for j in successors:
+                    if j >= len(scene.events):
+                        continue
+                    previous = inputs.get(j)
+                    merged = (
+                        fields.copy()
+                        if previous is None
+                        else {
+                            ref: value
+                            for ref, value in previous.items()
+                            if fields.get(ref) == value
+                        }
+                    )
+                    if previous != merged:
+                        inputs[j] = merged
+                        if j not in queued:
+                            queued.add(j)
+                            pending.append(j)
+                break
+        return texts
+
+    def remember_dialogue_outputs(self, sn, positions):
+        scene = self.scenes[sn]
+        if scene is None:
+            return
+        string_form = C.resolve_form_code(C.FM_STR)
+        starts = sorted(scene.ranges)
+        for slot, pc in positions:
+            i = scene.dialogue_sites.get(pc)
+            if i is None or scene.events[i].effect.args[0] is None:
+                continue
+            pos = bisect_left(starts, pc)
+            if pos == 0:
+                continue
+            start = starts[pos - 1]
+            end = scene.ranges[start]
+            if pc < end and any(
+                p.form == string_form for p in scene.parameters.get(start, ())
+            ):
+                scope = sn, start, end
+                self.forwarded[scope].add(pc)
+                self.forwarded_slots[scope][pc] = slot
+
+    def direct_dialogue_scopes(self):
+        forms = C.resolve_form_code(C.FM_INT), C.resolve_form_code(C.FM_STR)
+        for scope in self.forwarded_slots:
+            sn, start, end = scope
+            scene = self.scenes[sn]
+            first, last = scene.index(start), scene.index(end)
+            if (
+                start in scene.commands.values()
+                and all(p.form in forms for p in scene.parameters[start])
+                and not any(start <= pc < end for pc in scene.non_command_entries)
+                and not any(start < pc < end for pc in scene.ranges)
+                and all(
+                    first <= pred < last
+                    for i in range(first, last)
+                    for pred in scene.predecessors[i]
+                )
+            ):
+                yield (
+                    scope,
+                    all(
+                        pred < i
+                        for i in range(first, last)
+                        for pred in scene.predecessors[i]
+                    ),
+                )
+
+    def forwards_empty_dialogue(self, scope, args, collect):
+        sn, start, end = scope
+        scene = self.scenes[sn]
+        parameters = scene.parameters.get(start, ())
+        if len(parameters) != len(args) or not collect <= scene.dialogue_sites.keys():
+            return False
+        empty = {p for p, value in zip(parameters, args) if value == ""}
+        used = {scene.events[scene.dialogue_sites[pc]].effect.args[0] for pc in collect}
+        if not used <= empty:
+            return False
+        codes = {C.create_elm_code(C.ELM_OWNER_CALL_PROP, 0, p.slot) for p in used}
+        data, ops, offsets = scene.bytecode
+        first, last = bisect_left(offsets, start), bisect_left(offsets, end)
+        int_form = C.resolve_form_code(C.FM_INT)
+        push = bytes((C.CD_PUSH,))
+        i = first
+        while (i := ops.find(push, i, last)) >= 0:
+            if i + 1 == last or ops[i + 1] != C.CD_PROPERTY:
+                form, code = I32_PAIR_STRUCT.unpack_from(data, offsets[i] + 1)
+                if form == int_form and code in codes:
+                    return False
+            i += 1
+        return True
+
+    def note_dialogue_commands(self, sn, blob):
+        names = self.name_marker in blob
+        history = all(marker in blob for marker in self.history_markers)
+        if not (names or history):
+            return
+        scene = self.scenes[sn]
+        if scene is None:
+            return
+        if names:
+            self.name_keys.update(scene.name_keys)
+        if not history or not scene.object_creates or not scene.message_timing:
+            return
+        labels = sorted((set(scene.z_labels) - {0}) | scene.ranges.keys())
+        candidates = []
+        timed_renderers = set()
+        for start, end in zip(labels, (*labels[1:], scene.pcs[-1] + 1)):
+            first, stop = scene.index(start), scene.index(end)
+            if stop - first > 256 or any(
+                start <= pc < end for pc in scene.dialogue_sites
+            ):
+                continue
+            pairs = [
+                (i, scene.events[i].effect.args[0])
+                for i in range(first + 1, stop)
+                if scene.events[i].effect.kind == "history_text"
+                and scene.events[i - 1].effect.kind == "history_name"
+                and scene.predecessors[i] == [i - 1]
+            ]
+            if len(pairs) != 1:
+                continue
+            ((record, body),) = pairs
+            speaker = scene.events[record - 1].effect.args[0]
+            if not isinstance(body, _SceneProperty):
+                continue
+            witness = self.history_renderer(sn, record, end, body)
+            if witness is None:
+                continue
+            render_arg, renderer, timed = witness
+            parsers = [
+                (i, call)
+                for i in range(first, record)
+                for call in (scene.events[i].effect,)
+                if call.kind == "call"
+                and len(call.args) == 2
+                and isinstance(call.args[1], _CallArgument)
+                and call.args[1].form == C.resolve_form_code(C.FM_STR)
+            ]
+            if len(parsers) != 1 or not any(
+                scene.events[i].effect.kind == "history_next"
+                for i in range(first, record)
+            ):
+                continue
+            ((parser, call),) = parsers
+            targets = self.routine_targets(sn, call)
+            if len(targets) != 1:
+                continue
+            ((scope, (argument,)),) = targets
+            control = self.controls(scope)
+            if (
+                control is None
+                or control[0]
+                or control[2]
+                or control[1] is None
+                or not {body, render_arg} <= control[1]
+            ):
+                continue
+            bindings = {body, render_arg}
+            bindings.update(
+                ref
+                for ref in _references(speaker)
+                if isinstance(ref, (_SceneProperty, _Flag))
+            )
+            for i in range(parser + 1, record + 1):
+                effect = scene.events[i].effect
+                if effect.kind in ("assign", "branch"):
+                    bindings.update(
+                        ref
+                        for ref in _references(effect.args[-1])
+                        if isinstance(ref, (_SceneProperty, _Flag))
+                    )
+            anchor = record + 1
+            following = scene.events[anchor].effect
+            if following.kind == "branch" and following.args[1] is None:
+                anchor = following.args[0]
+            if not record < anchor < stop:
+                continue
+            identity = scope, renderer, body, render_arg
+            if timed:
+                timed_renderers.add(identity)
+            arrivals = {anchor}
+            pending = [anchor]
+            while pending:
+                for origin in scene.predecessors[pending.pop()]:
+                    if parser < origin < anchor and origin not in arrivals:
+                        arrivals.add(origin)
+                        pending.append(origin)
+            definition = _HistoryEntry(
+                first,
+                parser,
+                anchor,
+                scope,
+                argument,
+                body,
+                speaker,
+                render_arg,
+                tuple(bindings),
+                arrivals,
+            )
+            candidates.append((start, identity, definition))
+        for start, identity, definition in candidates:
+            if identity in timed_renderers:
+                self.history_entries.setdefault(sn, {})[start] = definition
+
+    def history_renderer(self, sn, record, end, body):
+        scene = self.scenes[sn]
+        first = scene.events[record].pc
+        limits = [
+            (pc, operand)
+            for pc, operand in scene.message_timing
+            if first < pc < end and isinstance(operand, _CallArgument)
+        ]
+        timing = end
+        cutoff = scene.index(end)
+        timed = False
+        if len(limits) == 1:
+            ((clock, count),) = limits
+            last = scene.index(clock)
+            reads = [
+                (j, ins.effect.args[1])
+                for j in range(record + 1, last)
+                for ins in (scene.events[j],)
+                if ins.effect.kind == "assign" and ins.effect.args[0] == count
+            ]
+            if (
+                reads
+                and reads[0][1] == _Operation("str.cnt", (body,))
+                and all(
+                    scene.predecessors[j] == [j - 1] and j not in scene.entries
+                    for j in range(reads[0][0] + 1, last)
+                )
+                and all(
+                    isinstance(value, _Operation)
+                    and value.opcode == "math.limit"
+                    and value.operands[1] == count
+                    for _, value in reads[1:]
+                )
+            ):
+                cutoff, timing, timed = reads[0][0], clock, True
+        for i in range(record + 1, cutoff):
+            ins = scene.events[i]
+            call = ins.effect
+            result = scene.call_results.get(ins.pc)
+            if call.kind != "call" or result is None or i + 1 >= len(scene.events):
+                continue
+            write = scene.events[i + 1].effect
+            if write.kind != "assign" or write.args[1] != result:
+                continue
+            buffer = write.args[0]
+            args = [
+                arg
+                for arg in call.args[1:]
+                if isinstance(arg, _SceneProperty) and arg.form == result.form
+            ]
+            targets = self.routine_targets(sn, call)
+            if (
+                not isinstance(buffer, (_Flag, _SceneProperty))
+                or len(args) != 1
+                or len(targets) != 1
+            ):
+                continue
+            ((renderer, _),) = targets
+            control = self.controls(renderer)
+            if control is None or control[0] or control[2]:
+                continue
+            for pc, operand in scene.object_creates:
+                if not ins.pc < pc < timing or buffer not in _references(operand):
+                    continue
+                stored = ((buffer, True),)
+                for j in range(i + 2, scene.index(pc)):
+                    effect = scene.events[j].effect
+                    if effect.kind == "assign":
+                        target, value = effect.args
+                        if target is None:
+                            if (
+                                j not in scene.object_writes
+                                and j not in scene.external_writes
+                            ):
+                                break
+                        elif target == buffer:
+                            if not _contains_text(value, buffer):
+                                break
+                        elif not _discard_facts(stored, {target}):
+                            break
+                    elif effect.kind in _SCRIPT_CALLS:
+                        calls = self.routine_targets(sn, effect)
+                        if len(calls) != 1:
+                            break
+                        ((target, _),) = calls
+                        control = self.controls(target)
+                        if (
+                            control is None
+                            or control[2]
+                            or not _discard_facts(stored, control[1])
+                        ):
+                            break
+                    elif effect.kind == "unknown":
+                        break
+                else:
+                    return args[0], renderer, timed
+        return None
+
+    def project_history(self, sn, definition, forms, args):
+        scene = self.scenes[sn]
+        slots = defaultdict(int)
+        fields = {}
+        for form, value in zip(forms, args):
+            if type(value) in (int, str):
+                fields[_CallArgument(form, slots[form])] = value
+            slots[form] += 1
+        prefix = _history_fields(scene, definition.entry, definition.parser, fields)
+        if (
+            prefix is None
+            or type(text := prefix.get(definition.argument)) is not str
+            or not text
+        ):
+            return None
+        known = tuple(
+            (ref, value)
+            for ref, value in prefix.items()
+            if isinstance(ref, (_SceneProperty, _Flag))
+        )
+        captured = self.history_capture(scene, definition, text, prefix, known)
+        if captured is False:
+            return ""
+        if captured is not None and type(captured.get(definition.render_arg)) is str:
+            if not captured[definition.render_arg]:
+                return ""
+            body = captured.get(definition.body)
+            if type(body) is str:
+                return body
+
+        aliases = frozenset(
+            alias
+            for alias in self.history_aliases(definition.scope)
+            if alias.name and alias.name in text
+        )
+        if not aliases:
+            return None
+        for single_unit_names in (False, True):
+            bound = (
+                *known,
+                *(
+                    (alias, _NameTemplate((alias,), single_unit_names))
+                    for alias in aliases
+                ),
+            )
+            captured = self.history_capture(scene, definition, text, prefix, bound)
+            if captured is False and not single_unit_names:
+                return ""
+            if not captured:
+                continue
+            speaker = _template_names(_evaluate(definition.speaker, captured))
+            body = captured.get(definition.body)
+            rendered = captured.get(definition.render_arg)
+            if isinstance(body, _NameTemplate):
+                names = _template_names(body)
+                if names == _template_names(rendered) and aliases.issubset(
+                    (*speaker, *names)
+                ):
+                    return body
+            elif (
+                not single_unit_names
+                and type(body) is str
+                and type(rendered) is str
+                and rendered
+                and aliases.issubset(speaker)
+            ):
+                return body
+        return None
+
+    def history_aliases(self, scope):
+        if scope not in self._history_aliases:
+            sn, first, last = scope
+            if last is None:
+                return ()
+            scene = self.scenes[sn]
+            pending = [
+                ins.effect.args[-1]
+                for ins in scene.events[scene.index(first) : scene.index(last)]
+                if ins.effect.kind in ("assign", "branch", "return") and ins.effect.args
+            ]
+            aliases = set()
+            while pending:
+                item = pending.pop()
+                if isinstance(item, _NameAlias):
+                    aliases.add(item)
+                elif isinstance(item, _Operation):
+                    pending.extend(item.operands)
+            self._history_aliases[scope] = aliases
+        return self._history_aliases[scope]
+
+    def history_capture(self, scene, definition, text, prefix, known):
+        values = self.project_fields(
+            definition.scope, (text,), known=known, stores=definition.bindings
+        )
+        if values is None:
+            return None
+        fields = {
+            ref: value
+            for ref, value in prefix.items()
+            if isinstance(ref, _CallArgument)
+        }
+        fields.update(
+            (ref, value)
+            for ref, value in zip(definition.bindings, values)
+            if value is not None
+        )
+        return _history_fields(
+            scene,
+            definition.parser + 1,
+            definition.anchor,
+            fields,
+            arrivals=definition.arrivals,
+        )
+
+    def note_forwarded_calls(self, sn, commands):
+        scene = self.scenes[sn]
+        if scene is None or not scene.parameters:
+            return set()
+        scopes = set()
+        starts = sorted(scene.ranges)
+        for i in scene.reachable - scene.reference_calls:
+            ins = scene.events[i]
+            effect = ins.effect
+            if (
+                effect.kind != "call"
+                or effect.args[0] not in commands
+                or not any(
+                    _references(arg) or _uses_call_result(arg)
+                    for arg in effect.args[1:]
+                )
+            ):
+                continue
+            pos = bisect_right(starts, ins.pc)
+            if not pos:
+                continue
+            start = starts[pos - 1]
+            end = scene.ranges[start]
+            if ins.pc < end and scene.parameters.get(start):
+                scope = (sn, start, end)
+                if scope not in self.forwarded:
+                    scopes.add(scope)
+                self.forwarded[scope].add(ins.pc)
+        return scopes
+
+    def forwarded_dialogues(self, sn, commands, completed):
+        scene = self.scenes[sn]
+        if scene is None:
+            return
+        calls = []
+        variable_sites = set()
+        for i in sorted(scene.reachable):
+            ins = scene.events[i]
+            effect = ins.effect
+            if i in scene.reference_calls:
+                continue
+            if effect.kind == "farcall" and self.history_entries:
+                targets = self.routine_targets(
+                    sn, effect, farcall_scenes=self.history_entries
+                )
+                if len(targets) == 1:
+                    ((scope, args),) = targets
+                    definition = self.history_entries[scope[0]].get(scope[1])
+                    if definition:
+                        forms = scene.farcall_forms.get(ins.pc)
+                        text = (
+                            self.project_history(scope[0], definition, forms[2:], args)
+                            if forms and len(forms) == len(args) + 2
+                            else None
+                        )
+                        if isinstance(text, _NameTemplate):
+                            yield " ".join(
+                                part for part in text.parts if type(part) is str
+                            )
+                            yield None
+                        else:
+                            yield text
+                continue
+            if effect.kind == "call" and effect.args[0] in commands:
+                calls.append(ins)
+                if any(
+                    _references(arg) or _uses_call_result(arg)
+                    for arg in effect.args[1:]
+                ):
+                    variable_sites.add(i)
+        bound = (
+            self.dialogue_values(sn, call_sites=variable_sites)
+            if variable_sites
+            else {}
+        )
+        for ins in calls:
+            values = bound.get(ins.pc)
+            if values is None:
+                values = tuple(map(_evaluate, ins.effect.args))
+            if not any(type(arg) is str for arg in values[1:]):
+                continue
+            for scope, args in self.routine_targets(sn, _Effect("call", values)):
+                collect = frozenset(self.forwarded.get(scope, ()))
+                if not collect:
+                    continue
+                texts = self.project_value(scope, args, collect=collect)
+                if texts is None:
+                    if (
+                        scope not in completed
+                        or "" not in args
+                        or not self.forwards_empty_dialogue(scope, args, collect)
+                    ):
+                        continue
+                elif texts:
+                    unknown = tuple(None if type(arg) is str else arg for arg in args)
+                    independent = self.project_value(scope, unknown, collect=collect)
+                    if independent:
+                        yield from (Counter(texts) - Counter(independent)).elements()
+                        continue
+                    yield from texts
+                if scope in completed:
+                    completed[scope] += 1
 
     def missing_schedule(self, sn, effect):
         if (
@@ -2629,7 +3845,6 @@ class _VoiceProgram:
                     "r",
                     "close",
                     "hide",
-                    "window",
                     "optional_close",
                     "stage_copy",
                 ):
@@ -2686,6 +3901,8 @@ class _VoiceProgram:
         result = None
         for scope, args in targets:
             control = self.controls(scope)
+            if effect.kind == "farcall_ex" and control is None:
+                return None
             if effect.kind == "schedule":
                 if control is None or control[0] or control[2]:
                     return None
@@ -3039,6 +4256,45 @@ class _VoiceProgram:
             pending.extend(successors)
         return stop, parser, argument, speaker, body, prints_to_window
 
+    def dialogue_return_tail(self, sn, pc, end):
+        scope = (sn, pc, end)
+        if scope in self._return_tails:
+            return self._return_tails[scope]
+        scene = self.scenes[sn]
+        control = self.controls(scope, empty_message=True)
+        result = None
+        if control is not None and not control[2]:
+            pending = [scene.index(pc)]
+            visited = set()
+            formulas = set()
+            writes = set()
+            while pending:
+                i = pending.pop()
+                if i in visited:
+                    continue
+                if i in scene.reference_calls:
+                    break
+                visited.add(i)
+                effect = scene.events[i].effect
+                if effect.kind == "return":
+                    formulas.add(effect.args[0] if effect.args else None)
+                elif effect.kind == "assign":
+                    if i in scene.local_writes:
+                        writes.add(scene.local_writes[i])
+                    elif isinstance(effect.args[0], _Parameter):
+                        writes.add(effect.args[0].slot)
+                pending.extend(scene.successors(i))
+            else:
+                if formulas and all(
+                    type(value) is str
+                    or isinstance(value, _Parameter)
+                    and value.slot not in writes
+                    for value in formulas
+                ):
+                    result = tuple(formulas)
+        self._return_tails[scope] = result
+        return result
+
     def project_fields(
         self,
         scope,
@@ -3046,8 +4302,10 @@ class _VoiceProgram:
         *,
         known=(),
         capture=(),
+        stores=(),
         record=False,
         printed=False,
+        collect=(),
         active=(),
     ):
         sn, pc, end = scope
@@ -3070,25 +4328,54 @@ class _VoiceProgram:
                 for effect in (scene.events[i].effect,)
             )
         code = self._record_code[scope]
-        defaults, declaration = scene.projection_defaults.get(pc, ((), end))
+        live = output_flow = None
+        if collect:
+            key = scope, collect
+            if key not in self._dialogue_dependencies:
+                output_flow = {scene.index(point) for point in collect}
+                previous = list(output_flow)
+                while previous:
+                    for j in scene.predecessors[previous.pop()]:
+                        if first <= j < last and j not in output_flow:
+                            previous.append(j)
+                            output_flow.add(j)
+                live = _dialogue_dependencies(
+                    (scene.events[i] for i in sorted(output_flow)), collect
+                )
+                self._dialogue_dependencies[key] = live, output_flow
+            else:
+                live, output_flow = self._dialogue_dependencies[key]
         fields = dict(known)
         if not capture:
+            defaults, declaration = scene.projection_defaults.get(pc, ((), end))
             fields.update(defaults)
             last = min(last, scene.index(declaration))
         fields.update(zip(parameters, args))
-        pending = [(first, fields, True, None, None)]
+        strict_record = self.word_analysis and record and printed
+        pending = [(first, fields, True, None, None, () if collect else None)]
         merged = set()
-        steps = min(16384, 512 + 32 * sum(len(v) for v in args if type(v) is str))
+        record_forms = 0
+        step_scale = (
+            256
+            if any(type(value) is _NameTemplate for value in fields.values())
+            else 32
+        )
+        steps = min(
+            16384, 512 + step_scale * sum(len(v) for v in args if type(v) is str)
+        )
         answers = set()
         allowed = {"hide", "clear", "set_window", "stage_copy"} if record else ()
         scalar_forms = C.resolve_form_code(C.FM_INT), C.resolve_form_code(C.FM_STR)
         while pending:
-            i, fields, forward, name, history_name = pending.pop()
+            i, fields, forward, name, history_name, body = pending.pop()
             while first <= i < last and steps:
+                if collect and i not in output_flow:
+                    answers.add(body)
+                    break
                 steps -= 1
                 previous = scene.predecessors[i]
-                if forward and len(previous) > 1:
-                    state = (i, frozenset(fields.items()), name, history_name)
+                if (forward or live is not None) and len(previous) > 1:
+                    state = (i, frozenset(fields.items()), name, history_name, body)
                     if state in merged:
                         break
                     merged.add(state)
@@ -3097,7 +4384,11 @@ class _VoiceProgram:
                 kind, values = effect.kind, effect.args
                 formula = code[i - first]
                 if kind == "return":
-                    if capture:
+                    if collect:
+                        answers.add(body)
+                    elif stores:
+                        answers.add(tuple(fields.get(ref) for ref in stores))
+                    elif capture:
                         speaker, body = capture
                         text = fields.get(body)
                         if type(text) is not str or not text:
@@ -3107,6 +4398,18 @@ class _VoiceProgram:
                         value = formula(fields) if formula else None
                         if not record:
                             answers.add(value)
+                        elif strict_record:
+                            if (
+                                type(value) is not str
+                                or body is None
+                                and not value
+                                or body is not None
+                                and value
+                                and value != body
+                            ):
+                                return None
+                            record_forms |= bool(value) | (2 if body is not None else 0)
+                            answers.add(value if body is None else body)
                         elif (
                             printed
                             and type(value) is str
@@ -3118,6 +4421,16 @@ class _VoiceProgram:
                             return None
                     break
                 if kind == "branch":
+                    if strict_record and body is not None:
+                        tail = self.dialogue_return_tail(sn, ins.pc, end)
+                        if tail is not None:
+                            returns = {_evaluate(value, fields) for value in tail}
+                            if returns <= {"", body}:
+                                record_forms |= 2 | (
+                                    1 if body in returns and body else 0
+                                )
+                                answers.add(body)
+                                break
                     dest, taken, _ = values
                     next_index = dest
                     if taken is not None and dest != i + 1:
@@ -3134,6 +4447,7 @@ class _VoiceProgram:
                                             forward and j > i,
                                             name,
                                             history_name,
+                                            body,
                                         )
                                     )
                                 break
@@ -3144,6 +4458,7 @@ class _VoiceProgram:
                                     forward and dest > i,
                                     name,
                                     history_name,
+                                    body,
                                 )
                             )
                             next_index = i + 1
@@ -3154,7 +4469,12 @@ class _VoiceProgram:
                     continue
                 if kind == "assign":
                     ref = _concrete_ref(values[0], fields)
-                    if ref is None:
+                    if self.word_analysis and values[0] is not None:
+                        if live is None or _dialogue_storage(values[0]) in live:
+                            fields = _assign_dialogue_value(
+                                fields, values[0], formula(fields)
+                            )
+                    elif ref is None:
                         if i not in scene.object_writes:
                             return None
                     elif (
@@ -3171,23 +4491,54 @@ class _VoiceProgram:
                             fields[ref] = value
                 elif capture:
                     return None
+                elif collect and kind == "text":
+                    if ins.pc in collect:
+                        text = _evaluate(values[0], fields)
+                        if type(text) not in (str, int):
+                            return None
+                        if text != "":
+                            body = (*body, str(text))
                 elif kind in _CALL_EFFECTS:
+                    if self.word_analysis and i in scene.reference_calls:
+                        return None
                     bound = tuple(_evaluate(value, fields) for value in values)
                     evaluated = _Effect(kind, bound)
                     targets = self.routine_targets(sn, evaluated)
                     if len(targets) != 1:
-                        if targets or not self.missing_schedule(sn, evaluated):
+                        if (
+                            self.word_analysis
+                            or targets
+                            or not self.missing_schedule(sn, evaluated)
+                        ):
                             return None
                     else:
                         ((target, params),) = targets
-                        control = self.controls(target, empty_message=record)
-                        if (
-                            control is None
-                            or not control[0].issubset(allowed)
-                            or (not record or kind == "schedule")
-                            and control[2]
-                        ):
-                            return None
+                        if collect and ins.pc in collect:
+                            forwarded = frozenset(self.forwarded.get(target, ()))
+                            if not forwarded:
+                                return None
+                            texts = self.project_value(
+                                target,
+                                params,
+                                active=(*active, scope),
+                                collect=forwarded,
+                            )
+                            if texts is None:
+                                return None
+                            body += texts
+                            if i + 1 not in output_flow:
+                                answers.add(body)
+                                break
+                            control = self.controls(target)
+                        else:
+                            control = self.controls(target, empty_message=record)
+                            if (
+                                control is None
+                                or not control[0].issubset(allowed)
+                                or (not record or kind == "schedule")
+                                and control[2]
+                            ):
+                                return None
                         result = scene.call_results.get(ins.pc)
                         if result is not None:
                             value = self.project_value(
@@ -3197,7 +4548,7 @@ class _VoiceProgram:
                                 fields.pop(result, None)
                             else:
                                 fields[result] = value
-                        if control[1] is None:
+                        if control is None or control[1] is None:
                             fields = {
                                 ref: value
                                 for ref, value in fields.items()
@@ -3215,33 +4566,56 @@ class _VoiceProgram:
                         return None
                 elif record and kind == "history_text" and history_name is not None:
                     value = _evaluate(values[0], fields)
-                    if type(value) is not str or not value:
+                    if type(value) is not str or strict_record and body is not None:
                         return None
-                    answers.add((history_name, value))
-                    break
+                    if strict_record:
+                        body = value
+                    elif value:
+                        answers.add((history_name, value))
+                        break
+                    else:
+                        return None
                 elif record and printed and kind == "name" and effect.window is None:
                     raw = _evaluate(values[0], fields)
                     if type(raw) is not str or name is not None:
                         return None
                     name = fields.get(_NameAlias(raw), raw)
+                elif collect:
+                    if kind not in _DIALOGUE_PRESENTATION:
+                        return None
                 elif not record or kind not in ("open", "hide", "set_window", "pause"):
                     return None
                 i += 1
             else:
                 return None
+        if stores and answers:
+            first, *others = answers
+            return tuple(
+                value if all(other[i] == value for other in others) else None
+                for i, value in enumerate(first)
+            )
         if capture and answers:
             bodies = {body for _, body in answers}
             if len(bodies) == 1:
                 names = {name for name, _ in answers}
                 name = next(iter(names)) if len(names) == 1 else None
                 return name if type(name) is str else "", next(iter(bodies))
+        if strict_record and record_forms != 3:
+            return None
         return next(iter(answers)) if len(answers) == 1 else None
 
-    def project_value(self, scope, args, *, active=(), record=False, printed=False):
-        key = (scope, args, active, record, printed)
+    def project_value(
+        self, scope, args, *, active=(), record=False, printed=False, collect=()
+    ):
+        key = (scope, args, active, record, printed, collect)
         if key not in self._projections:
             value = self.project_fields(
-                scope, args, active=active, record=record, printed=printed
+                scope,
+                args,
+                active=active,
+                record=record,
+                printed=printed,
+                collect=collect,
             )
             if len(self._projections) >= 8192:
                 return value
@@ -3473,7 +4847,6 @@ class _VoiceProgram:
                         "r",
                         "close",
                         "hide",
-                        "window",
                         "set_window",
                         "next",
                         "unknown",
@@ -3552,7 +4925,6 @@ class _VoiceProgram:
                     "text",
                     "name",
                     "voice",
-                    "history_edge",
                     "unknown",
                     "end",
                     "return",
@@ -3769,6 +5141,10 @@ class _VoiceProgram:
     ):
         if kind == "voice" and not prior and not after:
             scene = self.scenes[sn]
+            caption = scene.mobile_caption(start)
+            if caption is not None:
+                name, body = caption
+                return {(name, getattr(body, "rendered", body))}
             if scene.events[start].effect.waits_for_voice:
                 waited = scene.waited_message(start)
                 if waited is not None:
@@ -4102,7 +5478,6 @@ class _VoiceProgram:
                     "r",
                     "close",
                     "hide",
-                    "window",
                     "optional_close",
                     "stage_copy",
                 ):
@@ -4192,12 +5567,10 @@ class _VoiceProgram:
             elif kind in (
                 "r",
                 "close",
-                "window",
                 "next",
                 "end",
                 "return",
                 "voice",
-                "history_edge",
                 "hide",
             ):
                 complete = (
@@ -4205,9 +5578,15 @@ class _VoiceProgram:
                     if kind == "voice" and not body
                     else {(name or "", _body_text(body))}
                 )
-                return None, complete if possible_cut is None else _consistent_fields(
-                    possible_cut, complete
-                )
+                if possible_cut is None or possible_cut == complete:
+                    return None, complete
+                if not history and body and kind != "voice":
+                    without_layout = {
+                        (name or "", _body_text(body, trailing_layout=True))
+                    }
+                    if without_layout == possible_cut:
+                        return None, without_layout
+                return None, _consistent_fields(possible_cut, complete)
             elif kind == "unknown":
                 return None, {(name if name and body else "", "")}
             if optional_cut:
@@ -4410,6 +5789,12 @@ class _VoiceProgram:
         yield from refs.items()
 
 
+def word_dialogue_program(context, read_scene):
+    return _ScriptProgram(
+        _DialogueScenes(context, read_scene), context, word_analysis=True
+    )
+
+
 def _scan_calls(scene_root: str, explicit_angou: str, read_paths):
     scenes = []
     context = {}
@@ -4422,8 +5807,8 @@ def _scan_calls(scene_root: str, explicit_angou: str, read_paths):
             f"koe: scanning scene {len(scenes) + 1}: {_bundle_relpath(bundle, scene_root)}"
         )
         context = bundle["pack_context"]
-        scenes.append(_VoiceScene(bundle, blob, scene_root))
-    return list(_VoiceProgram(scenes, context).refs()), len(scenes)
+        scenes.append(_ScriptScene(bundle, blob, scene_root))
+    return list(_ScriptProgram(scenes, context).refs()), len(scenes)
 
 
 def _multi_text_koe_nos(call_refs):
@@ -4562,8 +5947,11 @@ def main(argv):
                 number = args[i]
             else:
                 number = arg.partition("=")[2]
-            single_koe_no = _try_int(number)
-            if single_koe_no is None or single_koe_no < 0:
+            try:
+                single_koe_no = parse_integer(number)
+            except ValueError:
+                single_koe_no = -1
+            if single_koe_no < 0:
                 eprint("error: --single requires a non-negative integer KOE number")
                 return 2
             i += 1

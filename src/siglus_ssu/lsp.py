@@ -318,12 +318,14 @@ class LSPRequestCancelled(Exception):
 
 
 def _content_type_charset(content_type: str) -> str:
+    from .const import UNICODE_WHITESPACE
+
     for part in str(content_type or "").split(";")[1:]:
         if "=" not in part:
             continue
         key, value = part.split("=", 1)
-        if key.strip().casefold() == "charset":
-            return value.strip().strip('"').strip("'").casefold()
+        if ascii_lower(key.strip(UNICODE_WHITESPACE)) == "charset":
+            return ascii_lower(value.strip(UNICODE_WHITESPACE).strip('"').strip("'"))
     return ""
 
 
@@ -771,7 +773,7 @@ def _dict_member(value: dict[str, Any], key: str) -> dict[str, Any]:
 def _valid_document_uri(value: Any) -> str | None:
     if not isinstance(value, str) or not value:
         return None
-    if "\x00" in value or "%00" in value.casefold():
+    if "\x00" in value or "%00" in value:
         return None
     return value
 
@@ -1203,7 +1205,9 @@ def _collect_scene_symbols(
 
 
 def _format_unknown_element_message(last: dict[str, Any]) -> str:
-    qname = str(last.get("qname") or "").strip()
+    from .const import UNICODE_WHITESPACE
+
+    qname = str(last.get("qname") or "").strip(UNICODE_WHITESPACE)
     if qname:
         return f"{last.get('type', 'TNMSERR_MA_ELEMENT_UNKNOWN')} ({qname})"
     return str(last.get("type") or "TNMSERR_MA_ELEMENT_UNKNOWN")
@@ -1629,13 +1633,13 @@ def _definition_range(
 
 
 def _macro_symbol_id(kind: str, name: str) -> str:
-    return "macro:" + str(kind).casefold() + ":" + ascii_lower(name)
+    return "macro:" + ascii_lower(kind) + ":" + ascii_lower(name)
 
 
 def _local_macro_symbol_id(kind: str, path: str, name: str) -> str:
     return (
         "macrolocal:"
-        + str(kind).casefold()
+        + ascii_lower(kind)
         + ":"
         + _path_identity(path)
         + ":"
@@ -1659,7 +1663,7 @@ def _definition_symbol_id(record: DefinitionRecord) -> str:
     if record.kind in ("label", "z_label"):
         return _label_symbol_id(record.path, record.name)
     if record.kind in ("macro", "define", "replace"):
-        if str(record.scope).casefold() == "scene-local" and str(record.path):
+        if ascii_lower(record.scope) == "scene-local" and str(record.path):
             return _local_macro_symbol_id(record.kind, record.path, record.name)
         return _macro_symbol_id(record.kind, record.name)
     return ""
@@ -2227,7 +2231,7 @@ def _document_location(uri: str) -> tuple[str, str]:
         return uri, "uri:" + uri
     path = unquote(parsed.path)
     host = str(parsed.netloc or "")
-    if host and host.casefold() != "localhost":
+    if host and ascii_lower(host) != "localhost":
         path = f"//{host}{path}"
     if os.name == "nt" and re.match(r"^/[A-Za-z]:", path):
         path = path[1:]
@@ -2480,9 +2484,7 @@ def completion_items(
         for key, rec in definitions.items():
             if key.startswith(prefix):
                 add(rec.name, COMPLETION_KIND_REFERENCE, rec.detail)
-    items.sort(
-        key=lambda x: (str(x.get("label", "")).casefold(), int(x.get("kind", 999)))
-    )
+    items.sort(key=lambda item: (ascii_lower(item["label"]), item["kind"]))
     return items
 
 
@@ -4938,7 +4940,7 @@ class SSLanguageServer:
         clear_base: bool = False,
         refresh_link: bool = True,
     ) -> None:
-        from .path_policy import same_read_path
+        from .path_policy import same_read_path, windows_filename_key
 
         directory = os.path.abspath(directory or ".")
         docs = [
@@ -4947,7 +4949,7 @@ class SSLanguageServer:
             if same_read_path(os.path.dirname(doc.path), directory)
             and doc.uri != skip_uri
         ]
-        docs.sort(key=lambda d: (os.path.basename(d.path).casefold(), d.uri))
+        docs.sort(key=lambda d: (windows_filename_key(os.path.basename(d.path)), d.uri))
         for doc in docs:
             if clear_base:
                 self.clear_document_cache(doc)

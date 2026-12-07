@@ -421,23 +421,27 @@ def summarize_scene_macro_stats(iad):
     return counts, used_macros
 
 
+def scene_include_names(directory):
+    try:
+        _, entries = read_directory(directory)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    return sorted(
+        (
+            entry.name
+            for entry in entries
+            if entry.is_file() and ascii_lower(entry.name).endswith(".inc")
+        ),
+        key=ascii_lower,
+    )
+
+
 def build_ia_data(ctx):
     sp = ctx.get("scn_path") or ""
     inc_list = ctx.get("inc_list") or []
     enc = ctx.get("debug_charset") or ("utf-8" if ctx.get("utf8") else "cp932")
     if not inc_list and sp:
-        try:
-            _, entries = read_directory(sp)
-        except (FileNotFoundError, NotADirectoryError):
-            entries = []
-        inc_list = sorted(
-            [
-                entry.name
-                for entry in entries
-                if entry.is_file() and ascii_lower(entry.name).endswith(".inc")
-            ],
-            key=ascii_lower,
-        )
+        inc_list = scene_include_names(sp)
         ctx["inc_list"] = inc_list
     iad = build_empty_ia_data(
         new_replace_tree(),
@@ -1600,6 +1604,8 @@ def compile_one_pipeline(
     ia_data=None,
     log=True,
     record_time=False,
+    *,
+    dat_only=False,
 ):
     nm = os.path.splitext(os.path.basename(ss_path))[0]
     display_name = format_scene_name(ss_path, ctx)
@@ -1613,7 +1619,6 @@ def compile_one_pipeline(
     if base is None:
         base = build_ia_data(ctx)
         ctx["ia_data"] = base
-    full_compile_stats = ctx["stats"]["full_compile_stats"]
     iad = copy_ia_data(base)
     pcad = {"global_inc_command_cnt": base["inc_command_cnt"]}
     ca = CharacterAnalizer()
@@ -1642,12 +1647,13 @@ def compile_one_pipeline(
     t = time.time()
     sa = SA(iad, lad)
     ok, sad = sa.analize()
-    for message, atom in sa.warnings.items():
-        warning = f"warning: {fmt_err(message, atom.get('line', 0))}\n"
-        if "warnings" in ctx:
-            ctx["warnings"].append(warning)
-        else:
-            sys.stderr.write(warning)
+    if not dat_only:
+        for message, atom in sa.warnings.items():
+            warning = f"warning: {fmt_err(message, atom.get('line', 0))}\n"
+            if "warnings" in ctx:
+                ctx["warnings"].append(warning)
+            else:
+                sys.stderr.write(warning)
     if record_time:
         record_stage_time(ctx, "SA", time.time() - t)
     if not ok:
@@ -1695,7 +1701,9 @@ def compile_one_pipeline(
         raise RuntimeError(fmt_err(bs.get_error_code(), bs.get_error_line()))
     if record_time:
         record_stage_time(ctx, "BS", time.time() - t)
-    if full_compile_stats:
+    if dat_only:
+        return {"out_scn": bsd["out_scn"]}
+    if ctx["stats"]["full_compile_stats"]:
         scene_macro_counts, used_global_macros = summarize_scene_macro_stats(iad)
         source_stats = collect_scene_source_stats(
             nm,

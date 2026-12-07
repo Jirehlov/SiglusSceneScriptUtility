@@ -3,7 +3,7 @@ import functools
 import re
 from collections import Counter
 from .CA import is_zen
-from . import const as C
+from . import ascii_lower, const as C
 from .common import (
     format_arg_layout,
     append_element_member,
@@ -51,10 +51,17 @@ def _materialize_lines(lines, eof_line):
         text = _line_text(line)
         target = _line_target(line)
         if target is not None and target == cur - 1 and out and out[-1]:
-            out[-1] = out[-1].rstrip() + ("\t" + text.lstrip() if text else "")
+            out[-1] = out[-1].rstrip(C.UNICODE_WHITESPACE) + (
+                "\t" + text.lstrip(C.UNICODE_WHITESPACE) if text else ""
+            )
             continue
-        if 0 < eof_line < cur and target is None and text.strip() == "}" and out[-1]:
-            out[-1] = out[-1].rstrip() + "}"
+        if (
+            0 < eof_line < cur
+            and target is None
+            and text.strip(C.UNICODE_WHITESPACE) == "}"
+            and out[-1]
+        ):
+            out[-1] = out[-1].rstrip(C.UNICODE_WHITESPACE) + "}"
             continue
         if target is not None and target > cur:
             gap = target - cur
@@ -211,15 +218,23 @@ def _name_define_lines(name_macros):
 
 
 def _join_inline_sentences(parts):
-    vals = (str(x or "").strip() for x in (parts or []))
+    vals = (str(x or "").strip(C.UNICODE_WHITESPACE) for x in (parts or []))
     return "\t".join(value for value in vals if value)
 
 
-_LINE_LABEL_RE = re.compile(r"^(\s*)(#(?:z\d+|l\d+))(?:\t(.*))?$")
+_LINE_LABEL_RE = re.compile(rf"^([{C.UNICODE_WHITESPACE}]*)(#[zl][0-9]+)(?:\t(.*))?$")
 _GOTO_LABEL_REF_RE = re.compile(
     r"[ \t]*(?:#(?:l|z)[0-9]+\t)?goto[ \t]+(#l[0-9]+)[ \t]*"
 )
-_SYNTH_LINE_LABEL_RE = re.compile(r"^(\s*)(#__(?:gap_l\d+|cdnl_gap_\d+))(?:\t(.*))?$")
+_SYNTH_LINE_LABEL_RE = re.compile(
+    rf"^([{C.UNICODE_WHITESPACE}]*)(#__(?:gap_l|cdnl_gap_)[0-9]+)(?:\t(.*))?$"
+)
+_PLAIN_GOTO_LABEL_RE = re.compile(
+    rf"[{C.UNICODE_WHITESPACE}]*goto[{C.UNICODE_WHITESPACE}]+(#l[0-9]+)[{C.UNICODE_WHITESPACE}]*"
+)
+_EXPRESSION_LABEL_RE = re.compile(
+    rf"([LZ])(?<![{C.UNICODE_WORD_RANGES}][LZ])([0-9]+)(?![{C.UNICODE_WORD_RANGES}])"
+)
 
 
 @functools.lru_cache(maxsize=8192)
@@ -263,7 +278,8 @@ def _label_spans(text, *, references=True):
         ):
             span = spans[idx]
             label = span["text"]
-            if label.startswith("#l") and label[2:].isdigit():
+            suffix = label[2:]
+            if label.startswith("#l") and suffix.isascii() and suffix.isdigit():
                 start = line_starts[int(span["line"]) - 1]
                 matches.append(
                     (
@@ -377,7 +393,7 @@ def _merge_same_target_lines(lines):
     for idx, line in enumerate(lines):
         text = _line_text(line)
         target = _line_target(line)
-        stripped = text.strip()
+        stripped = text.strip(C.UNICODE_WHITESPACE)
         next_target = next_targets[idx]
         attached = (
             parts
@@ -413,7 +429,7 @@ def _merge_same_target_lines(lines):
         was_label = is_label
         if not trimmed:
             if has_body or attached:
-                parts[0] = parts[0].rstrip()
+                parts[0] = parts[0].rstrip(C.UNICODE_WHITESPACE)
                 set_label(parts[0])
             trimmed = True
         elif attached and not has_body:
@@ -421,7 +437,9 @@ def _merge_same_target_lines(lines):
         if was_label and not attached and base_label and not _LINE_LABEL_RE.match(text):
             tail = base_label.group(3)
             if tail:
-                parts[0] = parts[0][: base_label.start(3)] + tail.lstrip()
+                parts[0] = parts[0][: base_label.start(3)] + tail.lstrip(
+                    C.UNICODE_WHITESPACE
+                )
             base_label = None
         if not stripped:
             continue
@@ -576,9 +594,8 @@ def _expr_to_source(expr):
             j = n
         if j > i:
             out.append(
-                re.sub(
-                    r"\b([LZ])(\d+)\b",
-                    lambda m: "#" + m.group(1).lower() + m.group(2),
+                _EXPRESSION_LABEL_RE.sub(
+                    lambda m: "#" + ascii_lower(m.group(1)) + m.group(2),
                     s[i:j],
                 )
             )
@@ -624,27 +641,27 @@ def _top_level_chars(text):
 
 @functools.lru_cache(maxsize=65536)
 def _strip_outer_parens(expr):
-    s = str(expr or "").strip()
+    s = str(expr or "").strip(C.UNICODE_WHITESPACE)
     while s.startswith("(") and s.endswith(")"):
         if any(ch in ")]}" and i != len(s) - 1 for i, ch in _top_level_chars(s)):
             break
-        s = s[1:-1].strip()
+        s = s[1:-1].strip(C.UNICODE_WHITESPACE)
     return s
 
 
 def _parse_int_literal(expr):
     s = _strip_outer_parens(expr)
-    if not s:
+    if not s.isascii():
         return None
     try:
         return int(s, 0)
-    except Exception:
+    except ValueError:
         return None
 
 
 @functools.lru_cache(maxsize=65536)
 def _split_top_assign(expr):
-    s = str(expr or "").strip()
+    s = str(expr or "").strip(C.UNICODE_WHITESPACE)
     for i, ch in _top_level_chars(s):
         if ch != "=":
             continue
@@ -652,8 +669,8 @@ def _split_top_assign(expr):
         next_ch = s[i + 1] if i + 1 < len(s) else ""
         if prev in "!<>=" or next_ch == "=":
             continue
-        left = s[:i].strip()
-        right = s[i + 1 :].strip()
+        left = s[:i].strip(C.UNICODE_WHITESPACE)
+        right = s[i + 1 :].strip(C.UNICODE_WHITESPACE)
         if left and right:
             return left, right
     return None, None
@@ -666,8 +683,8 @@ def _split_top_binary(expr, op):
         return None, None
     for i, ch in _top_level_chars(s):
         if ch not in "()[]{}" and s.startswith(op, i):
-            left = s[:i].strip()
-            right = s[i + len(op) :].strip()
+            left = s[:i].strip(C.UNICODE_WHITESPACE)
+            right = s[i + len(op) :].strip(C.UNICODE_WHITESPACE)
             if left and right:
                 return left, right
     return None, None
@@ -1096,7 +1113,7 @@ class _Decompiler:
     def _build_scene_inc_lines(self):
         lines = []
         for i, it in enumerate(self.meta["scn_prop_defs"]):
-            name = it["name"].strip() or f"__prop_{i:d}"
+            name = it["name"].strip(C.UNICODE_WHITESPACE) or f"__prop_{i:d}"
             size = it["extra"]
             form = _declaration_form_name(it["form"], size if size > 0 else None)
             tail = ""
@@ -1518,7 +1535,7 @@ class _Decompiler:
             match = _LINE_LABEL_RE.match(text)
             if target is not None:
                 by_target.setdefault(int(target), []).append(position)
-                stripped = str(text or "").strip()
+                stripped = str(text or "").strip(C.UNICODE_WHITESPACE)
                 definition = _LINE_LABEL_RE.match(stripped)
                 if stripped and (not definition or definition.group(3)):
                     statements.add(int(target))
@@ -1617,7 +1634,7 @@ class _Decompiler:
                         target = _line_target(line)
                         if target is None or int(target) != int(line_no):
                             continue
-                        text = str(_line_text(line) or "").strip()
+                        text = str(_line_text(line) or "").strip(C.UNICODE_WHITESPACE)
                         if text == l_labels[0]:
                             keep.add(l_labels[0])
                             break
@@ -1737,7 +1754,9 @@ class _Decompiler:
                 _, label, tail = m.groups()
                 if label.startswith("#l") and not tail and label not in refs:
                     j = idx + 1
-                    while j < len(lines) and not _line_text(lines[j]).strip():
+                    while j < len(lines) and not _line_text(lines[j]).strip(
+                        C.UNICODE_WHITESPACE
+                    ):
                         j += 1
                     if j < len(lines):
                         next_text = _line_text(lines[j])
@@ -1774,7 +1793,9 @@ class _Decompiler:
                 indent, label, tail = m.groups()
                 if label.startswith("#l") and tail and label not in refs:
                     prev_idx = idx - 1
-                    while prev_idx >= 0 and not _line_text(lines[prev_idx]).strip():
+                    while prev_idx >= 0 and not _line_text(lines[prev_idx]).strip(
+                        C.UNICODE_WHITESPACE
+                    ):
                         prev_idx -= 1
                     if prev_idx >= 0:
                         prev_text = _line_text(lines[prev_idx])
@@ -1827,7 +1848,9 @@ class _Decompiler:
             if not z_label.startswith("#z") or z_tail:
                 continue
             j = idx + 1
-            while j < len(lines) and not _line_text(lines[j]).strip():
+            while j < len(lines) and not _line_text(lines[j]).strip(
+                C.UNICODE_WHITESPACE
+            ):
                 j += 1
             if j >= len(lines):
                 continue
@@ -1975,11 +1998,13 @@ class _Decompiler:
             if m and target is not None and idx + 1 < len(lines):
                 indent, label, tail = m.groups()
                 tail = str(tail or "")
-                tramp = re.fullmatch(r"\s*goto\s+(#l\d+)\s*", tail)
+                tramp = _PLAIN_GOTO_LABEL_RE.fullmatch(tail)
                 if label.startswith("#l") and tramp:
                     alias = str(tramp.group(1) or "")
                     j = idx + 1
-                    while j < len(lines) and not _line_text(lines[j]).strip():
+                    while j < len(lines) and not _line_text(lines[j]).strip(
+                        C.UNICODE_WHITESPACE
+                    ):
                         j += 1
                     next_text = _line_text(lines[j]) if j < len(lines) else ""
                     next_target = _line_target(lines[j]) if j < len(lines) else None
@@ -2034,7 +2059,9 @@ class _Decompiler:
             m = _LINE_LABEL_RE.match(text)
             if m and str(m.group(2) or "").startswith("#z") and (not m.group(3)):
                 j = idx + 1
-                while j < len(lines) and not _line_text(lines[j]).strip():
+                while j < len(lines) and not _line_text(lines[j]).strip(
+                    C.UNICODE_WHITESPACE
+                ):
                     j += 1
                 if j < len(lines):
                     mid_text = _line_text(lines[j])
@@ -2047,7 +2074,9 @@ class _Decompiler:
                         and str(mid_m.group(2) or "") not in refs
                     ):
                         k = j + 1
-                        while k < len(lines) and not _line_text(lines[k]).strip():
+                        while k < len(lines) and not _line_text(lines[k]).strip(
+                            C.UNICODE_WHITESPACE
+                        ):
                             k += 1
                         if k < len(lines):
                             next_text = _line_text(lines[k])
@@ -2094,7 +2123,9 @@ class _Decompiler:
             m = _LINE_LABEL_RE.match(text)
             if m and str(m.group(2) or "").startswith("#z") and (not m.group(3)):
                 j = idx + 1
-                while j < len(lines) and not _line_text(lines[j]).strip():
+                while j < len(lines) and not _line_text(lines[j]).strip(
+                    C.UNICODE_WHITESPACE
+                ):
                     j += 1
                 if j < len(lines):
                     mid_text = _line_text(lines[j])
@@ -2110,7 +2141,9 @@ class _Decompiler:
                         and int(target) == int(mid_target)
                     ):
                         k = j + 1
-                        while k < len(lines) and not _line_text(lines[k]).strip():
+                        while k < len(lines) and not _line_text(lines[k]).strip(
+                            C.UNICODE_WHITESPACE
+                        ):
                             k += 1
                         if k < len(lines):
                             next_text = _line_text(lines[k])
@@ -2253,7 +2286,7 @@ class _Decompiler:
         }
 
     def _render_param(self, idx, ev, ctx):
-        name = str(ev.get("name") or "").strip() or f"arg_{idx:d}"
+        name = str(ev.get("name") or "").strip(C.UNICODE_WHITESPACE) or f"arg_{idx:d}"
         size = ev.get("size")
         if size is None and ev.get("_size_expr"):
             size = 0
@@ -2457,7 +2490,7 @@ class _Decompiler:
         texts = []
         targets = []
         for one in stmt_lines or []:
-            text = str(_line_text(one) or "").strip()
+            text = str(_line_text(one) or "").strip(C.UNICODE_WHITESPACE)
             if not text:
                 continue
             if _LINE_LABEL_RE.match(text):
@@ -2550,7 +2583,7 @@ class _Decompiler:
         if inline_same_line:
             texts = []
             for line in body_lines:
-                text = str(_line_text(line) or "").strip()
+                text = str(_line_text(line) or "").strip(C.UNICODE_WHITESPACE)
                 if not text:
                     continue
                 if (
@@ -3245,7 +3278,9 @@ class _Decompiler:
                     body.insert(1, _line_item(indent + tail, target, spaces))
                 out.append(_line_item(head, item.get("start_line")))
             else:
-                body[0] = _line_item(head + "\t" + first.lstrip(), target)
+                body[0] = _line_item(
+                    head + "\t" + first.lstrip(C.UNICODE_WHITESPACE), target
+                )
             out.extend(body)
         out.append(_line_item("}"))
         out, tramp_idx = self._append_trampolines(out, out_idx, end_ofs, ctx)

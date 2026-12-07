@@ -4,8 +4,10 @@ import textwrap
 import tomllib
 
 root = Path.cwd()
-root_project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-version = str(((root_project.get("project") or {}).get("version")) or "").strip()
+project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8")).get(
+    "project", {}
+)
+version = str(project.get("version") or "").strip()
 if not version:
     raise RuntimeError("Missing project.version in pyproject.toml")
 temp = root / "build" / "pure-wheel"
@@ -41,7 +43,7 @@ pyproject = (
     description = "SiglusEngine SceneScript Utility for compiling, extracting and analyzing scripts and other resource files."
     readme = "README.md"
     requires-python = ">=3.12"
-    license = "Unlicense OR 0BSD"
+    license = "{license}"
     license-files = ["LICENSE"]
     authors = [{ name = "Jirehlov" }]
     dependencies = []
@@ -58,5 +60,7 @@ pyproject = (
     ).strip()
     + "\n"
 )
-pyproject = pyproject.replace("{version}", version)
+pyproject = pyproject.replace("{version}", version).replace(
+    "{license}", project["license"]
+)
 (temp / "pyproject.toml").write_text(pyproject, encoding="utf-8", newline="\r\n")

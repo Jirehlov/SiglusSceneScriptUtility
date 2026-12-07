@@ -230,10 +230,16 @@ fn values(value: &V) -> Result<Vec<V>, Failure> {
     }
 }
 
+struct SourceCharacterClasses {
+    whitespace: Vec<u32>,
+    word_ranges: Vec<(u32, u32)>,
+}
+static SOURCE_CHARACTERS: OnceLock<SourceCharacterClasses> = OnceLock::new();
+
 struct Runtime {
     native_tables: Arc<NativeTables>,
     literals: RefCell<HashMap<&'static str, V>>,
-    frontend: Arc<crate::compile_backend::DecompileFrontend>,
+    frontend: Arc<crate::compile_backend::SourceFrontend>,
     memo: RefCell<ExpressionCache>,
     packs: RefCell<Vec<Arc<PackState>>>,
     label_cache: RefCell<LabelCache>,
@@ -293,7 +299,7 @@ impl Runtime {
 }
 fn integer_literal(text: &SourceText) -> Option<i64> {
     let text = display_source(text).ok()?;
-    let mut input = text.trim();
+    let mut input = text.as_str();
     let negative = input.starts_with('-');
     if input.starts_with(['-', '+']) {
         input = &input[1..];
@@ -432,7 +438,12 @@ struct ReadCommand {
 }
 
 fn is_space(code: u32) -> bool {
-    matches!(code, 0x1c..=0x1f) || char::from_u32(code).is_some_and(char::is_whitespace)
+    SOURCE_CHARACTERS
+        .get()
+        .unwrap()
+        .whitespace
+        .binary_search(&code)
+        .is_ok()
 }
 
 #[pyclass(frozen, module = "siglus_ssu.native_accel")]
@@ -1734,7 +1745,7 @@ impl Runtime {
         let declarations = instance.hints.declarations.get_or_init(|| {
             let lines = source_join(&instance.hints.inc_lines, "\n");
             let text = display_source(&lines).map_err(|error| error.0)?;
-            self.frontend.declarations(&text)
+            self.frontend.declarations([text.as_str()])
         });
         let declarations = declarations
             .as_ref()
@@ -1795,7 +1806,7 @@ struct CachedContextField {
 pub struct DisamConfig {
     context_fields: Mutex<HashMap<&'static str, Vec<CachedContextField>>>,
     native_tables: Arc<NativeTables>,
-    frontend: Arc<crate::compile_backend::DecompileFrontend>,
+    frontend: Arc<crate::compile_backend::SourceFrontend>,
     workers: Mutex<Vec<Runtime>>,
 }
 
@@ -1874,6 +1885,24 @@ impl DisamConfig {
     }
 }
 
+#[pymethods]
+impl DisamConfig {
+    fn dialogue_project(
+        &self,
+        py: Python<'_>,
+        includes: Vec<pyo3::pybacked::PyBackedStr>,
+    ) -> PyResult<crate::compile_backend::DialogueProject> {
+        crate::catch_native_panic(|| {
+            py.detach(|| {
+                self.frontend
+                    .declarations(includes.iter().map(|text| &**text))
+            })
+            .map(crate::compile_backend::DialogueProject)
+            .map_err(PyValueError::new_err)
+        })
+    }
+}
+
 pub fn disam_config(config: Bound<'_, PyDict>) -> PyResult<DisamConfig> {
     let constants = from_py(
         &config
@@ -1891,10 +1920,23 @@ pub fn disam_config(config: Bound<'_, PyDict>) -> PyResult<DisamConfig> {
     let native_tables = Arc::new(
         NativeTables::new(&constants, &tables).map_err(|error| PyValueError::new_err(error.0))?,
     );
+    let (mut whitespace, mut word_ranges): (Vec<u32>, Vec<(u32, u32)>) = config
+        .get_item("source_character_classes")?
+        .ok_or_else(|| PyValueError::new_err("missing source character classes"))?
+        .extract()?;
+    let frontend = Arc::new(crate::compile_backend::SourceFrontend::new(compiler)?);
+    SOURCE_CHARACTERS.get_or_init(|| {
+        whitespace.sort_unstable();
+        word_ranges.sort_unstable();
+        SourceCharacterClasses {
+            whitespace,
+            word_ranges,
+        }
+    });
     let config = DisamConfig {
         context_fields: Mutex::new(HashMap::new()),
         native_tables,
-        frontend: Arc::new(crate::compile_backend::DecompileFrontend::new(compiler)?),
+        frontend,
         workers: Mutex::new(Vec::new()),
     };
     Ok(config)
@@ -3514,7 +3556,7 @@ impl ExpressionState {
         }
         let (start, end) = self.element_cursor(&mut cursor);
         let target = &self.stack[start..end];
-        if matches!(target.len(), 2 | 5)
+        if (2..=32).contains(&target.len())
             && roots.contains(&self.int_value(&target[0])?)
             && target.iter().all(|item| item.form == Some(self.tables.int))
         {
@@ -4633,6 +4675,18 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
             .is_some_and(|value| value.eq_str("payload")),
         koe: profile.as_ref().is_some_and(|value| value.eq_str("koe")),
     };
+    let literal_dialogues = with_trace
+        && !emit_text
+        && profile
+            .as_ref()
+            .is_some_and(|value| value.eq_str("literal_dialogues"));
+    let string_count = if literal_dialogues {
+        record_int(parameters, "string_count")
+            .and_then(|count| usize::try_from(count).ok())
+            .ok_or_else(|| Failure("missing string count".into()))?
+    } else {
+        strings.len()
+    };
     let koe_filter =
         native_optional_values(&record_get(parameters, "koe_filter").unwrap_or(V::None))?;
     let koe_ignore = native_optional_values(koe_filter.first().unwrap_or(&V::None))?
@@ -4756,6 +4810,7 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
     let mut scene_annotations = Annotations::default();
     let mut scene_events = vec![];
     let mut trace = vec![];
+    let mut previous_string = None;
     let mut koe_offsets = Vec::new();
     let mut koe_opcodes = Vec::new();
     let mut koe_effects = Vec::new();
@@ -4790,11 +4845,9 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
         let op = event.op;
         if op == Opcode::Push
             && event.form == Some(rt.native_tables.string)
-            && event.value.is_none_or(|id| {
-                usize::try_from(id)
-                    .ok()
-                    .is_none_or(|id| id >= strings.len())
-            })
+            && event
+                .value
+                .is_none_or(|id| usize::try_from(id).ok().is_none_or(|id| id >= string_count))
         {
             if emit_text {
                 write!(rendered, "{offset:08X}: {} ", op.name()).unwrap();
@@ -4861,6 +4914,27 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
                 }
                 event.read_flag = flag;
             }
+        }
+        if literal_dialogues {
+            if op == Opcode::Text {
+                let Some(index) = previous_string else {
+                    break;
+                };
+                trace.push(V::Int(index));
+            } else if let Some(info) = command.as_ref().and_then(|call| call.info.as_ref())
+                && (info.qualified.eq_str("global.print") || info.qualified.eq_str("mwnd.print"))
+            {
+                let Some(index) = previous_string.filter(|_| {
+                    matches!(event.args.as_slice(), [arg] if arg.form == rt.native_tables.string)
+                        && event.named.is_empty()
+                }) else {
+                    break;
+                };
+                trace.push(V::Int(index));
+            }
+            previous_string = event
+                .value
+                .filter(|_| op == Opcode::Push && event.form == Some(rt.native_tables.string));
         }
         if with_trace && mode.koe {
             let code = scn[offset];
@@ -4940,7 +5014,7 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
                 {
                     scene_events.push(event);
                 }
-            } else if !mode.koe {
+            } else if !mode.koe && !literal_dialogues {
                 trace.push(trace_instruction(rt, &event, command.as_ref())?);
             }
         }
@@ -4976,13 +5050,14 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
         }
     }
     let ranges = V::Dict(Arc::new(ranges));
-    let status = fast_record(
-        rt,
-        vec![
-            ("complete", V::Bool(complete)),
-            ("command_ranges", ranges.clone()),
-        ],
-    )?;
+    let mut status_fields = vec![
+        ("complete", V::Bool(complete)),
+        ("command_ranges", ranges.clone()),
+    ];
+    if literal_dialogues {
+        status_fields.push(("literal_dialogues", V::Bool(true)));
+    }
+    let status = fast_record(rt, status_fields)?;
     let trace = if !with_trace {
         None
     } else {
@@ -9721,7 +9796,11 @@ fn source_expression(text: &SourceText) -> SourceText {
     let chars = &text.chars;
     let mut out = Vec::with_capacity(chars.len());
     let mut index = 0;
-    let word = |code: u32| code == 95 || char::from_u32(code).is_some_and(char::is_alphanumeric);
+    let word_ranges = &SOURCE_CHARACTERS.get().unwrap().word_ranges;
+    let word = |code: u32| {
+        let index = word_ranges.partition_point(|&(first, _)| first <= code);
+        index > 0 && code <= word_ranges[index - 1].1
+    };
     while index < chars.len() {
         if chars[index] == 34 {
             let start = index;

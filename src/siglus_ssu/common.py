@@ -233,6 +233,10 @@ def is_option_token(value):
     if len(text) <= 1 or not text.startswith("-"):
         return False
     try:
+        text = _normalize_number(text)
+    except ValueError:
+        return True
+    try:
         int(text, 0)
         return False
     except ValueError:
@@ -257,6 +261,19 @@ def int_or_none(value):
         return None
 
 
+def _normalize_number(text: str) -> str:
+    normalized = text.strip(C.UNICODE_INT_WHITESPACE).translate(
+        C.UNICODE_DECIMAL_TO_ASCII
+    )
+    if not normalized.isascii():
+        raise ValueError("invalid number")
+    return normalized
+
+
+def parse_integer(text: str, base: int = 10) -> int:
+    return int(_normalize_number(text), base)
+
+
 def to_i32(value):
     value = int(value) & 0xFFFFFFFF
     return value if value < 0x80000000 else value - 0x100000000
@@ -277,10 +294,10 @@ def has_declared_name(iad, name):
 def is_trace_command_base(ev, base_name: str) -> bool:
     if not isinstance(ev, dict):
         return False
-    base_name = str(base_name or "").casefold()
+    base_name = ascii_lower(base_name)
     if not base_name:
         return False
-    name = str(ev.get("_call_name") or "").casefold()
+    name = ascii_lower(ev.get("_call_name"))
     return name in (f"{C.FM_GLOBAL}.{base_name}", f"{C.FM_MWND}.{base_name}")
 
 
@@ -752,10 +769,10 @@ def new_call_scope(ranges):
 
 
 def _element_member_name(info):
-    name = info["name"].strip()
+    name = info["name"].strip(C.UNICODE_WHITESPACE)
     if name:
         return name
-    return info["q"].strip().rsplit(".", 1)[-1]
+    return info["q"].strip(C.UNICODE_WHITESPACE).rsplit(".", 1)[-1]
 
 
 def append_element_member(base, info, *, qualified_root):
@@ -1423,7 +1440,7 @@ def new_expression_state(
         if value is None or value["form"] != form or not cursor.point_count:
             return None
         end = _cursor_element(cursor)
-        if end - cursor.end in (2, 5) and _stack_int_value(stack[cursor.end]) in roots:
+        if 2 <= end - cursor.end <= 32 and _stack_int_value(stack[cursor.end]) in roots:
             target = stack[cursor.end : end]
             if all(item["form"] == fm_int for item in target):
                 return tuple(_stack_int_value(item) for item in target)
@@ -2488,19 +2505,24 @@ def looks_like_siglus_pck(blob: bytes) -> bool:
     return True
 
 
+_KEY_PREFIXED_HEX = re.compile(r"0x([0-9a-fA-F]{2})", re.ASCII | re.IGNORECASE)
+_KEY_HEX = re.compile(r"[0-9a-fA-F]{2}")
+_KEY_DECIMAL = re.compile(rf"[{C.UNICODE_DECIMAL_RANGES}]{{1,3}}")
+_KEY_WORD = re.compile(rf"[{C.UNICODE_WORD_RANGES}]+")
+
+
 def parse_exe_el_key_text(text: str) -> bytes:
-    t = str(text or "").strip()
-    if not t:
-        return b""
-    m = re.findall(r"0x([0-9a-fA-F]{2})", t, flags=re.IGNORECASE)
-    if len(m) >= 16:
-        return bytes(int(x, 16) for x in m[:16])
-    m = re.findall(r"\b([0-9a-fA-F]{2})\b", t)
-    if len(m) >= 16:
-        return bytes(int(x, 16) for x in m[:16])
-    m = re.findall(r"\b(\d{1,3})\b", t)
-    if len(m) >= 16:
-        return bytes(int(x) & 255 for x in m[:16])
+    text = str(text or "")
+    prefixed = _KEY_PREFIXED_HEX.findall(text)
+    if len(prefixed) >= 16:
+        return bytes(int(token, 16) for token in prefixed[:16])
+    words = _KEY_WORD.findall(text)
+    hex_tokens = [token for token in words if _KEY_HEX.fullmatch(token)]
+    if len(hex_tokens) >= 16:
+        return bytes(int(token, 16) for token in hex_tokens[:16])
+    decimal_tokens = [token for token in words if _KEY_DECIMAL.fullmatch(token)]
+    if len(decimal_tokens) >= 16:
+        return bytes(parse_integer(token) & 255 for token in decimal_tokens[:16])
     return b""
 
 
@@ -2568,9 +2590,9 @@ def consume_angou_option(argv):
             if i + 2 != len(args):
                 raise ValueError("--angou must be the final option")
             value = str(args[i + 1])
-            if not value.strip():
+            if not value.strip(C.UNICODE_WHITESPACE):
                 raise ValueError("--angou requires a value")
-            if value.casefold() in ("angou=", "key="):
+            if ascii_lower(value) in ("angou=", "key="):
                 raise ValueError("--angou requires a value")
             i += 2
             continue
@@ -2807,11 +2829,11 @@ def iter_exe_el_sources(
             out.extend(add_dir(parent, "parent_dir"))
         return out
 
-    explicit = str(explicit_angou or "").strip()
+    explicit = str(explicit_angou or "").strip(C.UNICODE_WHITESPACE)
     stop_parent_after_explicit_path = False
     if explicit:
         try:
-            low = explicit.casefold()
+            low = ascii_lower(explicit)
             if low.startswith("key="):
                 src = add(
                     parse_exe_el_key_text(explicit.split("=", 1)[1]),
@@ -3363,7 +3385,7 @@ def print_sections(secs, total, section_ids=None):
             sid = _section_id(t[3])
             if sid is None:
                 return (0, t[0], -t[1], t[2], t[3])
-            return (1, int(sid), str(t[3]).casefold(), t[0])
+            return (1, int(sid), windows_filename_key(t[3]), t[0])
 
         secs.sort(key=_sort_key)
     else:

@@ -25,11 +25,17 @@ from .common import (
     split_end_of_options,
     first_option_token,
 )
-from .path_policy import check_output_inputs, read_directory, resolve_read_path
+from .path_policy import (
+    check_output_inputs,
+    read_directory,
+    resolve_read_path,
+    windows_filename_key,
+)
 
 
 _PAYLOAD_SUMMARY_RE = re.compile(
-    r"scene_data payload:\s+same=(\d+)\s+text_only=(\d+)\s+real_diff=(\d+)\s+unavailable=(\d+)"
+    r"scene_data payload:\s+same=(\d+)\s+text_only=(\d+)\s+real_diff=(\d+)\s+unavailable=(\d+)",
+    re.ASCII,
 )
 
 
@@ -92,10 +98,10 @@ def _format_timings(timings) -> str:
 
 def _print_tail(stage: str, stdout_text: str, stderr_text: str) -> None:
     lines = []
-    if stderr_text.strip():
+    if stderr_text.strip(C.UNICODE_WHITESPACE):
         lines.append(f"  {stage} stderr:")
         lines.extend("    " + line for line in stderr_text.splitlines()[-24:])
-    if stdout_text.strip():
+    if stdout_text.strip(C.UNICODE_WHITESPACE):
         lines.append(f"  {stage} stdout:")
         lines.extend("    " + line for line in stdout_text.splitlines()[-24:])
     if lines:
@@ -132,7 +138,7 @@ def _payload_stdout(stdout_text: str) -> str:
         parts = line.split(None, payload_index + 1)
         if len(parts) <= payload_index:
             continue
-        payload = str(parts[payload_index]).strip()
+        payload = str(parts[payload_index]).strip(C.UNICODE_WHITESPACE)
         if payload in {
             "text_only",
             "real_diff",
@@ -168,7 +174,7 @@ def _collect_pcks(path: str):
         return []
     return sorted(
         iter_files_by_ext(path, [".pck"], recursive=False),
-        key=lambda p: os.path.basename(p).casefold(),
+        key=lambda p: windows_filename_key(os.path.basename(p)),
     )
 
 
@@ -201,7 +207,8 @@ def _count_files_with_ext(path: str) -> int:
         return sum(
             1
             for entry in entries
-            if entry.is_file() and os.path.splitext(entry.name)[1].lower() == ".ss"
+            if entry.is_file()
+            and windows_filename_key(os.path.splitext(entry.name)[1]) == ".ss"
         )
     except OSError:
         return 0
@@ -589,8 +596,10 @@ def _test_one(
                 _print_tail("extract", out, err_text)
                 status = "FAIL"
                 detail = "extract failed"
-                if err_text.strip():
-                    detail += ": " + err_text.strip().splitlines()[-1]
+                if err_text.strip(C.UNICODE_WHITESPACE):
+                    detail += (
+                        ": " + err_text.strip(C.UNICODE_WHITESPACE).splitlines()[-1]
+                    )
             else:
                 extract_dir = _find_extract_dir(tmp_root)
                 if not extract_dir:
@@ -689,8 +698,8 @@ def _test_one(
                 )
                 detail_text = str(selected_attempt.get("payload_detail") or "")
                 if selected_attempt.get("allow_invalid"):
-                    detail_text = (
-                        f"--charset utf8 --allow-invalid {detail_text}".strip()
+                    detail_text = f"--charset utf8 --allow-invalid {detail_text}".strip(
+                        C.UNICODE_WHITESPACE
                     )
                 if not payload_ok:
                     print(
@@ -705,7 +714,9 @@ def _test_one(
                         str(selected_attempt.get("payload_stderr") or ""),
                     )
                     status = "FAIL"
-                    detail = f"profile={int(selected_profile):d} {detail_text}".strip()
+                    detail = f"profile={int(selected_profile):d} {detail_text}".strip(
+                        C.UNICODE_WHITESPACE
+                    )
                 else:
                     result = str(selected_attempt.get("result") or "PAYLOAD_SAME")
                     print(
@@ -715,7 +726,9 @@ def _test_one(
                     result_profile = int(selected_profile)
                     result_allow_invalid = bool(selected_attempt.get("allow_invalid"))
                     result_backend = selected_attempt["compile_backend"]
-                    detail = f"profile={int(selected_profile):d} {detail_text}".strip()
+                    detail = f"profile={int(selected_profile):d} {detail_text}".strip(
+                        C.UNICODE_WHITESPACE
+                    )
     finally:
         if tmp_root:
             step_started = time.perf_counter()

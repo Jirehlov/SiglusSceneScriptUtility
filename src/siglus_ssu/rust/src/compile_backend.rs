@@ -153,12 +153,12 @@ pub(crate) struct DecompileStringPool {
     pub(crate) carrier: Option<(usize, usize)>,
 }
 
-pub(crate) struct DecompileFrontend {
+pub(crate) struct SourceFrontend {
     form_table: form_table::FormTable,
     codes: Arc<codes::RuntimeCodes>,
 }
 
-impl DecompileFrontend {
+impl SourceFrontend {
     pub(crate) fn new(constants: Bound<'_, PyAny>) -> PyResult<Self> {
         let constants = config::parse_compile_constants(&constants)?;
         let codes = codes::RuntimeCodes::from_constants(&constants)
@@ -231,17 +231,26 @@ impl DecompileFrontend {
         matches
     }
 
-    pub(crate) fn declarations(&self, text: &str) -> Result<IaData, String> {
+    pub(crate) fn declarations<'a>(
+        &self,
+        texts: impl IntoIterator<Item = &'a str>,
+    ) -> Result<IaData, String> {
         let mut data = IaData::new(self.form_table.clone(), self.codes.clone());
-        let mut analyzer =
-            ia::IncAnalyzer::<false>::new(text, self.codes.forms.global.name.as_str());
-        let mut scratch = ia::IaScratch::default();
-        analyzer
-            .step1(&mut data, &mut scratch)
-            .map_err(|_| analyzer.error_str.clone())?;
-        analyzer
-            .step2(&mut data, &scratch)
-            .map_err(|_| analyzer.error_str.clone())?;
+        let mut includes = Vec::new();
+        for text in texts {
+            let mut analyzer =
+                ia::IncAnalyzer::<false>::new(text, self.codes.forms.global.name.as_str());
+            let mut scratch = ia::IaScratch::default();
+            analyzer
+                .step1(&mut data, &mut scratch)
+                .map_err(|_| analyzer.error_str.clone())?;
+            includes.push((analyzer, scratch));
+        }
+        for (mut analyzer, scratch) in includes {
+            analyzer
+                .step2(&mut data, &scratch)
+                .map_err(|_| analyzer.error_str.clone())?;
+        }
         data.inc_property_cnt = data.property_cnt;
         data.inc_command_cnt = data.command_cnt;
         Ok(data)
@@ -252,38 +261,7 @@ impl DecompileFrontend {
         declarations: &IaData,
         text: &str,
     ) -> Result<DecompileStringPool, String> {
-        let mut data = declarations.for_scene();
-        let mut ca = ca::CharacterAnalyzer::<false>::new_with_usage_tracking(false);
-        let first = ca.analyze_file_1(text).map_err(|_| ca.error_str.clone())?;
-        let second = ca
-            .analyze_file_2_with_stats::<false>(&first, &data)
-            .map_err(|_| ca.error_str.clone())?;
-        if !second.inc_text.is_empty() {
-            let mut analyzer = ia::IncAnalyzer::<false>::new(
-                &second.inc_text,
-                self.codes.forms.scene.name.as_str(),
-            );
-            let mut scratch = ia::IaScratch::default();
-            analyzer
-                .step1(&mut data, &mut scratch)
-                .map_err(|_| analyzer.error_str.clone())?;
-            analyzer
-                .step2(&mut data, &scratch)
-                .map_err(|_| analyzer.error_str.clone())?;
-        }
-        let expanded = ca
-            .analyze_line(&second.scene_text, &data.replace_tree)
-            .map_err(|_| ca.error_str.clone())?;
-        let mut lex = la::lex_scene_text::<false>(&expanded, &self.codes.la, None, None)
-            .map_err(|error| format!("lexer line {}", error.line))?;
-        let mut syntax = sa::SyntaxAnalyzer::new(&lex, &lex.unknown_list, &self.codes);
-        let root = syntax
-            .analyze(&mut data)
-            .map_err(|_| format!("{:?}", syntax.last))?;
-        let mut semantic = ma::SemanticAnalyzer::new(&mut data, &mut lex.str_list, &self.codes);
-        semantic
-            .analyze(root)
-            .map_err(|_| format!("{:?}", semantic.last))?;
+        let strings = analyze_scene(declarations, text, |scene| scene.strings)?;
         let source = la::lex_scene_text::<true>(text, &self.codes.la, None, None)
             .map_err(|error| format!("lexer line {}", error.line))?;
         let mut in_command = false;
@@ -298,8 +276,174 @@ impl DecompileFrontend {
             }
         }
         Ok(DecompileStringPool {
-            strings: lex.str_list,
+            strings,
             carrier: bracket,
+        })
+    }
+}
+
+struct AnalyzedScene<'a, 'src> {
+    root: &'a ast::AstNode<'src>,
+    declarations: &'a IaData,
+    strings: Vec<String>,
+    unknowns: &'src [String],
+    label_count: usize,
+    call_property_names: Vec<String>,
+}
+
+impl AnalyzedScene<'_, '_> {
+    fn build_dat(
+        self,
+        layout: &scene_dat::ScnHeaderLayout<'_>,
+        string_xor_multiplier: u16,
+    ) -> Result<Vec<u8>, String> {
+        let mut scene = bs::compile_root(
+            self.root,
+            self.declarations,
+            self.strings,
+            self.label_count,
+            self.call_property_names,
+            None,
+        )
+        .map_err(|error| format!("{} at line {}", error.code, error.line))?
+        .scene;
+        scene.str_sort_index = (0..scene.str_list.len()).collect();
+        scene_dat::build_scn_dat(layout, &scene, string_xor_multiplier, |_| {})
+    }
+}
+
+fn analyze_scene<T>(
+    declarations: &IaData,
+    text: &str,
+    output: impl FnOnce(AnalyzedScene<'_, '_>) -> T,
+) -> Result<T, String> {
+    let codes = &declarations.codes;
+    let mut data = declarations.for_scene();
+    let mut ca = ca::CharacterAnalyzer::<false>::new_with_usage_tracking(false);
+    let first = ca.analyze_file_1(text).map_err(|_| ca.error_str.clone())?;
+    let second = ca
+        .analyze_file_2_with_stats::<false>(&first, &data)
+        .map_err(|_| ca.error_str.clone())?;
+    if !second.inc_text.is_empty() {
+        let mut analyzer =
+            ia::IncAnalyzer::<false>::new(&second.inc_text, codes.forms.scene.name.as_str());
+        let mut scratch = ia::IaScratch::default();
+        analyzer
+            .step1(&mut data, &mut scratch)
+            .map_err(|_| analyzer.error_str.clone())?;
+        analyzer
+            .step2(&mut data, &scratch)
+            .map_err(|_| analyzer.error_str.clone())?;
+    }
+    let expanded = ca
+        .analyze_line(&second.scene_text, &data.replace_tree)
+        .map_err(|_| ca.error_str.clone())?;
+    let mut lex = la::lex_scene_text::<false>(&expanded, &codes.la, None, None)
+        .map_err(|error| format!("lexer line {}", error.line))?;
+    let mut syntax = sa::SyntaxAnalyzer::new(&lex, &lex.unknown_list, codes);
+    let root = syntax
+        .analyze(&mut data)
+        .map_err(|_| format!("{:?}", syntax.last))?;
+    let mut semantic = ma::SemanticAnalyzer::new(&mut data, &mut lex.str_list, codes);
+    let root = semantic
+        .analyze(root)
+        .map_err(|_| format!("{:?}", semantic.last))?;
+    let call_property_names = semantic.call_property_names;
+    Ok(output(AnalyzedScene {
+        root: &root,
+        declarations: &data,
+        strings: lex.str_list,
+        unknowns: &lex.unknown_list,
+        label_count: lex.label_list.len(),
+        call_property_names,
+    }))
+}
+
+#[pyclass(frozen, module = "siglus_ssu.native_accel")]
+pub(crate) struct DialogueProject(pub(crate) IaData);
+
+type DialogueAnalysis = (Option<Vec<String>>, Vec<i32>, Option<Vec<u8>>);
+
+#[pymethods]
+impl DialogueProject {
+    fn analyze_dialogues(
+        &self,
+        py: Python<'_>,
+        text: &str,
+        header_fields: Vec<String>,
+        header_size: usize,
+        string_xor_multiplier: u16,
+    ) -> PyResult<DialogueAnalysis> {
+        crate::catch_native_panic(|| {
+            py.detach(|| {
+                analyze_scene(&self.0, text, |scene| {
+                    let literal = !scene
+                        .unknowns
+                        .iter()
+                        .any(|name| matches!(name.as_str(), "print" | "namae"))
+                        && !(scene.unknowns.iter().any(|name| name == "add_namae")
+                            && scene
+                                .unknowns
+                                .iter()
+                                .any(|name| name == "set_auto_mode_moji_cnt"));
+                    let mut texts = Vec::new();
+                    let mut commands = Vec::new();
+                    let mut pending = vec![scene.root];
+                    while let Some(node) = pending.pop() {
+                        match node.payload {
+                            ast::AstPayload::Text { string_index } if literal => {
+                                texts.push(scene.strings[string_index].clone());
+                            }
+                            ast::AstPayload::DefCommand { command_id, .. }
+                                if command_id < self.0.inc_command_cnt =>
+                            {
+                                commands.push(command_id);
+                            }
+                            _ => {}
+                        }
+                        let start = pending.len();
+                        node.payload
+                            .visit_statement_children(|child| pending.push(child));
+                        pending[start..].reverse();
+                    }
+                    if literal {
+                        (Some(texts), commands, None)
+                    } else {
+                        let layout = scene_dat::ScnHeaderLayout {
+                            fields: &header_fields,
+                            header_size,
+                        };
+                        (
+                            None,
+                            commands,
+                            scene.build_dat(&layout, string_xor_multiplier).ok(),
+                        )
+                    }
+                })
+            })
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+        })
+    }
+
+    fn compile_scene(
+        &self,
+        py: Python<'_>,
+        text: &str,
+        header_fields: Vec<String>,
+        header_size: usize,
+        string_xor_multiplier: u16,
+    ) -> PyResult<Vec<u8>> {
+        crate::catch_native_panic(|| {
+            py.detach(|| {
+                let layout = scene_dat::ScnHeaderLayout {
+                    fields: &header_fields,
+                    header_size,
+                };
+                analyze_scene(&self.0, text, |scene| {
+                    scene.build_dat(&layout, string_xor_multiplier)
+                })?
+            })
+            .map_err(pyo3::exceptions::PyValueError::new_err)
         })
     }
 }

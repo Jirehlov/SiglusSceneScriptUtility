@@ -7,6 +7,7 @@ from .common import (
     read_bytes,
     open_atomic_output,
     content_digest,
+    parse_integer,
     parse_main_argv,
     prepare_batch_paths,
     missing_input_file,
@@ -76,9 +77,9 @@ def _compare_two(p1, p2):
 
 def _parse_number(text: str) -> int:
     try:
-        return int(text, 0)
+        return parse_integer(text, 0)
     except ValueError:
-        return int(text, 10)
+        return parse_integer(text)
 
 
 def _map_out_name(csv_path: str):

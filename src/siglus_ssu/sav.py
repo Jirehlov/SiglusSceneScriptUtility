@@ -3,11 +3,17 @@ import re
 import struct
 from . import const as C
 from .native_ops import xor_cycle_inplace, lzss_pack, lzss_unpack
-from .common import ascii_lower, content_digest, dn, open_atomic_output
+from .common import ascii_lower, content_digest, dn, open_atomic_output, parse_integer
 
 
-_GLOBAL_APPLY_INT_RE = re.compile(r"^(G|Z|cg_table|bgm_table)\[(\d+)\]\s*:\s*(.*?)\s*$")
-_GLOBAL_APPLY_CHRKOE_RE = re.compile(r"^chrkoe\[(\d+)\]\.look_flag\s*:\s*(.*?)\s*$")
+_GLOBAL_APPLY_INDEX = rf"\[([{C.UNICODE_DECIMAL_RANGES}]+)\]"
+_GLOBAL_APPLY_VALUE = rf"[{C.UNICODE_WHITESPACE}]*:(.*)"
+_GLOBAL_APPLY_INT_RE = re.compile(
+    rf"(G|Z|cg_table|bgm_table){_GLOBAL_APPLY_INDEX}{_GLOBAL_APPLY_VALUE}"
+)
+_GLOBAL_APPLY_CHRKOE_RE = re.compile(
+    rf"chrkoe{_GLOBAL_APPLY_INDEX}\.look_flag{_GLOBAL_APPLY_VALUE}"
+)
 
 
 def _zstr_u16(b):
@@ -810,14 +816,14 @@ def _decode_global_txt(blob):
 
 
 def _parse_global_apply_value(value, line_no):
-    v = str(value).strip()
-    vl = v.casefold()
+    v = str(value).strip(C.UNICODE_WHITESPACE)
+    vl = ascii_lower(v)
     if vl == "true":
         return 1
     if vl == "false":
         return 0
     try:
-        return int(v, 0)
+        return parse_integer(v, 0)
     except ValueError as exc:
         raise ValueError(f"global.txt:{line_no}: invalid value: {v}") from exc
 
@@ -826,18 +832,18 @@ def _parse_global_txt_updates(txt_blob):
     updates = {k: {} for k in ("G", "Z", "cg_table", "bgm_table")}
     chrkoe = {}
     for line_no, line in enumerate(_decode_global_txt(txt_blob).splitlines(), 1):
-        s = line.strip()
+        s = line.strip(C.UNICODE_WHITESPACE)
         if not s:
             continue
-        m = _GLOBAL_APPLY_INT_RE.match(s)
+        m = _GLOBAL_APPLY_INT_RE.fullmatch(s)
         if m:
             key = m.group(1)
-            idx = int(m.group(2), 10)
+            idx = parse_integer(m.group(2))
             updates[key][idx] = _parse_global_apply_value(m.group(3), line_no)
             continue
-        m = _GLOBAL_APPLY_CHRKOE_RE.match(s)
+        m = _GLOBAL_APPLY_CHRKOE_RE.fullmatch(s)
         if m:
-            idx = int(m.group(1), 10)
+            idx = parse_integer(m.group(1))
             chrkoe[idx] = 1 if _parse_global_apply_value(m.group(2), line_no) else 0
     return updates, chrkoe
 

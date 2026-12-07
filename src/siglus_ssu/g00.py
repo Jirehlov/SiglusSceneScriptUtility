@@ -5,7 +5,7 @@ import re
 from collections import Counter, OrderedDict
 from io import BytesIO
 from pathlib import Path
-from . import const as C
+from . import ascii_lower, const as C
 from .native_ops import (
     lzss_unpack,
     lzss_pack,
@@ -21,6 +21,7 @@ from .common import (
     first_option_token,
     is_option_token,
     open_atomic_output,
+    parse_integer,
     read_bytes,
     split_end_of_options,
 )
@@ -166,7 +167,11 @@ def _type2_unp_and_cuts(d: bytes):
     return w, h, cut_cnt, comp_off, unp, cuts
 
 
-_G00_SPEC_RE = re.compile(r"^(?P<path>.+?\.g00)(?::cut(?P<cut>\d+))?$", re.IGNORECASE)
+_G00_SPEC_RE = re.compile(
+    rf"^(?P<path>.+?\.g00)(?::cut(?P<cut>[{C.UNICODE_DECIMAL_RANGES}]+))?$",
+    re.ASCII | re.IGNORECASE,
+)
+_IMAGE_CUT_RE = re.compile(rf"^(.*)_cut([{C.UNICODE_DECIMAL_RANGES}]{{3,}})$")
 
 
 def _parse_g00_spec(s: str):
@@ -176,7 +181,7 @@ def _parse_g00_spec(s: str):
     raw_path = Path(m.group("path"))
     p = Path(resolve_read_path(raw_path, kind="file"))
     cut_s = m.group("cut")
-    cut = int(cut_s, 10) if cut_s is not None else None
+    cut = parse_integer(cut_s) if cut_s is not None else None
     label = raw_path.stem
     if cut is not None:
         label = f"{label}_cut{cut:03d}"
@@ -464,7 +469,7 @@ def iter_g00(p):
         validate_input_paths(
             Path(entry.path)
             for entry in entries
-            if entry.is_file() and entry.name.lower().endswith(".g00")
+            if entry.is_file() and ascii_lower(entry.name).endswith(".g00")
         )
     )
 
@@ -530,18 +535,18 @@ def run_extract(inp, out_dir, trim: bool = False):
 
 def _img_base_and_cut(p: Path):
     stem = p.stem
-    m = re.match(r"^(.*)_cut(\d{3,})$", stem)
+    m = _IMAGE_CUT_RE.match(stem)
     if m:
-        return m.group(1), int(m.group(2))
+        return m.group(1), parse_integer(m.group(2))
     return stem, None
 
 
 def _is_image_file(p: Path) -> bool:
-    return p.suffix.lower() in _IMAGE_SUFFIXES
+    return ascii_lower(p.suffix) in _IMAGE_SUFFIXES
 
 
 def _is_jpeg_file(p: Path) -> bool:
-    return p.suffix.lower() in _JPEG_SUFFIXES
+    return ascii_lower(p.suffix) in _JPEG_SUFFIXES
 
 
 def _load_image_bgra(p: Path):
@@ -680,7 +685,7 @@ def _resolve_create_out(inp: Path, out_arg, base_name: str):
     outp = Path(out_arg)
     if outp.exists() and outp.is_dir():
         return outp / f"{base_name}.g00"
-    if outp.suffix.lower() == ".g00" or (outp.exists() and outp.is_file()):
+    if ascii_lower(outp.suffix) == ".g00" or (outp.exists() and outp.is_file()):
         out_dir = outp.parent
         if out_dir:
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -894,17 +899,17 @@ def _strip_json_comments(text: str) -> str:
 
 
 def _is_layout_file(p: Path) -> bool:
-    name = p.name.lower()
+    name = ascii_lower(p.name)
     return name.endswith(_LAYOUT_FILE_SUFFIXES)
 
 
 def _layout_base_name(p: Path) -> str:
     name = p.name
-    lower_name = name.lower()
+    lower_name = ascii_lower(name)
     for suf in reversed(_LAYOUT_FILE_SUFFIXES):
         if lower_name.endswith(suf):
             name = name[: -len(suf)]
-            lower_name = name.lower()
+            lower_name = ascii_lower(name)
             break
     for suf in _LAYOUT_BASE_STRIP_SUFFIXES:
         if lower_name.endswith(suf):
@@ -1392,7 +1397,7 @@ def _resolve_compose_dir(out_arg, default_dir: Path):
     out_dir = Path(out_arg)
     if out_dir.exists() and out_dir.is_file():
         raise ValueError("output must be a directory when input is a directory")
-    if out_dir.suffix.lower() == ".g00":
+    if ascii_lower(out_dir.suffix) == ".g00":
         raise ValueError("output must be a directory when input is a directory")
     out_dir.mkdir(parents=True, exist_ok=True)
     return out_dir
@@ -1653,7 +1658,7 @@ def _parse_compose_args(args):
             if i + 1 >= len(option_args) or is_option_token(option_args[i + 1]):
                 return None
             try:
-                type_opt = int(option_args[i + 1], 0)
+                type_opt = parse_integer(option_args[i + 1], 0)
             except Exception:
                 return None
             i += 2

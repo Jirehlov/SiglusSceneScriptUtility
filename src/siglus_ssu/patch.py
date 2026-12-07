@@ -6,6 +6,7 @@ import json
 import hashlib
 import struct
 from bisect import bisect_right
+from . import ascii_lower, const as C
 from .common import (
     read_bytes,
     open_atomic_output,
@@ -48,8 +49,8 @@ def _derive_key_from_file(p: str, input_path: str) -> bytes:
 
 
 def parse_input_key(arg: str, input_path: str) -> bytes:
-    s = str(arg or "").strip()
-    low = s.casefold()
+    s = str(arg or "").strip(C.UNICODE_WHITESPACE)
+    low = ascii_lower(s)
     if low.startswith("key="):
         return parse_exe_el_key_text(s.split("=", 1)[1])
     if low.startswith("angou="):
@@ -64,7 +65,7 @@ def _default_out_path(in_exe: str, tag: str, upper: bool = True) -> str:
     stem, ext = os.path.splitext(bn)
     if not ext:
         ext = ".exe"
-    t = re.sub(r"[^0-9A-Za-z_\-]+", "", str(tag or "").strip())
+    t = re.sub(r"[^0-9A-Za-z_\-]+", "", str(tag or ""))
     if not t:
         t = "LANG"
     if upper:
@@ -157,7 +158,7 @@ def _find_loc_function_start_from_starts(text_data: bytes, starts, ref_rel_off: 
 
 def _find_text_section(layout):
     for sec in layout["sections"]:
-        if sec["name"].casefold() == ".text":
+        if ascii_lower(sec["name"]) == ".text":
             return sec
     raise RuntimeError("Could not locate the .text section in SiglusEngine.exe.")
 
@@ -382,7 +383,7 @@ def _loc_state(data: bytearray, func_off: int, branch):
 
 
 def _parse_loc_mode(v: str) -> bool:
-    s = str(v or "").strip()
+    s = str(v or "").strip(C.UNICODE_WHITESPACE)
     if s == "0":
         return False
     if s == "1":
@@ -572,7 +573,7 @@ def _find_va_refs(data: bytes, layout, va: int):
     needle = struct.pack("<I", int(va) & 0xFFFFFFFF)
     hits = []
     for sec in layout["sections"]:
-        name = str(sec["name"]).lower()
+        name = ascii_lower(sec["name"])
         if name not in (".text", ".rdata", ".data", "_rdata"):
             continue
         start = int(sec["raw_offset"])
@@ -596,7 +597,7 @@ def _is_code_ref(layout, off: int):
     if not sec:
         return False
     return (
-        str(sec["name"]).lower() == ".text"
+        ascii_lower(sec["name"]) == ".text"
         or (int(sec["characteristics"]) & 0x20000000) != 0
     )
 
@@ -1080,10 +1081,10 @@ def _validate_lang_config(obj):
 
 
 def _load_lang_config(spec: str):
-    text = str(spec or "").strip()
+    text = str(spec or "").strip(C.UNICODE_WHITESPACE)
     if not text:
         raise ValueError("missing value for --lang")
-    key = text.lower()
+    key = ascii_lower(text)
     if key in _LANG_PRESETS:
         suffix, config = _LANG_PRESETS[key]
         return key, suffix, _validate_lang_config(dict(config)), ""
@@ -1351,7 +1352,7 @@ def main(argv):
     if args.revert and args.allow_partial:
         sys.stderr.write("--revert cannot be combined with --allow-partial\n")
         return 2
-    if output_given and not str(args.output).strip():
+    if output_given and not str(args.output).strip(C.UNICODE_WHITESPACE):
         sys.stderr.write("-o/--output requires a non-empty path\n")
         return 2
     if args.inplace and output_given:
@@ -1407,10 +1408,11 @@ def main(argv):
                 "label": "positional",
                 "path": args.key if os.path.isfile(str(args.key or "")) else "",
             }
-            arg_text = str(args.key or "").strip()
-            if arg_text.casefold().startswith("key="):
+            arg_text = str(args.key or "").strip(C.UNICODE_WHITESPACE)
+            key_arg = ascii_lower(arg_text)
+            if key_arg.startswith("key="):
                 key_source["kind"] = "key_literal"
-            elif arg_text.casefold().startswith("angou="):
+            elif key_arg.startswith("angou="):
                 key_source["kind"] = "angou_literal"
                 key_source["angou"] = arg_text.split("=", 1)[1]
         else:

@@ -374,7 +374,7 @@ Key lookup tries the explicit source, the input PCK's embedded keys, the input d
 
 Encrypted `Gameexe.dat` requires a configuration assignment on each nonblank line after comment removal. For example, `#WINDOW_XSIZE=640`. The `#` is optional. Names begin with an ASCII letter, digit, or underscore and may also contain periods, brackets, hyphens, spaces, and tabs. Values may contain Unicode. Decryption fails if keys produce different valid texts.
 
-Text keys from `暗号.dat` and `angou=text` can differ from official Windows conversion. For existing official files, prefer the matching engine executable or its raw key. Embedded `暗号.dat` supports UTF-16 or UTF-32 with a BOM. A 16-byte `key.txt` is read as binary; other text keys are parsed as `0xNN`, two-digit hex, then decimal, taking the first 16 matches from the first applicable format. Thus sixteen `10` tokens mean hex `0x10` bytes.
+Text keys from `暗号.dat` and `angou=text` can differ from official Windows conversion. For existing official files, prefer the matching engine executable or its raw key. Embedded `暗号.dat` supports UTF-16 or UTF-32 with a BOM. A 16-byte `key.txt` is read as binary; other text keys are parsed as `0xNN`, two-digit hex, then decimal, taking the first 16 matches from the first applicable format. The decimal format uses the fixed decimal digit ranges defined in the project. Thus sixteen `10` tokens mean hex `0x10` bytes.
 
 ```bash
 siglus-ssu -x /path/to/Scene.pck --angou /path/to/SiglusEngine.exe
@@ -444,14 +444,16 @@ siglus-ssu -a --apply /path/to/savedata/global.sav
 siglus-ssu -a --word /path/to/Scene.pck /path/to/counts.csv
 ```
 
+The counter classifies characters using fixed code-point ranges defined in the project.
+
 Counts are dialogue units, not a universal linguistic word count:
 
-- Han, Hiragana, Katakana, and Bopomofo count per character. A halfwidth Katakana base plus voiced/semi-voiced mark counts as one.
+- Han, Hiragana, Katakana, and Bopomofo count per character, including iteration marks such as `々`. A halfwidth Katakana base plus voiced/semi-voiced mark counts as one.
 - Hangul, other letters, and numbers count by contiguous word run.
 - Internal apostrophes, hyphens, and underscores join word runs. Internal `.`, `,`, `/`, `:`, and fullwidth equivalents join numeric runs when surrounded by decimal digits.
-- Punctuation, whitespace, emoji, and other symbols add no units.
+- Punctuation, whitespace, combining marks, emoji, and other symbols add no units.
 
-The counter evaluates `print` text built from string literals by concatenation or repetition. Repeat counts can use integer literals, unary signs, and integer addition, subtraction, and multiplication.
+The counter evaluates `print` text built from string literals by concatenation or repetition. Repeat counts can use integer literals, unary signs, and integer addition, subtraction, and multiplication. A call to the integer form of `print` counts as one dialogue unit regardless of the value.
 
 | CSV column | Meaning |
 |---|---|
@@ -462,7 +464,9 @@ The counter evaluates `print` text built from string literals by concatenation o
 | `dialogue_count` | Total dialogue units. |
 | `error` | Reason for an incomplete row, if any. |
 
-If a dialogue expression cannot be evaluated statically, the command skips that entry and marks the scene as `partial`. Totals include the counts from both `ok` and `partial` rows. Failed or unavailable rows have empty counts. The command writes incomplete results before returning `1`. A missing or unreadable declared source section produces `ss_status=unavailable` and source totals `N/A`; a PCK without embedded sources produces only DAT rows, `ss_status=not_embedded`, and succeeds if all DAT files were counted. Source counting stops at DOS EOF as in compilation.
+When the counter resolves dialogue from arguments to a user-defined command, it counts the dialogue in the calling scene. A command can contribute zero when the counter can prove that it has no callers or that all of its calls produce empty text.
+
+The command marks a scene as `partial` when it cannot determine the full dialogue count statically. It skips recognized runtime name placeholders such as `％Ａ０` in full, including the character index, and counts the fixed text around them. It skips expressions whose contribution cannot be determined. Totals include the counts from both `ok` and `partial` rows. Failed or unavailable rows have empty counts. The command writes incomplete results before returning `1`. A missing or unreadable declared source section produces `ss_status=unavailable` and source totals `N/A`; a PCK without embedded sources produces only DAT rows, `ss_status=not_embedded`, and succeeds if all DAT files were counted. Source counting stops at DOS EOF as in compilation.
 
 ---
 
@@ -559,7 +563,7 @@ Scene scan or OVK index errors stop the command before it writes the CSV or audi
 
 The collector follows the compiled control flow and associates a voice with the window and submessage at the call. `next_msg()` ends the current submessage. When `multi_msg()` explicitly groups several submessages under one voice and a shared name, the collector records each confirmed submessage with that name. The collector resolves the selected window, stage aliases, and indexes from the script. It tracks each identifiable window separately across selection changes. It also collects known text from the same explicit backlog record across window breaks. The collector can recover fields from a record that explicitly writes the same voice reference after playback, follows the playback along a single path with no intervening dialogue, and ends with `msgbk.go_next_msg()`. The collector can also use the known fields of a completed record for standalone playback when the record explicitly writes the same voice reference and its call is the playback’s only predecessor. `msgbk.insert_msg()` adds text to the active record when the record is known to be empty of text and pictures. With automatic backlog recording enabled and the window identified, an automatic print can also supply text to that empty record.
 
-When the script closes a window, immediately plays a voice and waits, and then opens a message block on the same window, the CSV records the playback's voice number and call location. The collector can follow a stage transition between a newly opened voice message and its speaker when the automatic backlog record stays intact. It can retain text across a window switch when the intervening code writes no more dialogue and the script clears the window before the next voiced message. Within a message block, the collector can carry the speaker name across `pp()`. It can also associate displayed dialogue with blocking playback immediately followed by `clear()` on the same window.
+When the script closes a window, immediately plays a voice and waits, and then opens a message block on the same window, the CSV records the playback's voice number and call location. The collector can follow a stage transition between a newly opened voice message and its speaker when the automatic backlog record stays intact. It can retain text across a window switch when the intervening code writes no more dialogue and the script clears the window before the next voiced message. Within a message block, the collector can carry the speaker name across `pp()`. It can also associate displayed dialogue with blocking playback immediately followed by `clear()` on the same window. A mobile `__IAPP_DUMMY` caption in normal mode can supply dialogue for immediately following playback with an explicit wait.
 
 When a custom dialogue command consistently writes the same speaker and text to the backlog or the message window, the collector can resolve those fields from the compiled code. It evaluates string operations and scalar helper calls, including text returned to the caller's `print()`. A command that starts a backlog record and explicitly writes a voice and its dialogue can supply the fields for that voice. After a message starts with voice playback, the collector can follow a custom speaker command whose returning paths all use the same unmodified string argument to set the current window’s speaker.
 

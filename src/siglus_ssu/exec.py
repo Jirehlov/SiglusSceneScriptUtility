@@ -2,7 +2,13 @@ import os
 import sys
 import subprocess
 import datetime
-from .common import split_end_of_options, first_option_token, quote_ss_text
+from . import ascii_lower, const as C
+from .common import (
+    split_end_of_options,
+    first_option_token,
+    parse_integer,
+    quote_ss_text,
+)
 from .path_policy import resolve_read_path
 
 
@@ -35,17 +41,15 @@ def main(argv):
         return 1
     ss_name = _strip_outer_quotes(ss_name)
     zlabel = _strip_outer_quotes(zlabel)
-    ss = ss_name[:-3] if ss_name.lower().endswith(".ss") else ss_name
-    if not ss.strip() or os.path.basename(ss_name) != ss_name:
+    ss = ss_name[:-3] if ascii_lower(ss_name).endswith(".ss") else ss_name
+    if not ss.strip(C.UNICODE_WHITESPACE) or os.path.basename(ss_name) != ss_name:
         sys.stderr.write(f"Invalid scene name: {ss_name}\n")
         return 2
-    label = str(zlabel).strip()
-    label = label.removeprefix("#")
-    if label.lower().startswith("z"):
+    label = str(zlabel).strip(C.UNICODE_WHITESPACE).removeprefix("#")
+    if label.startswith(("z", "Z")):
         label = label[1:]
-    label = label.strip()
     try:
-        label_i = int(label, 10)
+        label_i = parse_integer(label.strip(C.UNICODE_WHITESPACE))
     except ValueError:
         label_i = None
     if label_i is None or label_i < 0:

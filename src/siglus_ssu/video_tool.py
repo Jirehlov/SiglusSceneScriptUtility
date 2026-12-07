@@ -1,10 +1,12 @@
 import struct
 import os
+from . import ascii_lower, const as C, video
 from .common import (
     collect_batch_files,
     eprint,
     fmt_kv,
     hint_help,
+    parse_integer,
     parse_main_argv,
     prepare_batch_paths,
     run_batch,
@@ -12,7 +14,6 @@ from .common import (
     first_option_token,
     is_option_token,
 )
-from . import video
 from .path_policy import resolve_read_path, validate_input_paths
 
 
@@ -49,13 +50,13 @@ def _confirm_overwrite(path):
     eprint(f"warning: output file already exists: {path}")
     eprint("Overwrite? [y/N]")
     try:
-        return input().strip().lower() in {"y", "yes"}
+        return ascii_lower(input().strip(C.UNICODE_WHITESPACE)) in {"y", "yes"}
     except (EOFError, OSError, KeyboardInterrupt):
         return False
 
 
 def _analyze_one(path):
-    if os.path.splitext(path)[1].lower() != ".omv":
+    if ascii_lower(os.path.splitext(path)[1]) != ".omv":
         eprint("error: unsupported file type (expected .omv)")
         return 1
     try:
@@ -167,27 +168,29 @@ def main(argv):
         refer_path = None
 
         def _parse_flags_spec(s):
-            s = str(s).strip()
+            s = str(s).strip(C.UNICODE_WHITESPACE)
             if ":" not in s:
                 if "," in s:
                     raise ValueError(
                         "flags list needs ranges: use start-end:0xXXXXXX,..."
                     )
-                return int(s, 0)
-            parts = [p.strip() for p in s.split(",") if p.strip()]
+                return parse_integer(s, 0)
+            parts = (p.strip(C.UNICODE_WHITESPACE) for p in s.split(","))
             out = []
-            for p in parts:
-                lr, vr = p.split(":", 1)
-                vr = int(vr.strip(), 0) & 0xFFFFFF00
-                lr = lr.strip()
-                if "-" in lr:
-                    a, b = lr.split("-", 1)
-                    a = int(a.strip()) if a.strip() else 0
-                    b = int(b.strip()) if b.strip() else None
-                    out.append((a, b, vr))
+            for part in filter(None, parts):
+                bounds, flags = part.split(":", 1)
+                value = parse_integer(flags.strip(C.UNICODE_WHITESPACE), 0) & 0xFFFFFF00
+                bounds = bounds.strip(C.UNICODE_WHITESPACE)
+                if "-" in bounds:
+                    start, end = (
+                        bound.strip(C.UNICODE_WHITESPACE)
+                        for bound in bounds.split("-", 1)
+                    )
+                    first = parse_integer(start) if start else 0
+                    last = parse_integer(end) if end else None
                 else:
-                    a = int(lr)
-                    out.append((a, a, vr))
+                    first = last = parse_integer(bounds)
+                out.append((first, last, value))
             return out
 
         positional = []
@@ -199,7 +202,7 @@ def main(argv):
                     eprint("error: --mode expects a value")
                     return 2
                 try:
-                    mode_override = int(argv[i + 1], 0)
+                    mode_override = parse_integer(argv[i + 1], 0)
                 except ValueError:
                     eprint("error: --mode expects an integer")
                     return 2
@@ -237,7 +240,7 @@ def main(argv):
             hint_help()
             return 2
         outp = positional[1]
-        if not str(outp).strip():
+        if not str(outp).strip(C.UNICODE_WHITESPACE):
             eprint("error: output path must not be empty")
             return 2
         try:
@@ -309,7 +312,7 @@ def main(argv):
     )
     if rc is not None:
         return rc
-    if not src_is_dir and os.path.splitext(inp)[1].lower() != ".omv":
+    if not src_is_dir and ascii_lower(os.path.splitext(inp)[1]) != ".omv":
         eprint("error: unsupported file type (expected .omv)")
         return 1
     files, rc = collect_batch_files(inp, src_is_dir, [".omv"], "no .omv files found")

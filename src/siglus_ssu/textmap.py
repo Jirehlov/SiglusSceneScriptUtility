@@ -298,7 +298,9 @@ def collect_dialogue_texts(text: str, iad_base):
         return _constant_text(values[0])
 
     texts = []
-    pending = [root]
+    command_ids = []
+    statements_only = "print" not in unknown_list
+    pending = [(root or {}).get("sentense_list") if statements_only else root]
     while pending:
         node = pending.pop()
         if isinstance(node, list):
@@ -309,6 +311,10 @@ def collect_dialogue_texts(text: str, iad_base):
                 atom = (node.get("text") or {}).get("atom") or {}
                 opt = _int_value(atom.get("opt"))
                 texts.append(str_list[opt] if 0 <= opt < len(str_list) else None)
+            elif nt == C.NT_S_DEF_CMD:
+                command_id = node["def_cmd"]["cmd_id"]
+                if command_id < iad_base["inc_command_cnt"]:
+                    command_ids.append(command_id)
             elif (
                 nt == C.NT_ELM_ELEMENT
                 and node.get("element_type") == C.ET_COMMAND
@@ -319,10 +325,23 @@ def collect_dialogue_texts(text: str, iad_base):
                 opt = _int_value(atom.get("opt"))
                 if 0 <= opt < len(unknown_list) and unknown_list[opt] == "print":
                     args = (node.get("arg_list") or {}).get("arg") or []
-                    texts.append(_constant_string(args[0].get("exp")) if args else None)
-            if "atom" not in node:
+                    expression = args[0].get("exp") if args else None
+                    texts.append(
+                        1
+                        if expression is not None and expression["tmp_form"] == C.FM_INT
+                        else _constant_string(expression)
+                    )
+            if statements_only:
+                pending.extend(reversed(tuple(SA.statement_blocks(node, nt))))
+            elif "atom" not in node:
                 pending.extend(reversed(node.values()))
-    return texts
+    return (
+        texts,
+        command_ids,
+        "namae" in unknown_list
+        or "add_namae" in unknown_list
+        and "set_auto_mode_moji_cnt" in unknown_list,
+    )
 
 
 class _StringRepeat:
@@ -397,7 +416,33 @@ def _constant_binary(opr, left, right):
     return None
 
 
+def _literal_dat_dialogue_texts(bundle):
+    fm_str = C.resolve_form_code(C.FM_STR)
+    strings = bundle["str_list"]
+    texts = []
+    previous = None
+    for event in bundle.get("trace") or ():
+        op = event["op"]
+        if op == "CD_TEXT":
+            if (
+                previous is None
+                or previous["op"] != "CD_PUSH"
+                or previous["form"] != fm_str
+            ):
+                return None
+            texts.append((strings[previous["value"]], event["ofs"]))
+        elif op == "CD_COMMAND" and _is_trace_command_base(event, "print"):
+            return None
+        previous = event
+    return texts
+
+
 def iter_dat_string_uses(bundle, *, with_text=False, global_elements=None):
+    if with_text:
+        texts = _literal_dat_dialogue_texts(bundle)
+        if texts is not None:
+            yield from texts
+            return
     meta = bundle.get("meta") or {}
     context = bundle.get("pack_context") or {}
     scope = new_call_scope(bundle.get("command_ranges") or {})
@@ -460,7 +505,11 @@ def iter_dat_string_uses(bundle, *, with_text=False, global_elements=None):
                 used_value = state.stack[-1].get("string_use")
         elif op == "CD_COMMAND":
             if _is_trace_command_base(event, "print"):
-                kind = TEXTMAP_KIND_DIALOGUE
+                layout = event["arg_layout"]
+                if with_text and len(layout) == 1 and layout[0]["form"] == fm_int:
+                    yield 1, event["ofs"]
+                else:
+                    kind = TEXTMAP_KIND_DIALOGUE
             elif not with_text and _is_trace_command_base(event, "set_namae"):
                 kind = TEXTMAP_KIND_NAME
             if kind is not None:
@@ -469,7 +518,7 @@ def iter_dat_string_uses(bundle, *, with_text=False, global_elements=None):
                     used_value = args[0]
         if kind is not None:
             if with_text:
-                yield kind, _constant_text(used_value)
+                yield _constant_text(used_value), event["ofs"]
             else:
                 yield kind, _string_use_fragments(used_value)
         state.apply_event(event, scope)

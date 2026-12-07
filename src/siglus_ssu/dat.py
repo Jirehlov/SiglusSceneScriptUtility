@@ -44,12 +44,17 @@ from .common import (
 )
 
 
-def decode_xor_utf16le_strings(dat, idx_pairs, blob_ofs, blob_end):
+def decode_xor_utf16le_strings(dat, idx_pairs, blob_ofs, blob_end, *, indices=None):
     out = []
     if blob_ofs < 0 or blob_end < blob_ofs or blob_ofs > len(dat):
         return out
     blob_end = max(0, min(blob_end, len(dat)))
-    for si, (o, ln) in enumerate(idx_pairs):
+    selected = (
+        enumerate(idx_pairs)
+        if indices is None
+        else ((index, idx_pairs[index]) for index in indices)
+    )
+    for si, (o, ln) in selected:
         if o < 0 or ln < 0:
             out.append("")
             continue
@@ -253,6 +258,7 @@ def dat_disassembly_bundle(
 ):
     try:
         payload_trace = trace_profile == "payload"
+        literal_dialogues = trace_profile == "literal_dialogues"
         if len(blob) < C.SCN_HDR_SIZE:
             return None
         if (
@@ -290,30 +296,13 @@ def dat_disassembly_bundle(
             return None
         scn = blob[so : so + ss]
         str_idx = meta["str_index_list"]
+        str_blob_ofs = h.get("str_list_ofs", 0)
         str_blob_end = meta["str_blob_end"]
-        str_list = None
-        if str_idx and (
-            payload_trace or (trace_profile == "decompile" and not emit_text)
-        ):
-            from .native_ops import decode_payload_strings_native
-
-            str_list = decode_payload_strings_native(
-                blob, str_idx, h.get("str_list_ofs", 0), str_blob_end
-            )
-        if str_list is None:
-            str_list = (
-                decode_xor_utf16le_strings(
-                    blob, str_idx, h.get("str_list_ofs", 0), str_blob_end
-                )
-                if str_idx
-                else []
-            )
         label_list = meta["label_list"]
         z_label_list = meta["z_label_list"]
         parse_status = {}
         parameters = dict(
             scn=scn,
-            str_list=str_list,
             label_list=label_list,
             z_label_list=z_label_list,
             cmd_label_list=meta.get("cmd_label_list"),
@@ -331,6 +320,38 @@ def dat_disassembly_bundle(
         )
         if koe_filter:
             parameters["koe_filter"] = koe_filter
+        if literal_dialogues:
+            if is_native_available():
+                result = disassemble_scn_bytes_native(
+                    {**parameters, "str_list": [], "string_count": len(str_idx)},
+                    annotation_budget,
+                    parse_status,
+                )
+                if parse_status.get("literal_dialogues") and parse_status["complete"]:
+                    return {
+                        "literal_dialogues": decode_xor_utf16le_strings(
+                            blob, str_idx, str_blob_ofs, str_blob_end, indices=result[1]
+                        ),
+                        "complete": validated or scn_structure_valid(blob),
+                    }
+                parse_status.clear()
+            parameters["trace_profile"] = None
+        str_list = None
+        if str_idx and (
+            payload_trace or (trace_profile == "decompile" and not emit_text)
+        ):
+            from .native_ops import decode_payload_strings_native
+
+            str_list = decode_payload_strings_native(
+                blob, str_idx, str_blob_ofs, str_blob_end
+            )
+        if str_list is None:
+            str_list = (
+                decode_xor_utf16le_strings(blob, str_idx, str_blob_ofs, str_blob_end)
+                if str_idx
+                else []
+            )
+        parameters["str_list"] = str_list
         result = disassemble_scn_bytes_native(
             parameters,
             annotation_budget,
@@ -504,13 +525,13 @@ def _write_support_inc_lines(root, lines):
     merged = []
     seen = set()
     for decl in lines:
-        text = decl.strip()
+        text = decl.strip(C.UNICODE_WHITESPACE)
         if not text or text in seen:
             continue
         seen.add(text)
         merged.append(text)
     if merged:
-        write_text(out_path, "\n".join(merged).rstrip() + "\n", enc="utf-8")
+        write_text(out_path, "\n".join(merged) + "\n", enc="utf-8")
 
 
 def _write_decompiled_ss(dat_path, bundle, out_dir, hints):
