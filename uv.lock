@@ -154,7 +154,7 @@ wheels = [
 
 [[package]]
 name = "siglus-ssu"
-version = "0.5.9"
+version = "0.5.10"
 source = { editable = "." }
 
 [package.dev-dependencies]

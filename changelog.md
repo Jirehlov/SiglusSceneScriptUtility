@@ -3,6 +3,16 @@
 All notable changes to this project will be documented in this file.
 
 
+## [v0.5.10] - 2026-12-08
+
+- In memory of Jun Maeda.
+- Added `-c --check` to validate scene sources, `Gameexe.ini`, and global command linking without writing build artifacts.
+- Added constant profile `11` for compiling and decompiling empty global `#property` declarations.
+- Improved `-k` voice collection across custom dialogue commands, message windows, and backlog records. The CSV keeps distinct speaker and dialogue pairs for each voice number.
+- Improved `-a --word` counting for dialogue produced by user-defined commands. The command now reports partial counts for scenes with unresolved dialogue. The bundled Unicode 18.0.0 character data is distributed under Unicode-3.0.
+- PCK extraction now saves available embedded sources and writes encrypted scene data as `.enc` files when no usable decryption key is available.
+
+
 ## [v0.5.9] - 2026-11-24
 
 - Added LSP requests `siglus/setReadFlag` and `siglus/setReadFlags` to mark individual flags or batches as read or unread in `read.sav`.
