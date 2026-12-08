@@ -254,9 +254,8 @@ def main(argv):
             or os.path.splitext(outp)[1] == ""
         )
         if treat_dir:
-            dir_path = outp.rstrip("/\\") or outp
             stem = os.path.splitext(os.path.basename(inp))[0]
-            outp2 = os.path.join(dir_path, stem + ".omv")
+            outp2 = os.path.join(outp, stem + ".omv")
         else:
             outp2 = outp
         if refer_path is not None:

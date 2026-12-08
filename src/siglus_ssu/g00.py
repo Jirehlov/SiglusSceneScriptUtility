@@ -81,13 +81,9 @@ def _trim_image_edges(img):
 
 
 def lzss(b: bytes) -> bytes:
-    if len(b) < 8:
+    if not b:
         raise ValueError("lzss short")
-    _, org = struct.unpack_from("<II", b, 0)
-    out = lzss_unpack(b)
-    if org and len(out) != org:
-        raise ValueError("lzss eof")
-    return out
+    return lzss_unpack(b)
 
 
 def de_xor(b: bytes) -> bytes:
@@ -932,24 +928,28 @@ def _find_layout_sidecar(inp_p: Path):
     return None
 
 
+def _layout_integer(value):
+    return parse_integer(value) if isinstance(value, str) else int(value)
+
+
 def _parse_json_xy(obj, field_name: str):
     if obj is None:
         return None
     if isinstance(obj, dict):
         if "x" in obj and "y" in obj:
-            return int(obj["x"]), int(obj["y"])
+            return _layout_integer(obj["x"]), _layout_integer(obj["y"])
     if isinstance(obj, (list, tuple)) and len(obj) == 2:
-        return int(obj[0]), int(obj[1])
+        return _layout_integer(obj[0]), _layout_integer(obj[1])
     raise ValueError(f"{field_name} must be {{x,y}} or [x,y]")
 
 
 def _parse_json_canvas(obj):
     if isinstance(obj, dict) and "width" in obj and "height" in obj:
-        w = int(obj["width"])
-        h = int(obj["height"])
+        w = _layout_integer(obj["width"])
+        h = _layout_integer(obj["height"])
     elif isinstance(obj, (list, tuple)) and len(obj) == 2:
-        w = int(obj[0])
-        h = int(obj[1])
+        w = _layout_integer(obj[0])
+        h = _layout_integer(obj[1])
     else:
         raise ValueError("type2 layout canvas must be {width,height} or [width,height]")
     if w <= 0 or h <= 0:
@@ -962,22 +962,19 @@ def _parse_json_rect(obj, field_name: str):
         return None
     if isinstance(obj, dict):
         if all(k in obj for k in ("x", "y", "w", "h")):
-            x = int(obj["x"])
-            y = int(obj["y"])
-            w = int(obj["w"])
-            h = int(obj["h"])
+            x = _layout_integer(obj["x"])
+            y = _layout_integer(obj["y"])
+            w = _layout_integer(obj["w"])
+            h = _layout_integer(obj["h"])
         elif all(k in obj for k in ("x0", "y0", "x1", "y1")):
-            x = int(obj["x0"])
-            y = int(obj["y0"])
-            w = int(obj["x1"]) - x + 1
-            h = int(obj["y1"]) - y + 1
+            x = _layout_integer(obj["x0"])
+            y = _layout_integer(obj["y0"])
+            w = _layout_integer(obj["x1"]) - x + 1
+            h = _layout_integer(obj["y1"]) - y + 1
         else:
             raise ValueError(f"{field_name} must use x/y/w/h or x0/y0/x1/y1")
     elif isinstance(obj, (list, tuple)) and len(obj) == 4:
-        x = int(obj[0])
-        y = int(obj[1])
-        w = int(obj[2])
-        h = int(obj[3])
+        x, y, w, h = map(_layout_integer, obj)
     else:
         raise ValueError(f"{field_name} must be a rect object or [x,y,w,h]")
     if w <= 0 or h <= 0:
@@ -994,7 +991,7 @@ def _load_type2_layout_json(config_path: Path, default_source_hint: Path | None 
         raise ValueError(f"invalid type2 layout json: {config_path}: {exc}") from exc
     if not isinstance(obj, dict):
         raise ValueError("type2 layout root must be a JSON object")
-    if "type" in obj and int(obj["type"]) != 2:
+    if "type" in obj and _layout_integer(obj["type"]) != 2:
         raise ValueError("type2 layout json type must be 2")
     if "canvas" not in obj:
         raise ValueError("type2 layout json requires canvas")
@@ -1021,7 +1018,7 @@ def _load_type2_layout_json(config_path: Path, default_source_hint: Path | None 
         if idx is None:
             idx = len(cuts)
         else:
-            idx = int(idx)
+            idx = _layout_integer(idx)
             if idx < 0:
                 raise ValueError("cut index must be >= 0")
             while len(cuts) <= idx:
@@ -1049,7 +1046,7 @@ def _load_type2_layout_json(config_path: Path, default_source_hint: Path | None 
             "source": sources[candidate],
             "source_rect": source_rect,
             "canvas_rect": canvas_rect,
-            "center": (int(center[0]), int(center[1])),
+            "center": center,
         }
         if idx < len(cuts):
             if cuts[idx] is not None:
@@ -1395,9 +1392,9 @@ def _resolve_compose_dir(out_arg, default_dir: Path):
     if out_arg is None:
         return default_dir
     out_dir = Path(out_arg)
-    if out_dir.exists() and out_dir.is_file():
-        raise ValueError("output must be a directory when input is a directory")
-    if ascii_lower(out_dir.suffix) == ".g00":
+    if out_dir.is_dir():
+        return out_dir
+    if out_dir.is_file() or ascii_lower(out_dir.suffix) == ".g00":
         raise ValueError("output must be a directory when input is a directory")
     out_dir.mkdir(parents=True, exist_ok=True)
     return out_dir

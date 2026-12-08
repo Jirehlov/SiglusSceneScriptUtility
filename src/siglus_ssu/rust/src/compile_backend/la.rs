@@ -252,7 +252,6 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
         Vec::new()
     };
     chars.extend(std::iter::repeat_n('\0', 256));
-    let mut cur_id = 0i32;
     let mut cur_line = 1usize;
     let mut atom_list = Vec::new();
     let mut str_list = Vec::new();
@@ -282,30 +281,24 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
         if chars[i] == '\0' {
             break;
         }
-        let mut atom = Atom {
-            id: cur_id,
-            line: cur_line,
-            atom_type: codes.none,
-            opt: 0,
-            subopt: 0,
-        };
-        cur_id += 1;
+        let mut opt = 0;
+        let mut subopt = 0;
         let token_start = i;
         let ch = chars[i];
-        if ch == '【' {
-            atom.atom_type = codes.open_sumi;
+        let atom_type = if ch == '【' {
             i += 1;
+            codes.open_sumi
         } else if ch == '】' {
-            atom.atom_type = codes.close_sumi;
             i += 1;
+            codes.close_sumi
         } else if is_zen(ch) {
             let start = i;
             while i < chars.len() && is_zen(chars[i]) && chars[i] != '【' && chars[i] != '】' {
                 i += 1;
             }
             str_list.push(chars[start..i].iter().collect());
-            atom.atom_type = codes.val_str;
-            atom.opt = (str_list.len() - 1) as i32;
+            opt = (str_list.len() - 1) as i32;
+            codes.val_str
         } else if ch == '_' || ch == '$' || ch == '@' || ch.is_ascii_lowercase() {
             let start = i;
             while i < chars.len()
@@ -318,10 +311,9 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
             word.clear();
             word.extend(&chars[start..i]);
             if let Some(kind) = keyword_type(&word, codes) {
-                atom.atom_type = kind;
+                kind
             } else {
-                atom.atom_type = codes.unknown;
-                atom.opt = match unknown_names.get(word.as_str()) {
+                opt = match unknown_names.get(word.as_str()) {
                     Some(index) => *index,
                     None => {
                         let index = unknown_list.len() as i32;
@@ -330,6 +322,7 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
                         index
                     }
                 };
+                codes.unknown
             }
         } else if ch.is_ascii_digit() {
             let mut value = 0i64;
@@ -356,16 +349,16 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
                     i += 1;
                 }
             }
-            atom.atom_type = codes.val_int;
-            atom.opt = to_i32(value);
+            opt = to_i32(value);
+            codes.val_int
         } else if ch == '\'' {
             let len = if chars[i + 1] == '\\' { 2 } else { 1 };
             if chars[i + len] == '\0' || chars[i + len + 1] != '\'' {
                 return Err(LexError { line: cur_line });
             }
-            atom.atom_type = codes.val_int;
-            atom.opt = to_i32(chars[i + len] as i64);
+            opt = to_i32(chars[i + len] as i64);
             i += 2 + len;
+            codes.val_int
         } else if ch == '"' {
             i += 1;
             let mut value = String::new();
@@ -382,9 +375,9 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
                 i += 1;
             }
             str_list.push(value);
-            atom.atom_type = codes.val_str;
-            atom.opt = (str_list.len() - 1) as i32;
+            opt = (str_list.len() - 1) as i32;
             i += 1;
+            codes.val_str
         } else if ch == '#' {
             i += 1;
             let start = i;
@@ -406,65 +399,69 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
                 None
             };
             if let Some(index) = z_index {
-                atom.atom_type = codes.z_label;
-                atom.opt = index as i32;
+                opt = index as i32;
                 if let Some(idx) = label_map.get(&name).copied() {
-                    atom.subopt = idx;
+                    subopt = idx;
                 } else {
-                    atom.subopt = label_list.len() as i32;
+                    subopt = label_list.len() as i32;
                     let label_name = if WITH_SPANS {
                         name.clone()
                     } else {
                         String::new()
                     };
-                    label_map.insert(name, atom.subopt);
+                    label_map.insert(name, subopt);
                     label_list.push(LabelDef {
                         name: label_name,
                         line: cur_line,
                     });
                 }
+                codes.z_label
             } else {
-                atom.atom_type = codes.label;
                 if let Some(idx) = label_map.get(&name).copied() {
-                    atom.opt = idx;
+                    opt = idx;
                 } else {
-                    atom.opt = label_list.len() as i32;
+                    opt = label_list.len() as i32;
                     let label_name = if WITH_SPANS {
                         name.clone()
                     } else {
                         String::new()
                     };
-                    label_map.insert(name, atom.opt);
+                    label_map.insert(name, opt);
                     label_list.push(LabelDef {
                         name: label_name,
                         line: cur_line,
                     });
                 }
+                codes.label
             }
         } else {
             let Some((kind, len)) = symbol_at(&chars, i, codes) else {
                 return Err(LexError { line: cur_line });
             };
             i += len;
-            atom.atom_type = kind;
+            kind
+        };
+        atom_list.push(Atom {
+            id: atom_list.len() as i32,
+            line: cur_line,
+            atom_type,
+            opt,
+            subopt,
+        });
+        if WITH_SPANS {
+            atom_span_list.push(token_span(&starts, source_map, token_start, i, cur_line));
         }
-        if atom.atom_type != codes.none {
-            if WITH_SPANS {
-                atom_span_list.push(token_span(&starts, source_map, token_start, i, cur_line));
-            }
-            if let Some(spans) = read_flag_span_list.as_mut() {
-                spans.push(read_flag_spans(
-                    source_map,
-                    read_origins.unwrap(),
-                    token_start,
-                    i,
-                ));
-            }
-            atom_list.push(atom);
+        if let Some(spans) = read_flag_span_list.as_mut() {
+            spans.push(read_flag_spans(
+                source_map,
+                read_origins.unwrap(),
+                token_start,
+                i,
+            ));
         }
     }
     atom_list.push(Atom {
-        id: cur_id,
+        id: atom_list.len() as i32,
         line: cur_line,
         atom_type: codes.eof,
         opt: 0,

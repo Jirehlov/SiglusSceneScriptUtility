@@ -213,7 +213,7 @@ siglus-ssu -c --test-shuffle [seed0] [--csv <seed_csv>] <input_dir> <output_pck 
 | `<output_pck \| output_dir>` | 已存在的目录或以 `/`、`\` 结尾的路径会接收 `Scene.pck`，其他路径按精确的输出文件名处理。 |
 | `--check` | 检查选中的场景和 include 源码，并校验目录中的 `Gameexe.ini`（如有）。编译器在内存中生成场景字节码，并检查每个已声明的全局命令是否恰好定义一次。只需传入 `<input_dir>`，不写入编译产物或缓存。不能与 `--tmp`、`--debug`、`--dat-repack`、`--gei`、`--test-shuffle` 或 `--csv` 同用。 |
 | `--debug` | 编译后保留中间文件。不能与 `--tmp` 同用。 |
-| `--charset ENC` | 为文本输入统一指定编码。默认逐文件检测 UTF-8 或 CP932，并根据 BOM 识别 UTF-16/32。Shift-JIS 别名使用 Windows CP932。可显式指定其他 Python 文本编码。 |
+| `--charset ENC` | 为文本输入统一指定编码。默认逐文件检测 UTF-8 或 CP932，并根据 BOM 识别 UTF-16/32。Shift-JIS 别名使用 Windows CP932。可用 ASCII 名称指定其他 Python 文本编码。 |
 | `--allow-invalid` | 用指定编码或 BOM 对应的编码解码，并用 U+FFFD 替换无法解码的字节。自动检测时，若没有 UTF-16/32 BOM 且严格解码 UTF-8、CP932 均失败，则按 UTF-8 替换解码。 |
 | `--no-os` | 不嵌入原始源码，不改变脚本的加密或压缩。 |
 | `--dat-repack` | 打包现有场景 DAT。发现无效场景时停止写入。程序跳过非场景的 `Gameexe.dat` 和 `暗号.dat`，并从同目录 `.inc` 读取包级命令元数据。没有 include 时会警告。可用 `--no-os`、`--no-lzss`、`--charset`、`--allow-invalid` 和全局选项。有效的 `key.txt` 优先于 `暗号.dat`。 |
@@ -224,10 +224,10 @@ siglus-ssu -c --test-shuffle [seed0] [--csv <seed_csv>] <input_dir> <output_pck 
 | `--set-shuffle SEED` | 设置字符串表乱序种子。接受 `0`–`0xFFFFFFFF` 的十进制或十六进制数值，默认 `1`，并启用 `--serial`。不能与 `--tmp` 同用。 |
 | `--tmp <tmp_dir>` | 复用指定目录进行增量编译。串行构建从首个变化的场景开始重新编译，以保持字符串表顺序。并发构建需要各用一个缓存目录。不能与 `--debug`、`--dat-repack`、`--no-angou`、`--no-lzss`、`--set-shuffle`、`--test-shuffle`、`--csv`、`--gei` 或全局 `--const-profile` 同用。 |
 | `--test-shuffle [seed0]` | 从 `seed0`（默认 `0`）开始查找与 `<test_dir>` 中全部参考 DAT 的字符串索引匹配的连续种子链。编译器以 `0xFFFFFFFF` 为候选值上限，最多检查 `2^31` 个种子。仅最高位不同的种子会生成相同的字符串排列。程序按固定的 Windows 文件名大小写映射查找同名 DAT，优先选用拼写完全一致的文件。可选种子后必须保留三个路径参数。省略种子时，可用 `--set-shuffle` 的值作为搜索起点。不能与 `--tmp` 或 `--gei` 同用。 |
-| `--csv <seed_csv>` | 与 `--test-shuffle` 同用时，随链接后的 PCK 一并发布各场景的初始和最终种子。目录目标下的文件名为 `test_shuffle_seeds.csv`。 |
+| `--csv <seed_csv>` | 与 `--test-shuffle` 同用时，随链接后的 PCK 一并发布各场景的初始和最终种子。编译器保留路径中的空白字符。指定目录时，文件名为 `test_shuffle_seeds.csv`。 |
 | `--gei` | 只将 `Gameexe.ini` 编译为 `Gameexe.dat`，输出按目录处理。输入目录没有 `Gameexe.ini` 时，命令会警告并跳过输出。不能与 `--tmp` 或 `--test-shuffle` 同用。 |
 
-普通编译也不要求存在 `Gameexe.ini`，缺失时会跳过 `Gameexe.dat`。空 INI 会警告并继续编译。编译器会拒绝覆盖输入文件，并在本次产物全部生成后再写入输出目录。
+普通编译也不要求存在 `Gameexe.ini`，缺失时会跳过 `Gameexe.dat`。空 INI 会警告并继续编译。需要生成文件的编译命令须指定非空输出路径。编译器会拒绝覆盖输入文件，并在本次产物全部生成后再写入输出目录。
 
 构建中断后，可在缓存目录查找 `_compile.lockdir`，在各输出文件的实际父目录查找 `.siglus-publish.lockdir`。确认没有构建在使用相应目录后，再删除遗留的锁目录。
 
@@ -270,7 +270,7 @@ siglus-ssu -c --test-shuffle 12345 --csv /path/to/seeds.csv /path/to/src /path/t
 
 ### `-x` / `--extract` — 提取文件
 
-普通提取写出已解码的场景 DAT 和内嵌源码。`--decompile` 写出 DAT，并从字节码重建源码。
+普通提取写出已解码的场景 DAT 和内嵌源码。`--decompile` 写出 DAT，并从字节码重建源码。反编译器将角色名直接写在 `【】` 内，需要引号时写成 `【"Alice"】`。
 
 #### 语法
 
@@ -290,7 +290,7 @@ siglus-ssu -x --gei <Gameexe.dat | input_dir> [output_dir] [--angou <path|angou=
 | `--disam` | 额外写出 `<scene>.dat.txt` 反汇编，不能与 `--gei` 同用。 |
 | `--decompile` | 从完整的场景 PCK 重建 `decompiled/<scene>.ss`，需要时生成 `decompiled/__decompiled.inc`。加上 `--disam` 可输出反汇编清单。 |
 | `--angou VALUE` | 指定[解密密钥来源](#解密密钥)。程序会检查显式指定的密钥文件与其他选中输入之间的大小写冲突。 |
-| `--gei` | 从 `Gameexe.dat` 或所在目录还原 `Gameexe.ini`。给定目录时，程序按固定的 Windows 文件名大小写映射查找，并对大小写冲突发出警告。已有同名文件时，依次尝试 `Gameexe_1.ini` 等文件名。 |
+| `--gei` | 从 `Gameexe.dat` 或所在目录还原 `Gameexe.ini`。给定目录时，程序按固定的 Windows 文件名大小写映射查找，对大小写冲突发出警告，并优先选择拼写完全一致的 `Gameexe.dat`。已有同名文件时，依次尝试 `Gameexe_1.ini` 等文件名。 |
 
 提取 PCK 时，程序在 `Output:` 后打印带时间戳的子目录，为重名输出添加数字后缀，并报告目标文件系统无法表示的文件名。可在该目录编辑内嵌源码，再将目录传给 `-c` 回编。
 
@@ -349,30 +349,30 @@ siglus-ssu -a --gei <Gameexe.dat> [Gameexe.dat_2] [--angou VALUE]
 | `--readall` | 将 `read.sav` 的全部场景标记为已读，或解锁 `global.sav` 中由引擎管理的 CG、BGM 和语音收集内容，不解锁 Steam 成就。重写存档前创建不覆盖旧文件的 `.bak` 备份。 |
 | `--read-flags` | 将未读 flag 编号导出为 UTF-8 JSON，不修改存档。默认输出为 `<save_stem>.flags.json`。可选 PCK 用于校验场景名和数量、提供原始源码行号。`--angou` 仅在提供 PCK 时有效。 |
 | `--report-json FILE` | 指定 `--read-flags` 报告路径，也接受 `--report-json=FILE`。缺失的父目录会自动创建，不允许覆盖输入存档、场景 PCK 或用于读取密钥的文件。 |
-| `--apply` | 将同目录 `global.txt` 应用到 `global.sav`，写入前创建不覆盖旧文件的 `.bak`。可编辑项为 `G[n]`、`Z[n]`、`cg_table[n]`、`bgm_table[n]` 和 `chrkoe[n].look_flag`，其他字段会被忽略。 |
+| `--apply` | 将同目录 `global.txt` 应用到 `global.sav`，写入前创建不覆盖旧文件的 `.bak`。可编辑项为 `G[n]`、`Z[n]`、`cg_table[n]`、`bgm_table[n]` 和 `chrkoe[n].look_flag`。同一项有冲突值时，程序会在写入存档前报错。程序会忽略其他字段。 |
 | `--word` | 按场景 `.dat` 和内嵌 `.ss` 统计台词单位，显示汇总并写入 CSV。默认输出为输入旁的 `<pck_stem>.word.csv`，目录目标使用该文件名。不允许覆盖输入 PCK 或用于读取密钥的文件。 |
 | `--payload` | 对两个 `.pck` 或两个 `.dat` 执行规范化场景 payload 比较，详见 [payload 比较结果](#payload-比较结果)。 |
 | `--angou VALUE` | 为 PCK/DAT/Gameexe 操作提供密钥，或单独查看密钥，详见[解密密钥](#解密密钥)。 |
-| `--gei` | 分析或比较 `Gameexe.dat`，仅可与 `--angou` 同用。 |
+| `--gei` | 分析或比较 `Gameexe.dat`。比较时，程序等同处理引号外的 CRLF、LF 和 CR，并保留键和值中的非 ASCII 字符。`--gei` 仅可与 `--angou` 同用。 |
 
 `--readall`、`--apply`、`--read-flags` 和 `--word` 是独立操作，不能相互组合，也不能与比较选项同用。`--word` 可使用 `--angou`。`.gan`、`.cgm` 和 `.tcr` 的结构比较会在任一输入无法完整解析时失败。
 
-内嵌 `.ss` 包含 `SCENE_SCRIPT_ID` 时，PCK 报告会显示 `ID` 列，并将 ID 纳入比较。
+程序会在 PCK 报告的 `ID` 列显示从内嵌 `.ss` 读到的 `SCENE_SCRIPT_ID`，并将编号纳入比较。读取编号时，程序支持 UTF-8、CP932 以及带 BOM 的 UTF-16 或 UTF-32。
 
 #### 解密密钥
 
-将 `--angou VALUE` 放在参数末尾。使用 `--` 分隔符时，放在分隔符之前。`VALUE` 须为单独的非空参数。
+将 `--angou VALUE` 放在参数末尾。使用 `--` 分隔符时，放在分隔符之前。`VALUE` 须为单独的非空参数。指定文件或目录时，程序保留路径首尾的空白字符。
 
 | 值 | 含义 |
 |---|---|
 | 文件路径 | 从 `暗号.dat`、`key.txt`、`Scene.pck` 或 `SiglusEngine*.exe` 读取密钥。 |
 | 目录路径 | 搜索该目录当前层文件。 |
-| `angou=text` | 从字面量形式的 `暗号.dat` 首行派生密钥。 |
+| `angou=text` | 从字面量形式的 `暗号.dat` 首行派生密钥，保留行末空格。 |
 | `key=bytes` | 指定 16 字节密钥，建议使用明确的 `0xNN` 写法，避免数字歧义。 |
 
-程序依次查找显式密钥来源、输入 PCK 的内嵌密钥、输入目录和父目录。若显式指定的文件或目录能提供密钥，程序会跳过父目录。目录内依次查找 `Scene.pck`、`Scene*.pck`、`暗号.dat`、`key.txt` 和 `SiglusEngine*.exe`，只查当前层。提取 PCK 或反汇编 DAT 目录时，`-x` 会告警并跳过无效的显式密钥来源和无法读取的密钥目录。其他命令要求显式来源能提供密钥。候选密钥无法解密时，程序可尝试后续候选项。
+程序依次查找显式密钥来源、输入 PCK 的内嵌密钥、输入目录和父目录。若显式指定的文件或目录能提供密钥，程序会跳过父目录。目录内依次查找 `Scene.pck`、`Scene*.pck`、`暗号.dat`、`key.txt` 和 `SiglusEngine*.exe`，只查当前层。程序遇到大小写冲突时会警告，并优先选用与 `key.txt` 或 `SiglusEngine.exe` 等查找名称拼写完全一致的文件。提取 PCK 或反汇编 DAT 目录时，`-x` 会告警并跳过无效的显式密钥来源和无法读取的密钥目录。其他命令要求显式来源能提供密钥。候选密钥无法解密时，程序可尝试后续候选项。
 
-加密的 `Gameexe.dat` 要求去掉注释后的每个非空行都是配置赋值，例如 `#WINDOW_XSIZE=640`。可省略 `#`。名称以 ASCII 字母、数字或下划线开头，也可包含点、方括号、连字符、空格或制表符。值可含 Unicode。候选密钥解出不同的有效文本时，解密会失败。
+加密的 `Gameexe.dat` 要求去掉注释后的每个非空行都是配置赋值，例如 `#WINDOW_XSIZE=640`。可省略 `#`。名称以 ASCII 字母、数字或下划线开头，也可包含点、方括号、加号、连字符、空格或制表符。值可含 Unicode。候选密钥解出不同的有效文本时，解密会失败。
 
 `暗号.dat` 和 `angou=text` 的文本密钥可能与官方 Windows 转换结果不同。处理现有官方文件时，优先使用对应引擎或原始密钥。包内的 `暗号.dat` 支持带 BOM 的 UTF-16 或 UTF-32。恰好 16 字节的 `key.txt` 按二进制读取。其他文本密钥依次按 `0xNN`、两位十六进制、十进制解析，取首个适用格式的前 16 个数值。十进制格式采用项目内定义的固定数字区间。因此，16 个 `10` 表示十六进制 `0x10` 字节。
 
@@ -431,7 +431,7 @@ siglus-ssu -a --read-flags /path/to/savedata/read.sav /path/to/Scene.pck
 siglus-ssu -a --readall /path/to/savedata/read.sav
 ```
 
-分析 `global.sav` 生成 `global.txt`，编辑支持的值后再应用。分析时会保留已有的 `global.txt`。
+分析 `global.sav` 生成 `global.txt`，编辑支持的值后再应用。导出时，程序为字符串加引号并转义换行符，让每个值占一行。分析时会保留已有的 `global.txt`。
 
 ```bash
 siglus-ssu -a /path/to/savedata/global.sav
@@ -492,7 +492,7 @@ siglus-ssu -d --c [--type N] [--set-shuffle SEED] --test-shuffle [skip0] <expect
 | `--set-shuffle SEED` | 设置随机填充种子，支持十进制或十六进制，默认 `1`。 |
 | `--test-shuffle [skip0]` | 从 `skip0`（默认 `0`）开始，尝试最多 16,777,216 个随机数跳过次数，以匹配参考数据库的填充。仅在逐字节一致时写出结果，保留参考文件。仅用于单文件模式。 |
 
-目录导出与编译会递归扫描，并保留子目录结构。批量编译会拒绝 `name.csv`、`name.dbs.csv` 等输出重名项，包括仅大小写不同的重名。
+编译产物可写入已有的输出目录，目录名可以以 `.dbs` 结尾。编译单个 CSV 时，可指定以 `.dbs` 结尾的输出文件路径。目录导出与编译会递归扫描，并保留子目录结构。批量编译会拒绝 `name.csv`、`name.dbs.csv` 等输出重名项，包括仅大小写不同的重名。
 
 比较按解码后的字符串值进行，最多检查 2,000,000 个单元格、显示 20 处差异，并在达到上限时提示。
 
@@ -514,7 +514,7 @@ CSV 使用带 BOM 的 UTF-8 及 CRLF，可用 Excel 编辑。请保留前两行�
 
 行、列调用号必须在有符号 32 位整数范围内。
 
-使用标准 CSV 引号规则：双引号写成两个双引号，反斜杠保留原样，换行和制表符直接写入带引号的字段。遇到引号格式错误、字段过多或无法编码的字符串时，编译会报错并显示 CSV 位置。
+按标准 CSV 规则填写字段。双引号写成两个双引号，反斜杠保留原样，换行和制表符直接写入带引号的字段。遇到引号格式错误、字段过多或无法编码的字符串时，编译器会报错并显示 CSV 位置。字符串字段含有 U+0000 时，编译器也会报错，并给出这条记录的起始行号和字符串所在的列号。
 
 ---
 
@@ -636,7 +636,7 @@ CSV 必须包含 `index`、`original` 和 `replacement`。遇到无效或重复�
 
 | 列 | 说明 |
 |---|---|
-| `index` | 字符串表编号。 |
+| `index` | 从 0 开始的字符串表编号，十进制数字按项目固定的 Unicode 范围解析。 |
 | `kind` | `1` = 台词，`2` = 角色名，`3` = 其他文本。 |
 | `original` | 原始字符串，按下方规则转义。 |
 | `replacement` | 替换字符串，初始与 `original` 相同。 |
@@ -685,7 +685,7 @@ siglus-ssu -g --c [--type N] [--refer <ref_g00 | ref_dir>] <input_png | input_jp
 
 创建时，PNG 默认生成 type0，JPEG 默认生成 type3。Type0 输出的 alpha 为 255。用 `--type 2` 从图片或 `.json`/`.jsonc` 布局创建 type2。单张图片优先采用 `sprite.type2.json` 等同名布局，找不到时生成单 cut。输入为目录时，`--type 2` 优先处理布局，找不到时处理图片。创建支持类型 0、2、3。
 
-创建时省略输出路径，文件会写到输入旁。各输出路径须互不相同，不可覆盖源图、布局或其他输出的参考文件。就地更新会在替换前核对参考文件。中断后，请确认无更新运行再删除 `.siglus-g00.lockdir`。
+创建时省略输出路径，文件会写到输入旁。以目录为输入时，可以指定已有的 `.g00` 目录作为输出目录。各输出路径须互不相同，不可覆盖源图、布局或其他输出的参考文件。就地更新会在替换前核对参考文件。中断后，请确认无更新运行再删除 `.siglus-g00.lockdir`。
 
 JSON/JSONC 布局用于创建。参考文件包含多个 cut 时，用 `<basename>_cut###.png` 命名单个替换图。
 
@@ -704,7 +704,7 @@ siglus-ssu -g --c /path/to/new_bg.png /path/to/game_bg.g00 --refer /path/to/orig
 siglus-ssu -g --c --type 2 /path/to/work/sprite.type2.json /path/to/rebuilt/sprite.g00
 ```
 
-使用布局回编全部 cut。提取会保留透明像素下的 RGB。回编直接使用编辑后的 PNG 像素值。
+使用布局回编全部 cut。提取会保留透明像素下的 RGB。回编直接使用编辑后的 PNG 像素值。整数也可写成字符串，按项目内固定的十进制数字映射解析。
 
 ```json
 {
@@ -753,7 +753,7 @@ siglus-ssu -s --play <input_file.(nwa | owp | ogg) | input_dir> [Gameexe.dat | G
 
 | 参数 | 说明 |
 |---|---|
-| `--x` | 提取音频，目录输入会递归扫描并保留子目录。会覆盖已有输出，批次内的输出不得相互冲突，也不能覆盖本次操作读取的文件。 |
+| `--x` | 提取 `.nwa`、`.owp` 和 `.ovk` 音频。程序按固定的 Windows 文件名大小写映射检查单文件和目录输入的扩展名。给定目录时，程序会递归扫描并保留子目录。会覆盖已有输出，批次内的输出不得相互冲突，也不能覆盖本次操作读取的文件。 |
 | `--a` | 分析一个音频文件，或比较两个 OVK 的条目。 |
 | `--c` | 按下方命名规则从 Ogg 创建 OWP 或 OVK，目录输入会递归扫描并保留子目录。 |
 | `--play` | 按 Gameexe 循环点在终端中预览 BGM，需要 `PATH` 中的 `ffplay` 和 `psutil`（`pip install psutil`）。支持 NWA/OWP/Ogg，不支持 OVK。 |
@@ -770,7 +770,9 @@ siglus-ssu -s --play <input_file.(nwa | owp | ogg) | input_dir> [Gameexe.dat | G
 
 #### 循环播放
 
-播放器按音频主文件名匹配 `#BGM.*` 条目。未指定 Gameexe 路径时，先在音频目录的父目录查找 `Gameexe.dat`，再查找附近的 `Gameexe.*`，回退文件中优先使用 INI。同一文件对应多个条目时，优先使用 BGM 名称匹配项，其次使用首个条目。
+`--trim` 和 `--play` 识别 Gameexe 文本中引号外的 CRLF、LF 和 CR 换行，并保留 `#BGM.*` 注册名和文件名引号内的 Unicode 字符和空白，包括单独的 CR。程序将 `\"` 和 `\\` 分别解析为双引号和反斜杠。`#BGM.0` 的点号两侧可以有空格或制表符。整数开头可以带 `+` 或 `-`，符号和数字之间可以有空格或制表符。同一编号以最后一次定义为准。编译 Gameexe 时采用相同的换行规则。程序按固定的 Windows 文件名大小写映射，将音频主文件名与条目中的文件名匹配。同一文件对应多个条目时，程序按编号从小到大查找匹配的注册名，只折叠 ASCII 大小写。没有匹配项时，程序使用编号最小的条目。
+
+未指定 Gameexe 路径时，播放器按固定的 Windows 文件名大小写映射在音频目录的父目录查找 `Gameexe.dat`。找不到匹配项时，播放器会在该目录中查找以 `Gameexe` 开头且含有点号的文件，并优先选择 INI。
 
 播放从 `start` 开始，并在 `repeat`–`end` 之间循环。`end=-1` 或超出音频长度时按文件末尾处理。目录输入会递归收集匹配曲目，并提示跳过未匹配文件。
 

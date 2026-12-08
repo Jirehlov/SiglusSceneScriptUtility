@@ -60,7 +60,7 @@ def _fmt_key_txt(el: bytes) -> str:
 
 def analyze_angou_dat(value: str) -> int:
     try:
-        sources = list(iter_exe_el_sources(explicit_angou=value))
+        src = next(iter_exe_el_sources(explicit_angou=value))
     except ValueError as e:
         sys.stderr.write(str(e) + "\n")
         return 2
@@ -68,10 +68,6 @@ def analyze_angou_dat(value: str) -> int:
     print(f"input: {value}")
     print("type: angou")
     print()
-    if not sources:
-        print("key.txt: ")
-        return 1
-    src = sources[0]
     print(f"source: {src.get('label')}")
     print(f"kind: {src.get('kind')}")
     if src.get("path"):
@@ -85,7 +81,7 @@ def analyze_angou_dat(value: str) -> int:
 
 
 def _detect_type(path, blob):
-    ext = os.path.splitext(str(path))[1].lower()
+    ext = ascii_lower(os.path.splitext(str(path))[1])
     if ext == ".pck":
         return "pck"
     if ext == ".dat":
@@ -249,7 +245,7 @@ def analyze_read_flags(
             input_pck = resolve_read_path(input_pck, kind="file")
             input_paths.append(input_pck)
         if key_paths:
-            direct_key_path = os.path.abspath(explicit_angou.strip())
+            direct_key_path = os.path.abspath(explicit_angou)
             if direct_key_path in key_paths:
                 input_paths.append(direct_key_path)
         validate_input_paths(input_paths, allow_same_file=True)

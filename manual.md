@@ -213,7 +213,7 @@ siglus-ssu -c --test-shuffle [seed0] [--csv <seed_csv>] <input_dir> <output_pck 
 | `<output_pck \| output_dir>` | An existing directory or a path ending in `/` or `\` receives `Scene.pck`. Any other path is treated as the exact output filename. |
 | `--check` | Check the selected scene and include sources and validate `Gameexe.ini` when present. The compiler generates scene bytecode in memory and requires exactly one definition for each declared global command. Takes only `<input_dir>` and writes no build artifacts or caches. Incompatible with `--tmp`, `--debug`, `--dat-repack`, `--gei`, `--test-shuffle`, and `--csv`. |
 | `--debug` | Keep intermediate files after compilation. Cannot be combined with `--tmp`. |
-| `--charset ENC` | Force one encoding for text inputs. Otherwise detect UTF-8 or CP932 per file, with BOM detection for UTF-16/32. Shift-JIS aliases select Windows CP932. Other Python text codecs can be selected explicitly. |
+| `--charset ENC` | Force one encoding for text inputs. Otherwise detect UTF-8 or CP932 per file, with BOM detection for UTF-16/32. Shift-JIS aliases select Windows CP932. Other Python text codecs can be selected using ASCII names. |
 | `--allow-invalid` | Replace undecodable bytes with U+FFFD using the selected or BOM-detected codec. In auto mode without a UTF-16/32 BOM, fall back to UTF-8 replacement only if both strict UTF-8 and CP932 fail. |
 | `--no-os` | Omit embedded original sources without changing script encryption or compression. |
 | `--dat-repack` | Pack existing scene DATs. Invalid scenes stop publication. Non-scene `Gameexe.dat` and `暗号.dat` are skipped. Same-directory `.inc` files supply package command metadata. The command warns if no includes are found. Supports `--no-os`, `--no-lzss`, `--charset`, `--allow-invalid`, and global options. A valid `key.txt` takes precedence over `暗号.dat`. |
@@ -224,10 +224,10 @@ siglus-ssu -c --test-shuffle [seed0] [--csv <seed_csv>] <input_dir> <output_pck 
 | `--set-shuffle SEED` | Set the string-table shuffle seed. Accepts decimal or hexadecimal in `0`–`0xFFFFFFFF`. Defaults to `1` and implies `--serial`. Cannot be combined with `--tmp`. |
 | `--tmp <tmp_dir>` | Reuse a directory for incremental compilation. Serial builds reuse cached scenes up to the first change and rebuild the rest to preserve string-table order. Concurrent builds cannot share the cache. Cannot be combined with `--debug`, `--dat-repack`, `--no-angou`, `--no-lzss`, `--set-shuffle`, `--test-shuffle`, `--csv`, `--gei`, or global `--const-profile`. |
 | `--test-shuffle [seed0]` | Search from `seed0` (default `0`) for a continuous seed chain that matches the string indexes of every reference DAT in `<test_dir>`. The compiler checks up to `2^31` candidate seeds, with `0xFFFFFFFF` as the upper bound. Seeds that differ only in their highest bit produce the same shuffle order. The compiler matches each source stem to a DAT using the fixed Windows filename case mapping and prefers exact spelling. Requires three paths after the optional seed. If the seed is omitted, a supplied `--set-shuffle` value becomes the search start. Cannot be combined with `--tmp` or `--gei`. |
-| `--csv <seed_csv>` | With `--test-shuffle`, publish per-scene initial and final seeds with the linked PCK. A directory target receives `test_shuffle_seeds.csv`. |
+| `--csv <seed_csv>` | With `--test-shuffle`, publish per-scene initial and final seeds with the linked PCK. The compiler preserves whitespace in the supplied path and writes `test_shuffle_seeds.csv` for a directory target. |
 | `--gei` | Compile only `Gameexe.ini` to `Gameexe.dat`. The output is a directory. If the input is a directory without `Gameexe.ini`, the command warns and skips output. Cannot be combined with `--tmp` or `--test-shuffle`. |
 
-`Gameexe.ini` is optional in normal compilation too. If absent, `Gameexe.dat` is skipped. An empty INI produces a warning and is compiled. The compiler rejects output paths that refer to its inputs and publishes results only after generating all requested files.
+`Gameexe.ini` is optional in normal compilation too. If absent, `Gameexe.dat` is skipped. An empty INI produces a warning and is compiled. For commands that write files, pass a nonempty output path. The compiler rejects output paths that refer to its inputs and publishes results only after generating all requested files.
 
 After an interrupted build, check the cache for `_compile.lockdir` and each output file’s resolved parent directory for `.siglus-publish.lockdir`. Remove a leftover lock only after checking that no build is using the directory.
 
@@ -270,7 +270,7 @@ The final summary reports stage timings and file counts. Compilation and scene c
 
 ### `-x` / `--extract` — Extract Files
 
-Plain extraction writes decoded scene DATs and embedded sources. `--decompile` writes DATs and reconstructs sources from bytecode.
+Plain extraction writes decoded scene DATs and embedded sources. `--decompile` writes DATs and reconstructs sources from bytecode. It writes speaker names directly in `【】`, adding quotes when needed, as in `【"Alice"】`.
 
 #### Syntax
 
@@ -290,7 +290,7 @@ siglus-ssu -x --gei <Gameexe.dat | input_dir> [output_dir] [--angou <path|angou=
 | `--disam` | Also write `<scene>.dat.txt` disassembly. Cannot be combined with `--gei`. |
 | `--decompile` | With a complete scene PCK, reconstruct `decompiled/<scene>.ss` and, when needed, `decompiled/__decompiled.inc`. Add `--disam` for listings. |
 | `--angou VALUE` | Specify a [decryption key source](#decryption-keys). An explicit key file is checked for filename case collisions with the other selected input files. |
-| `--gei` | Restore `Gameexe.ini` from `Gameexe.dat` or its parent directory. Directory lookup uses the fixed Windows filename case mapping and warns about case-colliding candidates. If the output already exists, use `Gameexe_1.ini` and so on. |
+| `--gei` | Restore `Gameexe.ini` from `Gameexe.dat` or its parent directory. Directory lookup uses the fixed Windows filename case mapping, warns about case-colliding candidates, and prefers the exact spelling `Gameexe.dat`. If the output already exists, use `Gameexe_1.ini` and so on. |
 
 PCK extraction prints the timestamped subdirectory after `Output:`. It adds numeric suffixes to resolve output collisions and reports filenames the output filesystem cannot represent. Edit embedded sources in that directory and pass it to `-c`.
 
@@ -349,30 +349,30 @@ siglus-ssu -a --gei <Gameexe.dat> [Gameexe.dat_2] [--angou VALUE]
 | `--readall` | Mark all scenes read in `read.sav`, or unlock engine-managed CG, BGM, and voice collections in `global.sav`. Does not unlock Steam achievements. Creates a non-overwriting `.bak` backup before rewriting the save. |
 | `--read-flags` | Export unread flag indices to UTF-8 JSON without modifying the save. Default output: `<save_stem>.flags.json`. An optional PCK validates scene names/counts and supplies original source line numbers. `--angou` requires a PCK. |
 | `--report-json FILE` | Set the `--read-flags` report path; also accepts `--report-json=FILE`. Missing parent directories are created. Cannot overwrite the input save, scene PCK, or a file read for its key. |
-| `--apply` | Apply sibling `global.txt` to `global.sav`, creating a non-overwriting `.bak` first. Editable entries are `G[n]`, `Z[n]`, `cg_table[n]`, `bgm_table[n]`, and `chrkoe[n].look_flag`; other fields are ignored. |
+| `--apply` | Apply sibling `global.txt` to `global.sav`, creating a non-overwriting `.bak` first. Editable entries are `G[n]`, `Z[n]`, `cg_table[n]`, `bgm_table[n]`, and `chrkoe[n].look_flag`. Conflicting values for the same entry cause an error before writing the save. The command ignores other fields. |
 | `--word` | Count dialogue units per scene `.dat` and embedded `.ss`, print totals, and write CSV. Default output: `<pck_stem>.word.csv` beside the input; a directory target receives that filename. Cannot overwrite an input PCK or a file read for its key. |
 | `--payload` | Compare normalized scene payloads for two `.pck` files or two `.dat` files. See [Payload Comparison Results](#payload-comparison-results). |
 | `--angou VALUE` | Supply a key source for PCK/DAT/Gameexe processing, or inspect a key without another input. See [Decryption Keys](#decryption-keys). |
-| `--gei` | Analyze or compare `Gameexe.dat`; only `--angou` may be combined with it. |
+| `--gei` | Analyze or compare `Gameexe.dat`. Comparison treats CRLF, LF, and CR outside quotes as equivalent and preserves non-ASCII characters in keys and values. Only `--angou` may be combined with `--gei`. |
 
 `--readall`, `--apply`, `--read-flags`, and `--word` are separate operations; do not combine them with each other or comparison modifiers. `--word` accepts `--angou`. Structural comparison of `.gan`, `.cgm`, or `.tcr` fails if either input cannot be parsed completely.
 
-PCK reports include an `ID` column when embedded `.ss` sources contain `SCENE_SCRIPT_ID` metadata. Comparison includes these IDs.
+PCK reports show an `ID` column for `SCENE_SCRIPT_ID` metadata read from embedded `.ss` sources. The tool detects UTF-8, CP932, and BOM-marked UTF-16 or UTF-32 when reading these IDs. Comparison includes the IDs.
 
 #### Decryption Keys
 
-Place `--angou VALUE` at the end of the arguments before any `--` separator. Supply `VALUE` as a separate, nonempty argument.
+Place `--angou VALUE` at the end of the arguments before any `--` separator. Supply `VALUE` as a separate, nonempty argument. For file and directory paths, leading and trailing whitespace is part of the path.
 
 | Value | Meaning |
 |---|---|
 | File path | Read a key from `暗号.dat`, `key.txt`, `Scene.pck`, or `SiglusEngine*.exe`. |
 | Directory path | Search that directory's immediate files. |
-| `angou=text` | Derive a key from a literal `暗号.dat` first line. |
+| `angou=text` | Derive a key from a literal `暗号.dat` first line, including trailing spaces. |
 | `key=bytes` | Supply a 16-byte key. Prefer explicit `0xNN` tokens to avoid numeric ambiguity. |
 
-Key lookup tries the explicit source, the input PCK's embedded keys, the input directory, then its parent. An explicit file or directory that yields a key skips the parent lookup. Directory order is `Scene.pck`, `Scene*.pck`, `暗号.dat`, `key.txt`, then `SiglusEngine*.exe`. Lookup scans immediate files. During PCK extraction and DAT directory disassembly, `-x` warns and skips invalid explicit key sources and unreadable key directories. Other commands require an explicit source to yield a key. When a candidate fails decryption, lookup can try subsequent candidates.
+Key lookup tries the explicit source, the input PCK's embedded keys, the input directory, then its parent. An explicit file or directory that yields a key skips the parent lookup. Directory order is `Scene.pck`, `Scene*.pck`, `暗号.dat`, `key.txt`, then `SiglusEngine*.exe`. Lookup scans immediate files, warns about case collisions, and prefers exact spellings for names such as `key.txt` and `SiglusEngine.exe`. During PCK extraction and DAT directory disassembly, `-x` warns and skips invalid explicit key sources and unreadable key directories. Other commands require an explicit source to yield a key. When a candidate fails decryption, lookup can try subsequent candidates.
 
-Encrypted `Gameexe.dat` requires a configuration assignment on each nonblank line after comment removal. For example, `#WINDOW_XSIZE=640`. The `#` is optional. Names begin with an ASCII letter, digit, or underscore and may also contain periods, brackets, hyphens, spaces, and tabs. Values may contain Unicode. Decryption fails if keys produce different valid texts.
+Encrypted `Gameexe.dat` requires a configuration assignment on each nonblank line after comment removal. For example, `#WINDOW_XSIZE=640`. The `#` is optional. Names begin with an ASCII letter, digit, or underscore and may also contain periods, brackets, plus signs, hyphens, spaces, and tabs. Values may contain Unicode. Decryption fails if keys produce different valid texts.
 
 Text keys from `暗号.dat` and `angou=text` can differ from official Windows conversion. For existing official files, prefer the matching engine executable or its raw key. Embedded `暗号.dat` supports UTF-16 or UTF-32 with a BOM. A 16-byte `key.txt` is read as binary; other text keys are parsed as `0xNN`, two-digit hex, then decimal, taking the first 16 matches from the first applicable format. The decimal format uses the fixed decimal digit ranges defined in the project. Thus sixteen `10` tokens mean hex `0x10` bytes.
 
@@ -431,7 +431,7 @@ siglus-ssu -a --read-flags /path/to/savedata/read.sav /path/to/Scene.pck
 siglus-ssu -a --readall /path/to/savedata/read.sav
 ```
 
-Analyze `global.sav` to generate `global.txt`, edit supported values, then apply them. Analysis preserves an existing `global.txt`.
+Analyze `global.sav` to generate `global.txt`, edit supported values, then apply them. The export quotes strings and escapes line breaks so each value stays on one line. Analysis preserves an existing `global.txt`.
 
 ```bash
 siglus-ssu -a /path/to/savedata/global.sav
@@ -492,7 +492,7 @@ siglus-ssu -d --c [--type N] [--set-shuffle SEED] --test-shuffle [skip0] <expect
 | `--set-shuffle SEED` | Set the random-padding seed (decimal or hexadecimal; default `1`). |
 | `--test-shuffle [skip0]` | Try up to 16,777,216 random-generator skip counts from `skip0` (default `0`) to match a reference database's padding. Writes output only after an exact match and preserves the reference file. Single-file mode only. |
 
-Directory export and compilation scan recursively and preserve subdirectories. Batch compilation rejects output-name collisions such as `name.csv` and `name.dbs.csv`, including case-only collisions.
+An existing output directory receives the compiled files even when its name ends in `.dbs`. For one CSV, pass a `.dbs` file path to choose the exact output filename. Directory export and compilation scan recursively and preserve subdirectories. Batch compilation rejects output-name collisions such as `name.csv` and `name.dbs.csv`, including case-only collisions.
 
 Comparison uses decoded string values. It checks up to 2,000,000 cells and prints at most 20 differences, reporting when a limit is reached.
 
@@ -514,7 +514,7 @@ CSV files use UTF-8 with BOM and CRLF, suitable for Excel. Keep the first two ro
 
 Row and column call numbers must fit signed 32-bit integers.
 
-Use normal CSV quoting: double embedded quotes, keep backslashes literal, and place actual newlines or tabs inside quoted fields. Malformed quoting, extra fields, and unencodable strings fail compilation with the CSV location.
+Use normal CSV quoting: double embedded quotes, keep backslashes literal, and place actual newlines or tabs inside quoted fields. Malformed quoting, extra fields, and unencodable strings fail compilation with the CSV location. A string cell containing U+0000 also fails compilation. The error identifies the starting row of the record and the column of the string.
 
 ---
 
@@ -636,7 +636,7 @@ The CSV must include `index`, `original`, and `replacement`. Invalid or duplicat
 
 | Column | Description |
 |---|---|
-| `index` | String-table index. |
+| `index` | Zero-based string-table index. Decimal digits follow the project's fixed Unicode ranges. |
 | `kind` | `1` = dialogue, `2` = speaker name, `3` = other text. |
 | `original` | Original string, escaped as below. |
 | `replacement` | Replacement, initially equal to `original`. |
@@ -685,7 +685,7 @@ Extraction and creation scan directory inputs at the immediate level only. When 
 
 For creation, PNG defaults to type0 and JPEG to type3. Type0 output sets alpha to 255. Use `--type 2` to create from an image or a `.json`/`.jsonc` layout. A single image uses a matching sidecar such as `sprite.type2.json` if found and creates one cut otherwise. For directory input, `--type 2` processes layouts if present and images otherwise. Creation supports types 0, 2, and 3.
 
-Creation without an output path writes beside the input. Output paths must be distinct and must avoid source images, layouts, and other targets' references. In-place updates verify the reference bytes before replacement. If interrupted, remove `.siglus-g00.lockdir` after confirming no update is running.
+Creation without an output path writes beside the input. With directory input, an existing output directory can have a name ending in `.g00`. Output paths must be distinct and must avoid source images, layouts, and other targets' references. In-place updates verify the reference bytes before replacement. If interrupted, remove `.siglus-g00.lockdir` after confirming no update is running.
 
 Use JSON/JSONC layouts in create mode. Name individual replacements `<basename>_cut###.png` when a reference has multiple cuts.
 
@@ -704,7 +704,7 @@ Untrimmed type2 extraction produces `<basename>.type2.json` and either `<basenam
 siglus-ssu -g --c --type 2 /path/to/work/sprite.type2.json /path/to/rebuilt/sprite.g00
 ```
 
-Use the layout to rebuild all cuts. Extraction preserves RGB beneath transparent pixels, and rebuilding uses the edited PNG values.
+Use the layout to rebuild all cuts. Extraction preserves RGB beneath transparent pixels, and rebuilding uses the edited PNG values. Integer fields can be written as strings using the project's fixed decimal digit mapping.
 
 ```json
 {
@@ -753,7 +753,7 @@ siglus-ssu -s --play <input_file.(nwa | owp | ogg) | input_dir> [Gameexe.dat | G
 
 | Parameter | Description |
 |---|---|
-| `--x` | Extract audio. Directory inputs are recursive and preserve subdirectories. Existing outputs are overwritten unless they collide with another output or a file read for this operation. |
+| `--x` | Extract `.nwa`, `.owp`, and `.ovk` audio. File and directory inputs use the fixed Windows filename case mapping to check extensions. Directory inputs are recursive and preserve subdirectories. Existing outputs are overwritten unless they collide with another output or a file read for this operation. |
 | `--a` | Analyze one audio file, or compare entries in two OVK archives. |
 | `--c` | Create OWP or OVK from Ogg files using the naming rules below. Directory inputs are recursive and preserve subdirectories. |
 | `--play` | Preview BGM with Gameexe loop points in a terminal player. Requires `ffplay` on `PATH` and `psutil` (`pip install psutil`). Supports NWA/OWP/Ogg, not OVK. |
@@ -770,7 +770,9 @@ Creation groups files named `<basename>.ovk.<position>.<entry_no>.ogg` into `<ba
 
 #### Loop Playback
 
-The player matches audio basenames to `#BGM.*` entries. With no Gameexe path, it checks the audio directory's parent for `Gameexe.dat`, then nearby `Gameexe.*` files, preferring INI among the fallback files. For duplicate entries referencing one file, it prefers the matching BGM name, then the first entry.
+`--trim` and `--play` recognize CRLF, LF, and CR as Gameexe line endings outside quotes. They preserve Unicode and whitespace, including lone CR, inside quoted `#BGM.*` registration names and filenames. In either field, `\"` represents a double quote and `\\` represents a backslash. Spaces and tabs are allowed around the dot in `#BGM.0`. Integers can start with `+` or `-`, followed by optional spaces or tabs. The last definition of an entry number takes effect. Gameexe compilation follows the same line-ending rules. The tool matches audio basenames to the filename field using the fixed Windows filename case mapping. When several entries reference one file, it checks registration names in ascending number order with ASCII case folding and uses the lowest-numbered entry if none matches.
+
+With no Gameexe path, the player uses the fixed Windows filename case mapping to find `Gameexe.dat` in the audio directory's parent. If no name matches, it considers files in the same directory whose names start with `Gameexe` and contain a dot, preferring INI files.
 
 Playback starts at `start` and loops over `repeat`–`end`. `end=-1` or an end beyond the audio length means EOF. Directory input recursively collects matching tracks; unmatched files are skipped with a diagnostic.
 

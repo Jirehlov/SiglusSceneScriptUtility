@@ -44,7 +44,7 @@ from .common import (
     open_atomic_output,
     PCK_KEY_DIR,
     ANGOU_DAT_NAME,
-    SCENE_SCRIPT_ID_PREFIX,
+    scene_script_id,
     read_u32_le,
     decode_angou_first_line,
     angou_first_line,
@@ -480,20 +480,6 @@ def _pck_original_source_rows(entries):
     return [(nm, a, b, len(raw), raw) for nm, a, b, raw in entries]
 
 
-def _read_scene_script_id(raw):
-    try:
-        line = bytes(raw or b"")[:1024].splitlines()[0]
-    except Exception:
-        return None
-    prefix = SCENE_SCRIPT_ID_PREFIX
-    if (not line.startswith(prefix)) or len(line) < len(prefix) + 4:
-        return None
-    value = line[len(prefix) : len(prefix) + 4]
-    if len(value) != 4 or any(b < 48 or b > 57 for b in value):
-        return None
-    return int(value)
-
-
 def _scene_script_id_keys(name):
     out = []
     for item in (str(name or ""), ntpath.basename(str(name or ""))):
@@ -511,7 +497,11 @@ def _scene_script_id_map(source_entries):
         keys = _scene_script_id_keys(name)
         if not keys:
             continue
-        sid = _read_scene_script_id(raw)
+        lf = raw.find(b"\n")
+        text, _, _ = decode_text_auto(
+            raw if lf < 0 else raw[:lf], stop_at_dos_eof=True, allow_invalid=True
+        )
+        sid = scene_script_id(text)
         if sid is None:
             continue
         for key in keys:
@@ -2494,5 +2484,5 @@ def extract_pck(
         sys.stdout.write(
             f"Disassembly ended unexpectedly: {int(disam_stats.get('ended_unexpectedly', 0) or 0):d}\n"
         )
-        write_disam_totals(sys.stdout, disam_stats)
+        write_disam_totals(disam_stats)
     return 1 if source_failed or fail_cnt or disam_failed else 0

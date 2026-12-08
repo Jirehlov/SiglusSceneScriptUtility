@@ -637,11 +637,9 @@ fn scan_document<'a>(
     run_bs: bool,
     read_flags: bool,
 ) -> Option<ScannedScene<'a>> {
-    let normalized = text.contains('\r').then(|| text.replace('\r', ""));
-    let source_text = normalized.as_deref().unwrap_or(text);
     let mut ia_data = project.base_ia.for_scene();
     let mut ca = CharacterAnalyzer::<false>::new_with_usage_tracking(true);
-    let file1 = match ca.analyze_file_1(source_text) {
+    let file1 = match ca.analyze_file_1(text) {
         Ok(value) => value,
         Err(()) => {
             return None;
@@ -737,7 +735,7 @@ fn scan_document<'a>(
         run_bs,
         &mut document_symbols,
     );
-    let source_lines = source_text.split('\n').collect::<Vec<_>>();
+    let source_lines = text.split('\n').collect::<Vec<_>>();
     let source_files = SourceFiles {
         scene: (path, &source_lines),
         includes: &project.source_files,

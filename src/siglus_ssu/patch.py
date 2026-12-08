@@ -19,6 +19,7 @@ from .common import (
     ANGOU_DAT_NAME,
     parse_exe_el_key_text,
     angou_to_exe_el,
+    first_line_text,
 )
 from .path_policy import check_output_inputs, resolve_read_path, same_file_path
 
@@ -49,7 +50,7 @@ def _derive_key_from_file(p: str, input_path: str) -> bytes:
 
 
 def parse_input_key(arg: str, input_path: str) -> bytes:
-    s = str(arg or "").strip(C.UNICODE_WHITESPACE)
+    s = str(arg or "").lstrip(C.UNICODE_WHITESPACE)
     low = ascii_lower(s)
     if low.startswith("key="):
         return parse_exe_el_key_text(s.split("=", 1)[1])
@@ -1408,13 +1409,13 @@ def main(argv):
                 "label": "positional",
                 "path": args.key if os.path.isfile(str(args.key or "")) else "",
             }
-            arg_text = str(args.key or "").strip(C.UNICODE_WHITESPACE)
+            arg_text = str(args.key).lstrip(C.UNICODE_WHITESPACE)
             key_arg = ascii_lower(arg_text)
             if key_arg.startswith("key="):
                 key_source["kind"] = "key_literal"
             elif key_arg.startswith("angou="):
                 key_source["kind"] = "angou_literal"
-                key_source["angou"] = arg_text.split("=", 1)[1]
+                key_source["angou"] = first_line_text(arg_text.split("=", 1)[1])
         else:
             sys.stderr.write("missing <key_file> for --altkey\n")
             return 2

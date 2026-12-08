@@ -434,14 +434,14 @@ def _read_official_csv(csv_path: str):
     for i, row in enumerate(rows[datatype_i + 1 :], datatype_i + 1):
         if not row:
             continue
-        row_call = _wtoi_prefix(row[0], call_location=(csv_path, row_lines[i], 1))
-        if row_call is None:
-            continue
         if len(row) > max_cols:
             raise ValueError(
                 f"{csv_path}:{row_lines[i]}:{max_cols + 1}: "
                 f"CSV row has {len(row)} fields, expected at most {max_cols}"
             )
+        row_call = _wtoi_prefix(row[0], call_location=(csv_path, row_lines[i], 1))
+        if row_call is None:
+            continue
         row_calls.append(int(row_call))
         data_rows.append(row)
         data_lines.append(row_lines[i])
@@ -501,6 +501,7 @@ def build_dbs_from_csv(csv_path: str, *, m_type: int = 1) -> bytes:
         struct.pack_into("<i", prefix, row_ofs + i * 4, int(call_no))
     for i, (_csv_idx, call_no, dt) in enumerate(col_specs):
         struct.pack_into("<2i", prefix, col_ofs + i * 8, int(call_no), int(dt))
+    string_encoding = "cp932" if m_type == 0 else "utf-16le"
     for r in range(row_cnt):
         row = data_rows[r]
         base = data_ofs + (r * col_cnt * 4)
@@ -508,11 +509,16 @@ def build_dbs_from_csv(csv_path: str, *, m_type: int = 1) -> bytes:
             csv_idx, call_no, dt = col_specs[c]
             cell = row[csv_idx] if csv_idx < len(row) else ""
             if dt == 83:
+                line_no = data_lines[r]
+                if "\0" in cell:
+                    raise ValueError(
+                        f"{csv_path}:{line_no}:{csv_idx + 1}: "
+                        f"U+0000 in string for call {call_no}"
+                    )
                 ofs = len(str_blob)
                 try:
-                    encoded = _dbs_encode_text(m_type, cell)
+                    encoded = (cell + "\0").encode(string_encoding)
                 except UnicodeEncodeError as exc:
-                    line_no = data_lines[r]
                     raise ValueError(
                         f"{csv_path}:{line_no}:{csv_idx + 1}: "
                         f"cannot encode value for call {call_no}: "
@@ -545,10 +551,3 @@ def _dbs_pack(m_type: int, expanded: bytes) -> bytes:
     packed = bytearray(lzss_pack(merged))
     _xor32_inplace(packed, C.DBS_XOR32_CODE)
     return struct.pack("<i", int(m_type)) + bytes(packed)
-
-
-def _dbs_encode_text(m_type: int, text: str) -> bytes:
-    s = "" if text is None else str(text)
-    if int(m_type) == 0:
-        return s.encode("cp932") + b"\x00"
-    return s.encode("utf-16le") + b"\x00\x00"

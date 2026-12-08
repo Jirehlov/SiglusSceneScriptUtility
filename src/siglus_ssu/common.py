@@ -30,7 +30,7 @@ from .path_policy import (
 
 ANGOU_DAT_NAME = "\u6697\u53f7.dat"
 KEY_TXT_NAME = "key.txt"
-SCENE_SCRIPT_ID_PREFIX = b"// #SCENE_SCRIPT_ID = "
+_SCENE_SCRIPT_ID_PREFIX = "// #SCENE_SCRIPT_ID = "
 PCK_KEY_DIR = ".siglus-ssu-keys"
 MACRO_STAT_KINDS = ("replace", "define", "define_s", "macro")
 
@@ -320,6 +320,7 @@ def next_else_ifdef_state(state: int) -> int:
 
 
 _COMMENT_DELIMITER = re.compile(r"""[\x00\n'";/]""")
+_COMMENT_DELIMITER_WITH_CR = re.compile(r"""[\x00\r\n'";/]""")
 _ASCII_UPPER_TRANS = str.maketrans(
     "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 )
@@ -340,6 +341,7 @@ def scan_text_comments(
     unclosed_double_message: str = "",
     unclosed_block_message: str = "",
     allow_trailing_escape_eof: bool = False,
+    normalize_line_endings: bool = False,
     with_map: bool = False,
     map_source_id: int | None = None,
 ):
@@ -358,7 +360,9 @@ def scan_text_comments(
         "lower": _ASCII_LOWER_TRANS,
         "upper": _ASCII_UPPER_TRANS,
     }.get(case_mode)
-    next_delimiter = _COMMENT_DELIMITER.search
+    next_delimiter = (
+        _COMMENT_DELIMITER_WITH_CR if normalize_line_endings else _COMMENT_DELIMITER
+    ).search
     while text[i] != "\0":
         if state == 0:
             end = next_delimiter(text, i).start()
@@ -377,6 +381,13 @@ def scan_text_comments(
                 column += length
                 continue
         ch = text[i]
+        if ch == "\r" and normalize_line_endings:
+            if text[i + 1] == "\n":
+                i += 1
+                column += 1
+                ch = "\n"
+            elif not 1 <= state <= 5:
+                ch = "\n"
         source_line = line
         source_column = column
         if ch == "\n":
@@ -1670,7 +1681,7 @@ def new_expression_state(
 
 def find_siglus_engine_exe(base_dir: str) -> str:
     try:
-        base_dir, entries = read_directory(base_dir)
+        _, entries = read_directory(base_dir)
     except (FileNotFoundError, NotADirectoryError):
         return ""
     exact = [
@@ -1679,6 +1690,9 @@ def find_siglus_engine_exe(base_dir: str) -> str:
         if windows_filename_key(entry.name) == "siglusengine.exe" and entry.is_file()
     ]
     if exact:
+        exact.sort(
+            key=lambda path: (os.path.basename(path) != "SiglusEngine.exe", path)
+        )
         validate_input_paths(exact, warn_only=True)
         return _safe_abspath(exact[0])
     cands = []
@@ -1690,13 +1704,14 @@ def find_siglus_engine_exe(base_dir: str) -> str:
             cands.append(_safe_abspath(entry.path))
     if not cands:
         return ""
-    validate_input_paths(cands, warn_only=True)
     cands.sort(
         key=lambda p: (
             len(os.path.basename(p)),
             windows_filename_key(os.path.basename(p)),
+            os.path.basename(p),
         )
     )
+    validate_input_paths(cands, warn_only=True)
     return cands[0]
 
 
@@ -1921,23 +1936,25 @@ def is_named_filename(name: str, target_name: str) -> bool:
     return windows_filename_key(name) == windows_filename_key(target_name)
 
 
-def find_named_paths(base_dir, target_names, *, prefer_exact=False):
+def find_named_paths(base_dir, target_names):
     names = set(target_names)
     wanted = {windows_filename_key(name) for name in names}
     try:
         _, entries = read_directory(base_dir)
     except (FileNotFoundError, NotADirectoryError):
         return {}
+    candidates = sorted(
+        (
+            entry
+            for entry in entries
+            if windows_filename_key(entry.name) in wanted and entry.is_file()
+        ),
+        key=lambda entry: (entry.name not in names, entry.name),
+    )
+    validate_input_paths((entry.path for entry in candidates), warn_only=True)
     selected = {}
-    seen = {}
-    for entry in entries:
-        key = windows_filename_key(entry.name)
-        if key in wanted and entry.is_file():
-            validate_input_paths([entry.path], seen=seen, warn_only=True)
-            if prefer_exact and entry.name in names:
-                selected[key] = entry.path
-            else:
-                selected.setdefault(key, entry.path)
+    for entry in candidates:
+        selected.setdefault(windows_filename_key(entry.name), entry.path)
     return selected
 
 
@@ -1969,8 +1986,8 @@ def is_auxiliary_dat_name(path) -> bool:
 
 
 def norm_charset(cs: str) -> str:
-    s = str(cs or "").strip().lower()
-    if not s:
+    s = ascii_lower(str(cs or "").strip(C.UNICODE_WHITESPACE))
+    if not s or not s.isascii():
         return ""
     if s in (
         "jis",
@@ -2013,6 +2030,7 @@ def decode_text_auto(
     *,
     stop_at_dos_eof: bool = False,
     allow_invalid: bool = False,
+    normalize_line_endings: bool = True,
 ):
     if not isinstance(data, (bytes, bytearray)):
         raise TypeError("data must be bytes")
@@ -2042,7 +2060,10 @@ def decode_text_auto(
     def _fix(t: str) -> str:
         if stop_at_dos_eof:
             t = t.partition("\x1a")[0]
-        return t.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+        t = t.lstrip("\ufeff")
+        if normalize_line_endings:
+            t = t.replace("\r\n", "\n").replace("\r", "\n")
+        return t
 
     if cs:
         if cs == "cp932":
@@ -2109,11 +2130,7 @@ def read_compile_source(ctx: dict, path: str) -> str:
 
 
 def first_line_text(text: str) -> str:
-    s = str(text or "")
-    i = s.find("\n")
-    if i >= 0:
-        s = s[:i]
-    return s.strip("\r\n")
+    return re.split("[\r\n]", str(text or ""), maxsplit=1)[0]
 
 
 def angou_first_line(text: str) -> str:
@@ -2418,19 +2435,17 @@ def add_elapsed_seconds(stats, key: str, seconds) -> None:
     stats[key] += max(0.0, seconds)
 
 
-def write_disam_totals(out, stats) -> None:
-    if out is None:
-        out = sys.stdout
-    out.write(
-        f"Total disassembly time: {format_elapsed_seconds(stats.get('disassembly_seconds', 0.0))}\n"
+def write_disam_totals(stats) -> None:
+    print(
+        f"Total disassembly time: {format_elapsed_seconds(stats.get('disassembly_seconds', 0.0))}"
     )
     if float(stats.get("decompile_hints_seconds", 0.0) or 0.0) > 0.0:
-        out.write(
-            f"Total decompile hints time: {format_elapsed_seconds(stats.get('decompile_hints_seconds', 0.0))}\n"
+        print(
+            f"Total decompile hints time: {format_elapsed_seconds(stats.get('decompile_hints_seconds', 0.0))}"
         )
     if float(stats.get("decompile_seconds", 0.0) or 0.0) > 0.0:
-        out.write(
-            f"Total decompile time: {format_elapsed_seconds(stats.get('decompile_seconds', 0.0))}\n"
+        print(
+            f"Total decompile time: {format_elapsed_seconds(stats.get('decompile_seconds', 0.0))}"
         )
 
 
@@ -2490,19 +2505,23 @@ def looks_like_siglus_dat(blob: bytes) -> bool:
     return bool(read_scn_payload_header(blob))
 
 
-def looks_like_siglus_pck(blob: bytes) -> bool:
-    h = parse_i32_header(blob, C.PACK_HDR_FIELDS, C.PACK_HDR_SIZE)
-    if h.get("header_size") != C.PACK_HDR_SIZE:
-        return False
-    for k in (
+def read_siglus_pck_header(blob: bytes) -> dict:
+    header = parse_i32_header(blob, C.PACK_HDR_FIELDS, C.PACK_HDR_SIZE)
+    if header.get("header_size") != C.PACK_HDR_SIZE:
+        return {}
+    for field in (
         "scn_name_index_list_ofs",
         "scn_data_index_list_ofs",
         "scn_data_list_ofs",
     ):
-        o = h.get(k, 0)
-        if o < 0 or o > len(blob):
-            return False
-    return True
+        offset = header.get(field, 0)
+        if offset < 0 or offset > len(blob):
+            return {}
+    return header
+
+
+def looks_like_siglus_pck(blob: bytes) -> bool:
+    return bool(read_siglus_pck_header(blob))
 
 
 _KEY_PREFIXED_HEX = re.compile(r"0x([0-9a-fA-F]{2})", re.ASCII | re.IGNORECASE)
@@ -2547,8 +2566,7 @@ def angou_to_exe_el(text: str) -> bytes:
     s = angou_first_line(text)
     if not s:
         return b""
-    el = exe_angou_element(s.encode("cp932", "ignore"))
-    return el if el and len(el) == 16 else b""
+    return exe_angou_element(s.encode("cp932", "ignore"))
 
 
 def format_exe_el(el: bytes) -> str:
@@ -2590,9 +2608,7 @@ def consume_angou_option(argv):
             if i + 2 != len(args):
                 raise ValueError("--angou must be the final option")
             value = str(args[i + 1])
-            if not value.strip(C.UNICODE_WHITESPACE):
-                raise ValueError("--angou requires a value")
-            if ascii_lower(value) in ("angou=", "key="):
+            if not value or ascii_lower(value) in ("angou=", "key="):
                 raise ValueError("--angou requires a value")
             i += 2
             continue
@@ -2642,6 +2658,7 @@ def iter_directory_key_paths(directory, *, warn_key_errors=False):
         key=lambda p: (
             len(os.path.basename(p)),
             windows_filename_key(os.path.basename(p)),
+            os.path.basename(p),
         )
     )
     paths = validate_input_paths(hits + others, warn_only=True)
@@ -2829,14 +2846,14 @@ def iter_exe_el_sources(
             out.extend(add_dir(parent, "parent_dir"))
         return out
 
-    explicit = str(explicit_angou or "").strip(C.UNICODE_WHITESPACE)
     stop_parent_after_explicit_path = False
-    if explicit:
+    if explicit_angou:
         try:
-            low = ascii_lower(explicit)
+            literal = str(explicit_angou).lstrip(C.UNICODE_WHITESPACE)
+            low = ascii_lower(literal)
             if low.startswith("key="):
                 src = add(
-                    parse_exe_el_key_text(explicit.split("=", 1)[1]),
+                    parse_exe_el_key_text(literal.split("=", 1)[1]),
                     "key_literal",
                     label="explicit",
                 )
@@ -2845,7 +2862,7 @@ def iter_exe_el_sources(
                 yield src
             elif low.startswith("angou="):
                 src = add_angou_text(
-                    explicit.split("=", 1)[1],
+                    literal.split("=", 1)[1],
                     "angou_literal",
                     label="explicit",
                 )
@@ -2854,10 +2871,10 @@ def iter_exe_el_sources(
                 yield src
             else:
                 try:
-                    p = resolve_read_path(explicit)
+                    p = resolve_read_path(explicit_angou)
                 except (FileNotFoundError, NotADirectoryError):
                     raise ValueError(
-                        f"not found: {explicit}; use angou=... for literal angou text"
+                        f"not found: {explicit_angou}; use angou=... for literal angou text"
                     )
                 if os.path.isdir(p):
                     found = add_dir(p, "explicit_dir", explicit_source=True)
@@ -2866,7 +2883,7 @@ def iter_exe_el_sources(
                     found = add_file(p)
                 if not found:
                     raise ValueError(
-                        f"could not derive exe_el from --angou: {explicit}"
+                        f"could not derive exe_el from --angou: {explicit_angou}"
                     )
                 stop_parent_after_explicit_path = True
                 yield from found
@@ -2908,51 +2925,26 @@ def iter_exe_el_sources(
                 yield src
 
 
-def _scene_name_keys(file_path):
-    name = os.path.basename(str(file_path or ""))
-    if not name:
-        return "", ""
-    return ascii_lower(name), ascii_lower(os.path.splitext(name)[0])
-
-
-def get_scene_ssid(ctx, file_path):
-    if not isinstance(ctx, dict):
+def scene_script_id(text: str) -> int | None:
+    prefix = _SCENE_SCRIPT_ID_PREFIX
+    if not text.startswith(prefix):
         return None
-    ssid_map = ctx.get("scn_ssid_map")
-    if not isinstance(ssid_map, dict):
+    digits = text[len(prefix) : len(prefix) + 4]
+    if len(digits) != 4 or not digits.isascii() or not digits.isdigit():
         return None
-    name = os.path.basename(str(file_path or ""))
-    ext = ascii_lower(os.path.splitext(name)[1])
-    name_key, stem_key = _scene_name_keys(name)
-    if name_key and name_key in ssid_map:
-        return ssid_map.get(name_key)
-    if ext in ("", ".ss", ".dat", ".lzss") and stem_key and stem_key in ssid_map:
-        return ssid_map.get(stem_key)
-    return None
+    return int(digits)
 
 
 def format_scene_name(file_path, ctx=None):
     name = os.path.basename(str(file_path or ""))
-    if not name:
-        return ""
     if not isinstance(ctx, dict):
         return name
-    ssid_map = ctx.get("scn_ssid_map")
-    if not isinstance(ssid_map, dict):
+    ssid_map = ctx.get("scn_ssid_map", {})
+    key = ascii_lower(name)
+    if key not in ssid_map:
         return name
-    ext = ascii_lower(os.path.splitext(name)[1])
-    name_key, stem_key = _scene_name_keys(name)
-    has_name = name_key in ssid_map
-    has_stem = ext in ("", ".ss", ".dat", ".lzss") and stem_key in ssid_map
-    if (not has_name) and (not has_stem):
-        return name
-    ssid = get_scene_ssid(ctx, name)
-    if ssid is None:
-        return f"---- {name}"
-    try:
-        tag = f"{int(ssid):04d}"
-    except Exception:
-        tag = "----"
+    ssid = ssid_map[key]
+    tag = "----" if ssid is None else f"{ssid:04d}"
     return f"{tag} {name}"
 
 
@@ -3444,8 +3436,6 @@ def fmt_kv(k: str, v) -> str:
 
 def exe_angou_element(angou_bytes: bytes) -> bytes:
     r = bytearray(C.EXE_ORG)
-    if not angou_bytes:
-        return bytes(r)
     n = len(angou_bytes)
     m = len(r)
     cnt = m if n < m else n

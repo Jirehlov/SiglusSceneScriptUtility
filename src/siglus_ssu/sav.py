@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import struct
@@ -14,6 +15,7 @@ _GLOBAL_APPLY_INT_RE = re.compile(
 _GLOBAL_APPLY_CHRKOE_RE = re.compile(
     rf"chrkoe{_GLOBAL_APPLY_INDEX}\.look_flag{_GLOBAL_APPLY_VALUE}"
 )
+_JSON_LINE_BREAK_ESCAPES = {0x85: r"\u0085", 0x2028: r"\u2028", 0x2029: r"\u2029"}
 
 
 def _zstr_u16(b):
@@ -56,6 +58,8 @@ def _dump_payload_full(prefix, v, out=None):
     if v is None:
         _emit(f"{prefix}: ")
         return
+    if isinstance(v, str) and out is not None:
+        v = json.dumps(v, ensure_ascii=False).translate(_JSON_LINE_BREAK_ESCAPES)
     _emit(f"{prefix}: {v!s}")
 
 
@@ -238,8 +242,6 @@ def parse_read_sav(blob):
     if org_sz == 0 or org_sz > 512 * 1024 * 1024:
         raise ValueError("read.sav: bad org_size")
     unpacked = lzss_unpack(bytes(enc))
-    if len(unpacked) != org_sz:
-        raise ValueError("read.sav: unpack size mismatch")
     mv = memoryview(unpacked)
     q = 0
     rows = []
@@ -829,30 +831,38 @@ def _parse_global_apply_value(value, line_no):
 
 
 def _parse_global_txt_updates(txt_blob):
-    updates = {k: {} for k in ("G", "Z", "cg_table", "bgm_table")}
-    chrkoe = {}
+    updates = {key: {} for key in ("G", "Z", "cg_table", "bgm_table", "chrkoe")}
     for line_no, line in enumerate(_decode_global_txt(txt_blob).splitlines(), 1):
-        s = line.strip(C.UNICODE_WHITESPACE)
-        if not s:
-            continue
-        m = _GLOBAL_APPLY_INT_RE.fullmatch(s)
-        if m:
-            key = m.group(1)
-            idx = parse_integer(m.group(2))
-            updates[key][idx] = _parse_global_apply_value(m.group(3), line_no)
-            continue
-        m = _GLOBAL_APPLY_CHRKOE_RE.fullmatch(s)
-        if m:
-            idx = parse_integer(m.group(1))
-            chrkoe[idx] = 1 if _parse_global_apply_value(m.group(2), line_no) else 0
-    return updates, chrkoe
+        line = line.strip(C.UNICODE_WHITESPACE)
+        match = _GLOBAL_APPLY_INT_RE.fullmatch(line)
+        if match:
+            key, index, value = match.groups()
+        else:
+            match = _GLOBAL_APPLY_CHRKOE_RE.fullmatch(line)
+            if not match:
+                continue
+            key = "chrkoe"
+            index, value = match.groups()
+        idx = parse_integer(index)
+        value = _parse_global_apply_value(value, line_no)
+        if key == "chrkoe":
+            value = int(bool(value))
+        values = updates[key]
+        if idx in values and values[idx] != value:
+            suffix = ".look_flag" if key == "chrkoe" else ""
+            raise ValueError(
+                f"global.txt:{line_no}: conflicting values for {key}[{idx}]{suffix}"
+            )
+        values[idx] = value
+    return updates
 
 
 def apply_global_txt(blob, txt_blob):
     info = _parse_global_for_patch(blob)
     raw = bytearray(info["raw"])
     layout = info["payload_layout"]
-    updates, chrkoe = _parse_global_txt_updates(txt_blob)
+    updates = _parse_global_txt_updates(txt_blob)
+    chrkoe = updates.pop("chrkoe")
     stats = {}
     for key, values in updates.items():
         stats[key] = _set_fixed_int_list_items(raw, layout.get(key), values, key)
@@ -904,8 +914,6 @@ def readall(blob):
     if kind["kind"] != "read":
         raise ValueError("--readall supports read.sav and global.sav only")
     _, _, data_size, scn_cnt = struct.unpack_from("<4i", blob, 0)
-    if int(data_size) <= 0 or int(data_size) > (len(blob) - 16):
-        raise ValueError("read.sav: bad data_size")
     enc = bytearray(blob[16 : 16 + int(data_size)])
     xor_cycle_inplace(enc, C.TPC, 0)
     unpacked = lzss_unpack(bytes(enc))

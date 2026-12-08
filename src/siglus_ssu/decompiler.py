@@ -184,37 +184,12 @@ def _format_command_decl(prefix, name, args, ret_form):
     return head
 
 
-def _name_needs_macro(text):
-    if not text:
-        return True
-    for ch in text:
-        if ch in (_OPEN_NAME, _CLOSE_NAME, "\r", "\n", "\t"):
-            return True
-        if not is_zen(ch):
-            return True
-    return False
-
-
-def _iter_name_macro_texts(events):
-    for ev in events:
-        if ev["op"] != "CD_NAME":
-            continue
-        text = ev["text"] or ""
-        if _name_needs_macro(text):
-            yield text
-
-
-def _build_name_macros(texts):
-    return {
-        text: f"@__decompiled_name_{idx:04d}" for idx, text in enumerate(sorted(texts))
-    }
-
-
-def _name_define_lines(name_macros):
-    return [
-        f"#define {macro} {quote_ss_text(text)}"
-        for text, macro in sorted(name_macros.items(), key=lambda item: item[1])
-    ]
+def _speaker_name_source(text):
+    if not text or any(
+        ch in (_OPEN_NAME, _CLOSE_NAME) or not is_zen(ch) for ch in text
+    ):
+        text = quote_ss_text(text)
+    return _OPEN_NAME + text + _CLOSE_NAME
 
 
 def _join_inline_sentences(parts):
@@ -718,7 +693,7 @@ def _rewrite_compound_assign(expr, force=False):
 
 
 def _support_inc_lines_from_hints(hints):
-    lines = _name_define_lines(hints["name_macros"])
+    lines = []
     for idx in range(hints["global_property_count"]):
         info = hints["global_properties"][idx]
         size = info["size"]
@@ -748,7 +723,6 @@ def _support_inc_lines_from_hints(hints):
 def build_decompile_hints(bundles, status):
     seed = None
     slots = {}
-    name_texts = set()
     scene_analysis = {}
     for bundle in bundles:
         if seed is None:
@@ -781,7 +755,6 @@ def build_decompile_hints(bundles, status):
             dec.command_def_info,
             dec.command_call_info,
         )
-        name_texts.update(_iter_name_macro_texts(dec.events))
         for command_info, forms_key in (
             (dec.command_call_info, "call_forms"),
             (dec.command_def_info, "def_forms"),
@@ -817,7 +790,6 @@ def build_decompile_hints(bundles, status):
             "arg_layout": _copy_arg_layout(info["arg_layout"]),
         }
     hints["global_commands"] = {**seed["global_commands"], **out}
-    hints["name_macros"] = _build_name_macros(name_texts)
     hints["inc_lines"] = _support_inc_lines_from_hints(hints)
     hints["scene_analysis"] = scene_analysis
     return hints
@@ -905,7 +877,6 @@ class _Decompiler:
                 self.conditional_target_ref_counts[target] = (
                     self.conditional_target_ref_counts.get(target, 0) + 1
                 )
-        self.name_macros = self.hints["name_macros"]
         self.scene_inc_lines = self._build_scene_inc_lines()
         self.suppressed_label_offsets = {}
         self.placed_z_label_offsets = {}
@@ -2372,9 +2343,7 @@ class _Decompiler:
             if op == "CD_TEXT":
                 part = quote_ss_text(ev["text"] or "")
             elif op == "CD_NAME":
-                text = ev["text"] or ""
-                macro = self.name_macros.get(text, "")
-                part = _OPEN_NAME + (macro if macro else text) + _CLOSE_NAME
+                part = _speaker_name_source(ev["text"] or "")
             elif op == "CD_DEC_PROP":
                 part = self._render_param(-1, ev, ctx)
             elif op == "CD_ASSIGN":

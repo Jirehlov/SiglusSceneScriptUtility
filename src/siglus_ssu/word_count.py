@@ -40,7 +40,7 @@ _CJK_RANGES = (
     (0x323B0, 0x33479),
 )
 _CJK_RANGE_STARTS = tuple(start for start, _end in _CJK_RANGES)
-_HANGUL_RANGES = r"\u1100-\u11FF\u3130-\u318F\uA960-\uA97F\uAC00-\uD7A3\uD7B0-\uD7FF"
+_EXTRA_HANGUL_JAMO_RANGES = r"\u3130\u318F\uA97D-\uA97F\uD7C7-\uD7CA\uD7FC-\uD7FF"
 _WORD_CONNECTORS = frozenset(
     {"'", "\u2019", "-", "_", "\u2010", "\u2011", "\ufe63", "\uff0d"}
 )
@@ -54,7 +54,7 @@ _KEYCAP_RE = re.compile(r"[0-9#*]\ufe0f?\u20e3")
 _WORD_CHARACTER = re.compile(
     rf"(?P<mark>[{C.UNICODE_MARK_RANGES}])"
     rf"|(?P<decimal>[{C.UNICODE_DECIMAL_RANGES}])"
-    rf"|(?P<word>[{C.UNICODE_NONDECIMAL_ALNUM_RANGES}{_HANGUL_RANGES}])"
+    rf"|(?P<word>[{C.UNICODE_NONDECIMAL_ALNUM_RANGES}{_EXTRA_HANGUL_JAMO_RANGES}])"
 )
 
 
@@ -85,10 +85,10 @@ def _next_non_mark(text: str, idx: int) -> int:
 
 
 def _is_run_connector(text: str, idx: int, start: int) -> bool:
-    prev_idx = _prev_non_mark(text, idx - 1, start)
     next_idx = _next_non_mark(text, idx + 1)
-    if prev_idx < start or next_idx >= len(text):
+    if next_idx >= len(text):
         return False
+    prev_idx = _prev_non_mark(text, idx - 1, start)
     previous = _character_kind(text[prev_idx])
     following = _character_kind(text[next_idx])
     if text[idx] in _WORD_CONNECTORS:

@@ -27,6 +27,7 @@ from .common import (
     read_scn_metadata,
     format_exe_el_source,
     open_atomic_output,
+    parse_integer,
     split_end_of_options,
     new_call_scope,
     new_expression_state,
@@ -668,12 +669,12 @@ def _apply_dat_map(str_list, rows, filename: str = ""):
     errors = 0
     seen = set()
     for row in rows:
+        raw_index = row["index"]
         try:
-            idx = int(row.get("index", ""))
-        except Exception:
+            idx = parse_integer(raw_index)
+        except ValueError:
             eprint(
-                f"textmap: {filename}: invalid index {row.get('index', '')!r}",
-                errors="replace",
+                f"textmap: {filename}: invalid index {raw_index!r}", errors="replace"
             )
             errors += 1
             continue

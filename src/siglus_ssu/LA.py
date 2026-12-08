@@ -93,7 +93,6 @@ KEYWORDS = {
 def la_analize(pcad):
     s = pcad["scn_text"] + ("\0" * 256)
     sidecar = bool(pcad.get("sidecar")) or isinstance(pcad.get("scn_source_map"), list)
-    cur_id = 0
     cur_line = 1
     atom_list = []
     str_list = []
@@ -190,29 +189,22 @@ def la_analize(pcad):
         i, ok = skip(i)
         if not ok:
             break
-        a = {
-            "id": cur_id,
-            "line": cur_line,
-            "type": C.LA_T["NONE"],
-            "opt": 0,
-            "subopt": 0,
-        }
-        cur_id += 1
+        opt = subopt = 0
         token_start = i
         c = s[i]
         if c == "\u3010":
-            a["type"] = C.LA_T["OPEN_SUMI"]
+            atom_type = C.LA_T["OPEN_SUMI"]
             i += 1
         elif c == "\u3011":
-            a["type"] = C.LA_T["CLOSE_SUMI"]
+            atom_type = C.LA_T["CLOSE_SUMI"]
             i += 1
         elif is_zen(c):
             st = i
             while is_zen(s[i]) and s[i] not in "\u3010\u3011":
                 i += 1
             str_list.append(s[st:i])
-            a["type"] = C.LA_T["VAL_STR"]
-            a["opt"] = len(str_list) - 1
+            atom_type = C.LA_T["VAL_STR"]
+            opt = len(str_list) - 1
         elif c in "_$@" or ("a" <= c <= "z"):
             st = i
             while ("a" <= s[i] <= "z") or ("0" <= s[i] <= "9") or s[i] in "_$@":
@@ -220,10 +212,10 @@ def la_analize(pcad):
             w = s[st:i]
             kw = KEYWORDS.get(w)
             if kw:
-                a["type"] = C.LA_T[kw]
+                atom_type = C.LA_T[kw]
             else:
-                a["type"] = C.LA_T["UNKNOWN"]
-                a["opt"] = len(unknown_list)
+                atom_type = C.LA_T["UNKNOWN"]
+                opt = len(unknown_list)
                 unknown_list.append(w)
         elif "0" <= c <= "9":
             v = 0
@@ -244,14 +236,14 @@ def la_analize(pcad):
                 while "0" <= s[i] <= "9":
                     v = to_i32(v * 10 + (ord(s[i]) - 48))
                     i += 1
-            a["type"] = C.LA_T["VAL_INT"]
-            a["opt"] = to_i32(v)
+            atom_type = C.LA_T["VAL_INT"]
+            opt = to_i32(v)
         elif c == "'":
             ln = 2 if s[i + 1] == "\\" else 1
             if s[i + ln] == "\0" or s[i + ln + 1] != "'":
                 return err(cur_line, "Unclosed single quote.")
-            a["type"] = C.LA_T["VAL_INT"]
-            a["opt"] = to_i32(ord(s[i + ln]))
+            atom_type = C.LA_T["VAL_INT"]
+            opt = to_i32(ord(s[i + ln]))
             i += 2 + ln
         elif c == '"':
             i += 1
@@ -267,8 +259,8 @@ def la_analize(pcad):
                 r.append(ch)
                 i += 1
             str_list.append("".join(r))
-            a["type"] = C.LA_T["VAL_STR"]
-            a["opt"] = len(str_list) - 1
+            atom_type = C.LA_T["VAL_STR"]
+            opt = len(str_list) - 1
             i += 1
         elif c == "#":
             i += 1
@@ -282,42 +274,53 @@ def la_analize(pcad):
                 and all("0" <= ch <= "9" for ch in name[1:])
                 and int(name[1:]) < C.TNM_Z_LABEL_CNT
             ):
-                a["type"] = C.LA_T["Z_LABEL"]
-                a["opt"] = int(name[1:])
+                atom_type = C.LA_T["Z_LABEL"]
+                opt = int(name[1:])
                 idx = label_map.get(name, -1)
                 if idx < 0:
-                    a["subopt"] = len(label_list)
+                    subopt = len(label_list)
                     label_list.append({"name": name, "line": cur_line})
-                    label_map[name] = a["subopt"]
+                    label_map[name] = subopt
                 else:
-                    a["subopt"] = idx
+                    subopt = idx
             else:
-                a["type"] = C.LA_T["LABEL"]
+                atom_type = C.LA_T["LABEL"]
                 idx = label_map.get(name, -1)
                 if idx < 0:
-                    a["opt"] = len(label_list)
+                    opt = len(label_list)
                     label_list.append({"name": name, "line": cur_line})
-                    label_map[name] = a["opt"]
+                    label_map[name] = opt
                 else:
-                    a["opt"] = idx
+                    opt = idx
         else:
-            symbol_type = None
             for symbol, type_name in _LA_SYMBOLS.get(c, ()):
                 if s.startswith(symbol, i):
-                    symbol_type = C.LA_T[type_name]
+                    atom_type = C.LA_T[type_name]
                     i += len(symbol)
                     break
-            if symbol_type is None:
+            else:
                 return err(cur_line, "Invalid character: '" + c + "'")
-            a["type"] = symbol_type
-        if a["type"] != C.LA_T["NONE"]:
-            atom_list.append(a)
-            if sidecar:
-                atom_span_list.append(token_span(token_start, i, cur_line))
-            if read_flag_span_list is not None:
-                read_flag_span_list.append(read_flag_spans(token_start, i))
+        atom_list.append(
+            {
+                "id": len(atom_list),
+                "line": cur_line,
+                "type": atom_type,
+                "opt": opt,
+                "subopt": subopt,
+            }
+        )
+        if sidecar:
+            atom_span_list.append(token_span(token_start, i, cur_line))
+        if read_flag_span_list is not None:
+            read_flag_span_list.append(read_flag_spans(token_start, i))
     atom_list.append(
-        {"id": cur_id, "line": cur_line, "type": C.LA_T["EOF"], "opt": 0, "subopt": 0}
+        {
+            "id": len(atom_list),
+            "line": cur_line,
+            "type": C.LA_T["EOF"],
+            "opt": 0,
+            "subopt": 0,
+        }
     )
     if sidecar:
         eof_span = fallback_span(

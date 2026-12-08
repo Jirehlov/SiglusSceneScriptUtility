@@ -53,7 +53,7 @@ def _usage():
         f"  {p} -c --check <input_dir>\n"
         "    --check         Check sources and global command linking without writing outputs\n"
         "    --debug         Keep temp files for inspection (not with --tmp)\n"
-        "    --charset ENC   Force source charset (Python codec name)\n"
+        "    --charset ENC   Force source charset (ASCII Python codec name)\n"
         "    --allow-invalid Replace invalid source bytes with U+FFFD when decoding\n"
         "    --no-os         Omit the original-source section\n"
         "    --dat-repack    Repack existing .dat files in input_dir (mode options: --no-os, --no-lzss, --charset, --allow-invalid; global options remain available)\n"

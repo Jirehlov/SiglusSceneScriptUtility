@@ -73,7 +73,7 @@ def _disassemble_dat_dir(
         sys.stdout.write(
             f"Disassembly ended unexpectedly: {int(disam_stats.get('ended_unexpectedly', 0) or 0):d}\n"
         )
-        write_disam_totals(sys.stdout, disam_stats)
+        write_disam_totals(disam_stats)
     if skip_cnt:
         sys.stdout.write(f"Skipped non-scene .dat files: {skip_cnt:d}\n")
     if fail_cnt:

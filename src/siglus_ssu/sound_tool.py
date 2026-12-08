@@ -15,6 +15,7 @@ except Exception:
     psutil = None
 from .common import (
     collect_batch_files,
+    iter_files_by_ext,
     eprint,
     hint_help as _hint_help,
     fmt_kv as _fmt_kv,
@@ -36,8 +37,7 @@ from .common import (
     is_option_token,
 )
 from . import const as C
-from . import sound
-from . import GEI
+from . import GEI, ascii_lower, sound
 from .path_policy import (
     check_output_inputs,
     open_read,
@@ -50,7 +50,7 @@ from .path_policy import (
 
 
 def _analyze_one(path: str) -> int:
-    ext = os.path.splitext(path)[1].lower()
+    ext = windows_filename_key(os.path.splitext(path)[1])
     try:
         st = read_file_stat(path)
         size = st.st_size
@@ -187,8 +187,8 @@ def _ovk_compare_entries(path: str) -> list[_OvkCompareEntry]:
 
 
 def _compare_ovk(p1: str, p2: str) -> int:
-    ext1 = os.path.splitext(p1)[1].lower()
-    ext2 = os.path.splitext(p2)[1].lower()
+    ext1 = windows_filename_key(os.path.splitext(p1)[1])
+    ext2 = windows_filename_key(os.path.splitext(p2)[1])
     if ext1 != ".ovk" or ext2 != ".ovk":
         eprint("error: OVK compare expects two .ovk files")
         return 2
@@ -331,12 +331,17 @@ def _compare_ovk(p1: str, p2: str) -> int:
 
 
 _BGM_SPACE = rf"[{C.UNICODE_WHITESPACE}]*"
-_BGM_DIGITS = rf"[{C.UNICODE_DECIMAL_RANGES}]+"
+_BGM_INTEGER = rf"(?:[+-][ \t]*)?[{C.UNICODE_DECIMAL_RANGES}]+"
 _BGM_SEPARATOR = rf"{_BGM_SPACE},{_BGM_SPACE}"
+_BGM_QUOTED = r'(?:[^"\\]|\\["\\])*'
+_BGM_ESCAPE = re.compile(r'\\(["\\])')
 _BGM_RE = re.compile(
-    rf'^{_BGM_SPACE}#BGM\.{_BGM_DIGITS}{_BGM_SPACE}={_BGM_SPACE}"(?P<name>[^"]*)"'
-    rf'{_BGM_SEPARATOR}"(?P<fn>[^"]+)"{_BGM_SEPARATOR}(?P<start>-?{_BGM_DIGITS})'
-    rf"{_BGM_SEPARATOR}(?P<end>-?{_BGM_DIGITS}){_BGM_SEPARATOR}(?P<rep>-?{_BGM_DIGITS}){_BGM_SPACE}$",
+    rf"{_BGM_SPACE}#BGM[ \t]*\.[ \t]*(?P<index>{_BGM_INTEGER})"
+    rf'{_BGM_SPACE}={_BGM_SPACE}"(?P<name>{_BGM_QUOTED})"'
+    rf'{_BGM_SEPARATOR}"(?P<filename>{_BGM_QUOTED})"'
+    rf"{_BGM_SEPARATOR}(?P<start>{_BGM_INTEGER})"
+    rf"{_BGM_SEPARATOR}(?P<end>{_BGM_INTEGER})"
+    rf"{_BGM_SEPARATOR}(?P<repeat>{_BGM_INTEGER}){_BGM_SPACE}",
     re.ASCII | re.IGNORECASE,
 )
 
@@ -350,39 +355,44 @@ class _BgmLoopEntry:
 
 
 def _parse_bgm_table(gameexe_ini_text: str):
-    table = {}
-    for raw_line in (gameexe_ini_text or "").splitlines():
-        line = raw_line.strip(C.UNICODE_WHITESPACE)
-        if not line or not line.startswith("#"):
-            continue
-        m = _BGM_RE.match(line)
-        if not m:
-            continue
-        name = m.group("name").strip(C.UNICODE_WHITESPACE)
-        fn = m.group("fn").strip(C.UNICODE_WHITESPACE)
-        if not name or not fn:
+    entries = {}
+    for line in gameexe_ini_text.split("\n"):
+        match = _BGM_RE.fullmatch(line)
+        if not match:
             continue
         try:
-            start = parse_integer(m.group("start"))
-            end = parse_integer(m.group("end"))
-            rep = parse_integer(m.group("rep"))
-        except (TypeError, ValueError):
+            index, start, end, repeat = (
+                parse_integer(match[field].replace(" ", "").replace("\t", ""))
+                for field in ("index", "start", "end", "repeat")
+            )
+        except ValueError:
             continue
-        table.setdefault(windows_filename_key(fn), []).append(
+        if index < 0:
+            continue
+        filename = _BGM_ESCAPE.sub(r"\1", match["filename"])
+        entries[index] = (
+            filename,
             _BgmLoopEntry(
-                name=name,
+                name=_BGM_ESCAPE.sub(r"\1", match["name"]),
                 start_sample=start,
                 end_sample=end,
-                repeat_sample=rep,
-            )
+                repeat_sample=repeat,
+            ),
         )
+    table = {}
+    for index in sorted(entries):
+        filename, entry = entries[index]
+        if filename:
+            table.setdefault(windows_filename_key(filename), []).append(entry)
     return table
 
 
 def _load_gameexe_ini_text(gameexe_path: str, explicit_angou: str, read_paths) -> str:
     blob = read_bytes(gameexe_path)
     if not blob.startswith(b"\0\0\0\0"):
-        txt = decode_text_auto(blob, stop_at_dos_eof=True)[0]
+        txt, _, _ = decode_text_auto(
+            blob, stop_at_dos_eof=True, normalize_line_endings=False
+        )
         analyzer = GEI.IniFileAnalizer()
         ok, txt = analyzer.analize(txt)
         if not ok:
@@ -520,8 +530,9 @@ def _resolve_bgm_entry(trim_table, base_name: str):
     if key not in trim_table:
         raise RuntimeError(f"no #BGM.* entry for file name: {base_name}")
     candidates = trim_table[key]
+    registration_key = ascii_lower(base_name)
     for candidate in candidates:
-        if windows_filename_key(candidate.name) == key:
+        if ascii_lower(candidate.name) == registration_key:
             return candidate
     return candidates[0]
 
@@ -587,7 +598,7 @@ class _PreparedPlaybackInput:
 
 def _prepare_playback_input(src_path: str) -> _PreparedPlaybackInput:
     base_name, ext = os.path.splitext(os.path.basename(src_path))
-    ext = ext.lower()
+    ext = windows_filename_key(ext)
     if ext in (".owp", ".ogg"):
         ogg = sound.decode_owp_to_ogg_bytes(src_path)
         sample_rate, total_sample_cnt, _ = sound.ogg_sample_info(ogg, for_playback=True)
@@ -730,7 +741,7 @@ def _collect_playback_entries(inp: str):
     if not src_is_dir:
         if missing_input_file(inp):
             return [], 1
-        ext = os.path.splitext(inp)[1].lower()
+        ext = windows_filename_key(os.path.splitext(inp)[1])
         if ext not in (".nwa", ".owp", ".ogg"):
             eprint(
                 "error: unsupported file type for --play (expected .nwa, .owp, or .ogg)"
@@ -898,38 +909,34 @@ def _default_play_gameexe_path(inp: str) -> str:
     root_dir = os.path.dirname(audio_dir)
     exact = os.path.join(root_dir, "Gameexe.dat")
     try:
-        exact_path = resolve_read_path(exact, kind="file")
-    except (FileNotFoundError, NotADirectoryError):
-        exact_path = ""
-    wildcard_matches = []
-    try:
         _, entries = read_directory(root_dir)
-        for entry in entries:
-            name = entry.name
-            path = os.path.join(root_dir, name)
-            if not os.path.isfile(path):
-                continue
-            if not windows_filename_key(name).startswith("gameexe"):
-                continue
-            if "." not in name:
-                continue
-            wildcard_matches.append(path)
+        candidates = [
+            entry.path
+            for entry in entries
+            if "." in entry.name
+            and windows_filename_key(entry.name).startswith("gameexe")
+            and os.path.isfile(entry.path)
+        ]
     except OSError:
-        return exact_path or exact
-    validate_input_paths(wildcard_matches, warn_only=True)
-    if exact_path:
-        return exact_path
-    if wildcard_matches:
-        wildcard_matches.sort(
-            key=lambda path: (
-                windows_filename_key(os.path.basename(path)) != "gameexe.ini",
-                os.path.splitext(path)[1].lower() != ".ini",
-                os.path.splitext(path)[1].lower() != ".dat",
-                windows_filename_key(os.path.basename(path)),
-            )
+        return exact
+    validate_input_paths(candidates, warn_only=True)
+    if exact in candidates:
+        return exact
+
+    def priority(path):
+        name = os.path.basename(path)
+        key = windows_filename_key(name)
+        suffix = os.path.splitext(key)[1]
+        return (
+            key != "gameexe.dat",
+            key != "gameexe.ini",
+            suffix != ".ini",
+            suffix != ".dat",
+            key,
+            name,
         )
-        return wildcard_matches[0]
-    return exact
+
+    return min(candidates, key=priority, default=exact)
 
 
 def _build_playback_plan(entry: _PlaybackEntry, trim_table) -> _PlaybackPlan:
@@ -1509,7 +1516,7 @@ def _extract_one(src_path, outputs, entries, trim_table, ffmpeg_path, tmp_dir):
         eprint(
             f"trim {base_name} #{bgm.name}: samples {repeat}..{end if end != -1 else 'EOF'}"
         )
-    if ext.lower() == ".owp":
+    if windows_filename_key(ext) == ".owp":
         data = sound.decode_owp_to_ogg_bytes(src_path)
         if trim_table is not None:
             data = _ffmpeg_trim_ogg_bytes(
@@ -1753,13 +1760,11 @@ def main(argv) -> int:
     trim_table = None
     ffmpeg_path = ""
     tmp_dir = ""
-    needs_ffmpeg = False
     inputs = set()
-    files, rc = collect_batch_files(
-        inp, src_is_dir, [".owp", ".nwa", ".ovk"], "no supported audio files found"
-    )
-    if rc is not None:
-        return rc
+    files = iter_files_by_ext(inp, (".owp", ".nwa", ".ovk"))
+    if not files:
+        eprint("no supported audio files found")
+        return 1
     if trim_path:
         try:
             trim_path = resolve_read_path(trim_path, kind="file")
@@ -1770,10 +1775,9 @@ def main(argv) -> int:
         trim_table, rc = _load_bgm_table(trim_path, explicit_angou, read_paths=inputs)
         if rc is not None:
             return rc
-        needs_ffmpeg = any(
-            os.path.splitext(path)[1].lower() == ".owp" for path in files
-        )
-        if needs_ffmpeg:
+        if any(
+            windows_filename_key(os.path.splitext(path)[1]) == ".owp" for path in files
+        ):
             ffmpeg_path = shutil.which("ffmpeg") or ""
             if not ffmpeg_path:
                 eprint("ffmpeg not found in PATH")
@@ -1787,7 +1791,7 @@ def main(argv) -> int:
             )
             out_dir = os.path.join(out_root, rel_dir)
             stem, ext = os.path.splitext(os.path.basename(src_path))
-            ext = ext.lower()
+            ext = windows_filename_key(ext)
             entries = None
             if ext == ".ovk":
                 with open_read(src_path) as source:
@@ -1817,7 +1821,7 @@ def main(argv) -> int:
         eprint(f"audio output: {exc}")
         return 1
 
-    if needs_ffmpeg:
+    if ffmpeg_path:
         os.makedirs(out_root, exist_ok=True)
         try:
             tmp_dir = tempfile.mkdtemp(prefix=".tmp_ffmpeg_", dir=out_root)

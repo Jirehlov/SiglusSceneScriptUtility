@@ -1005,6 +1005,7 @@ fn write_gameexe_dat(
         newline_double_message: "Newline is not allowed inside double quotes.",
         unclosed_double_message: "Unclosed double quote.",
         unclosed_block_message: "Unclosed /* comment.",
+        normalize_line_endings: true,
         ..TextCommentOptions::default()
     };
     let parsed = scan_text_comments(source, &options)
@@ -1023,7 +1024,7 @@ fn write_gameexe_dat(
                 name.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
                     && name
                         .bytes()
-                        .all(|ch| ch.is_ascii_alphanumeric() || b"_.[]- \t".contains(&ch))
+                        .all(|ch| ch.is_ascii_alphanumeric() || b"_.[]+- \t".contains(&ch))
             }) {
                 return Err(line_error(
                     "GEI parse error",

@@ -16,7 +16,7 @@ from .common import (
     first_option_token,
     is_option_token,
 )
-from . import dbs
+from . import ascii_lower, dbs
 from .native_ops import find_rand_skip
 from .path_policy import (
     check_output_inputs,
@@ -90,12 +90,9 @@ def _map_out_name(csv_path: str):
     return base + ".dbs"
 
 
-def _map_out_path(inp_root: str, out_root: str, csv_path: str, src_is_dir: bool):
-    if (not src_is_dir) and os.path.splitext(out_root)[1].lower() == ".dbs":
-        return out_root
-    rel_dir = os.path.dirname(os.path.relpath(csv_path, inp_root)) if src_is_dir else ""
-    out_name = _map_out_name(csv_path)
-    return os.path.join(out_root, rel_dir, out_name)
+def _map_out_path(inp_root: str, out_root: str, csv_path: str):
+    rel_dir = os.path.dirname(os.path.relpath(csv_path, inp_root))
+    return os.path.join(out_root, rel_dir, _map_out_name(csv_path))
 
 
 def _extract_padding_pattern_from_dbs(blob: bytes):
@@ -250,6 +247,8 @@ def main(argv):
         eprint(f"input not found: {inp}")
         return 1
     src_is_dir = os.path.isdir(inp)
+    out_suffix = ascii_lower(os.path.splitext(out_root)[1])
+    out_is_file = out_suffix == ".dbs" and not os.path.isdir(out_root)
     if src_is_dir:
         if test_shuffle:
             eprint("error: --test-shuffle supports only single file mode")
@@ -263,12 +262,12 @@ def main(argv):
         )
         if rc is not None:
             return rc
-        if os.path.splitext(out_root)[1].lower() == ".dbs":
+        if out_is_file:
             eprint("error: output must be a directory when input is a directory")
             return 2
         try:
             check_output_inputs(
-                (_map_out_path(inp, out_root, path, True) for path in files),
+                (_map_out_path(inp, out_root, path) for path in files),
                 files,
                 distinct=True,
             )
@@ -279,7 +278,7 @@ def main(argv):
         dbs.reset_msvcrt_rand(opt_seed)
 
         def _proc(csv_path):
-            out_path = _map_out_path(inp, out_root, csv_path, src_is_dir)
+            out_path = _map_out_path(inp, out_root, csv_path)
             blob = dbs.build_dbs_from_csv(csv_path, m_type=m_type)
             with open_atomic_output(out_path) as f:
                 f.write(blob)
@@ -288,7 +287,6 @@ def main(argv):
         return run_batch(files, _proc)
     if missing_input_file(inp):
         return 1
-    out_is_file = os.path.splitext(out_root)[1].lower() == ".dbs"
     out_path = out_root if out_is_file else os.path.join(out_root, _map_out_name(inp))
     try:
         check_output_inputs([out_path], [inp])

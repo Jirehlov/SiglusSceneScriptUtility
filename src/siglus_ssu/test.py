@@ -18,8 +18,7 @@ from . import const as C
 from .common import (
     format_elapsed_seconds as _format_seconds,
     iter_files_by_ext,
-    looks_like_siglus_pck,
-    parse_i32_header,
+    read_siglus_pck_header,
     read_bytes,
     open_atomic_output,
     split_end_of_options,
@@ -176,16 +175,6 @@ def _collect_pcks(path: str):
         iter_files_by_ext(path, [".pck"], recursive=False),
         key=lambda p: windows_filename_key(os.path.basename(p)),
     )
-
-
-def _read_siglus_pck(path: str):
-    blob = read_bytes(path)
-    if not looks_like_siglus_pck(blob):
-        return blob, {}, "unsupported or invalid Siglus .pck"
-    hdr = parse_i32_header(blob, C.PACK_HDR_FIELDS, C.PACK_HDR_SIZE)
-    if not hdr:
-        return blob, {}, "invalid .pck header"
-    return blob, hdr, ""
 
 
 def _find_extract_dir(tmp_root: str) -> str:
@@ -553,7 +542,8 @@ def _test_one(
         C.set_profile(const_profile)
         step_started = time.perf_counter()
         try:
-            original_blob, hdr, err = _read_siglus_pck(path)
+            original_blob = read_bytes(path)
+            hdr = read_siglus_pck_header(original_blob)
         except OSError as exc:
             _record_timing(timings, "analyze", step_started)
             print(f"  analyze: failed ({exc})")
@@ -561,10 +551,10 @@ def _test_one(
             detail = f"analyze failed: {exc}"
         if status == "PENDING":
             _record_timing(timings, "analyze", step_started)
-            if err:
-                print(f"  analyze: failed ({err})")
+            if not hdr:
                 status = "FAIL"
-                detail = err
+                detail = "unsupported or invalid Siglus .pck"
+                print(f"  analyze: failed ({detail})")
             else:
                 original_source_header_size = int(
                     hdr.get("original_source_header_size", 0) or 0
@@ -742,9 +732,6 @@ def _test_one(
             shutil.rmtree(tmp_root, ignore_errors=True)
             _record_timing(timings, "cleanup", step_started)
             print("  cleanup: ok")
-    if status == "PENDING":
-        status = "FAIL"
-        detail = "internal test flow did not finish"
     total_elapsed = max(0.0, time.perf_counter() - started)
     print(
         f"  total: status={status} time={_format_seconds(total_elapsed)} "

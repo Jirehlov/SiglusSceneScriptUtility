@@ -16,7 +16,7 @@ from .common import (
 from .native_ops import lzss_pack, lzss_unpack, xor_cycle_inplace
 
 
-_GAMEEXE_ASSIGNMENT = re.compile(r"#?[ \t]*\w[\w.\[\] \t-]*=", re.ASCII)
+_GAMEEXE_ASSIGNMENT = re.compile(r"#?[ \t]*\w[\w.\[\] \t+-]*=", re.ASCII)
 
 
 class IniFileAnalizer:
@@ -51,6 +51,7 @@ class IniFileAnalizer:
             newline_double_message="Newline is not allowed inside double quotes.",
             unclosed_double_message="Unclosed double quote.",
             unclosed_block_message="Unclosed /* comment.",
+            normalize_line_endings=True,
         )
         if not result.get("ok"):
             return self._error(result.get("line", 0), result.get("message", ""))
@@ -74,13 +75,12 @@ def _decode_gameexe_payload(payload, exe_el=b""):
         payload = payload.copy()
         xor_cycle_inplace(payload, exe_el)
     raw = lzss_unpack(bytes(payload))
-    if len(raw) != raw_size:
-        raise ValueError("invalid decompressed size")
     text = raw.decode("utf-16le")
     ok, normalized = IniFileAnalizer().analize(text, check_assignments=bool(exe_el))
-    if not ok or normalized != text:
+    text_with_lf = text.replace("\r\n", "\n").replace("\r", "\n")
+    if not ok or normalized.replace("\r", "\n") != text_with_lf:
         raise ValueError("invalid compiled INI text")
-    return (packed_size, raw_size), text
+    return (packed_size, raw_size), normalized
 
 
 def read_gameexe_dat(path, data, *, explicit_angou="", read_paths=None):

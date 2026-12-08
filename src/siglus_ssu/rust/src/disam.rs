@@ -361,7 +361,6 @@ struct SceneAnalysis {
     returns: Vec<(i64, i64)>,
     definitions: HashMap<i64, CommandDefinition>,
     calls: HashMap<i64, CommandCall>,
-    names_to_define: HashSet<SourceText>,
 }
 struct ForCandidate {
     guard: usize,
@@ -384,7 +383,6 @@ struct DecompileHints {
     commands: HashMap<i64, HintCommand>,
     property_count: i64,
     properties: HashMap<i64, HintProperty>,
-    name_macros: HashMap<SourceText, SourceText>,
     inc_lines: Vec<SourceText>,
     declarations: OnceLock<Result<IaData, String>>,
     analyses: HashMap<Key, Arc<SceneAnalysis>>,
@@ -1011,27 +1009,11 @@ pub(crate) mod decompiler {
         lines
     }
 
-    pub(super) fn name_define_lines(macros: &HashMap<SourceText, SourceText>) -> Vec<SourceText> {
-        let mut items = macros.iter().collect::<Vec<_>>();
-        items.sort_by(|left, right| left.1.chars.cmp(&right.1.chars));
-        items
-            .into_iter()
-            .map(|(text, name)| {
-                source_concat(&[
-                    &source("#define ").chars,
-                    &name.chars,
-                    &[32],
-                    &source_quote(text).chars,
-                ])
-            })
-            .collect()
-    }
-
     pub(super) fn support_inc_lines_from_hints(
         rt: &Runtime,
         hints: &DecompileHints,
     ) -> Result<Vec<SourceText>, Failure> {
-        let mut lines = name_define_lines(&hints.name_macros);
+        let mut lines = Vec::new();
         for id in 0..hints.property_count {
             let info = hints
                 .properties
@@ -5100,10 +5082,7 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
                     validate_decompile_strings(&scene)?;
                     let analysis =
                         Arc::new(analyze_decompile_scene(&rt.native_tables, &scene, &meta)?);
-                    if render_early
-                        && analysis.local.entries.is_empty()
-                        && analysis.names_to_define.is_empty()
-                    {
+                    if render_early && analysis.local.entries.is_empty() {
                         let mut cached = scene.with_events(Vec::new(), false);
                         let hints = DecompileHints {
                             command_count: scene.pack.counts.1,
@@ -7632,7 +7611,6 @@ fn native_render_line(
     }
     let assign_compound =
         context.compound || (start..end).any(|index| scene.events[index].op == Opcode::CopyElm);
-    let macros = &instance.hints.name_macros;
     let mut parts: Vec<SourceText> = vec![];
     let mut saw_command = false;
     for index in start..end {
@@ -7641,10 +7619,11 @@ fn native_render_line(
             Opcode::Text => source_quote(&event.name.clone().unwrap_or_else(empty_source)),
             Opcode::Name => {
                 let name = event.name.clone().unwrap_or_else(empty_source);
-                let text = macros
-                    .get(&name)
-                    .filter(|name| !name.chars.is_empty())
-                    .unwrap_or(&name);
+                let text = if name_needs_quotes(&name) {
+                    source_quote(&name)
+                } else {
+                    name
+                };
                 source_concat(&[&[0x3010], &text.chars, &[0x3011]])
             }
             Opcode::DecProp => decompiler::render_param(rt, instance, index, -1, context),
@@ -7966,14 +7945,7 @@ fn analyze_decompile_scene(
     let local = decompiler::build_local_command_index(meta, &scene.pack.commands)?;
     let mut returns = Vec::new();
     let mut calls: HashMap<i64, CommandCall> = HashMap::new();
-    let mut names_to_define = HashSet::new();
     for event in scene.events.iter() {
-        if event.op == Opcode::Name {
-            let name = event.name.clone().unwrap_or_else(empty_source);
-            if name_needs_macro(&name) {
-                names_to_define.insert(name);
-            }
-        }
         if event.op == Opcode::Return
             && let Some(arg) = event.args.first()
         {
@@ -8032,7 +8004,6 @@ fn analyze_decompile_scene(
         returns,
         definitions,
         calls,
-        names_to_define,
     })
 }
 
@@ -8079,10 +8050,10 @@ fn native_preferred_form(
     forms.iter().min().copied()
 }
 
-fn name_needs_macro(name: &SourceText) -> bool {
+fn name_needs_quotes(name: &SourceText) -> bool {
     name.chars.is_empty()
         || name.chars.iter().any(|code| {
-            matches!(*code, 0x3010 | 0x3011 | 9 | 10 | 13)
+            matches!(*code, 0x3010 | 0x3011)
                 || char::from_u32(*code)
                     .is_none_or(|ch| !crate::compile_backend::decompiler_is_zen(ch))
         })
@@ -8095,7 +8066,6 @@ fn native_build_hints(
     let mut seed = None;
     let mut slots: std::collections::BTreeMap<i64, CommandHints> =
         std::collections::BTreeMap::new();
-    let mut names = std::collections::HashSet::new();
     let mut analyses = HashMap::new();
     for bundle in bundles.try_iter()? {
         let bundle = from_py(&bundle?)?;
@@ -8156,7 +8126,6 @@ fn native_build_hints(
                     )?)
                 }
             };
-            names.extend(analysis.names_to_define.iter().cloned());
             for (id, info) in &analysis.calls {
                 if *id >= global_count {
                     continue;
@@ -8196,13 +8165,6 @@ fn native_build_hints(
         );
         info.layout = slot.layout;
     }
-    let mut names = names.into_iter().collect::<Vec<_>>();
-    names.sort_by(|left, right| left.chars.cmp(&right.chars));
-    state.name_macros = names
-        .into_iter()
-        .enumerate()
-        .map(|(index, name)| (name, source(&format!("@__decompiled_name_{index:04}"))))
-        .collect();
     state.inc_lines = bundles
         .py()
         .detach(|| config.with_runtime(|rt| decompiler::support_inc_lines_from_hints(rt, state)))?;

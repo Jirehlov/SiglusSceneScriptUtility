@@ -46,7 +46,7 @@ from .common import (
     StagedOutputs,
     write_bytes,
     KEY_TXT_NAME,
-    SCENE_SCRIPT_ID_PREFIX,
+    scene_script_id,
     MACRO_STAT_KINDS,
     has_option,
     empty_macro_stat_counts,
@@ -219,7 +219,7 @@ def _parse_u32_token(t, opt):
         n = int(s[2:], 16)
     else:
         n = int(s, 10)
-    if n < 0 or n > 0xFFFFFFFF:
+    if n > 0xFFFFFFFF:
         raise ValueError(f"{opt} expects a u32 integer")
     return n
 
@@ -528,7 +528,7 @@ def _compile_shuffle_chain(
     from .parallel import find_shuffle_chain_seed
 
     reference_names = [Path(path).stem + ".dat" for path in compile_list]
-    references = find_named_paths(test_dir, reference_names, prefer_exact=True)
+    references = find_named_paths(test_dir, reference_names)
     targets = []
     for index, name in enumerate(reference_names):
         expected_path = references.get(windows_filename_key(name))
@@ -598,33 +598,14 @@ def _compile_shuffle_chain(
     return seed_rows
 
 
-def _scene_ssid_from_text(text):
-    prefix = SCENE_SCRIPT_ID_PREFIX.decode("ascii")
-    line = str(text or "").split("\n", 1)[0]
-    if (not line.startswith(prefix)) or (len(line) < (len(prefix) + 4)):
-        return None
-    raw = line[len(prefix) : len(prefix) + 4]
-    if len(raw) != 4 or not raw.isascii() or not raw.isdigit():
-        return None
-    return int(raw)
-
-
 def _scan_dir(p):
     _, entries = read_directory(p)
     fs = [entry.name for entry in entries if entry.is_file()]
     fs.sort(key=ascii_lower)
     ini = [f for f in fs if ascii_lower(os.path.splitext(f)[1]) in (".ini", ".dat")]
     inc = [f for f in fs if ascii_lower(f).endswith(".inc")]
-    ss = []
-    scn_ssid_map = {}
-    for f in fs:
-        if not ascii_lower(f).endswith(".ss"):
-            continue
-        fp = os.path.join(p, f)
-        ss.append(fp)
-        scn_ssid_map[ascii_lower(f)] = None
-        scn_ssid_map[ascii_lower(os.path.splitext(f)[0])] = None
-    return fs, ini, inc, ss, scn_ssid_map
+    ss = [os.path.join(p, f) for f in fs if ascii_lower(f).endswith(".ss")]
+    return fs, ini, inc, ss
 
 
 def _guess_charset(source_bytes, ini, inc, ss):
@@ -683,6 +664,7 @@ def _load_project_sources(
                     force_charset=charset,
                     stop_at_dos_eof=True,
                     allow_invalid=allow_invalid,
+                    normalize_line_endings=name != gameexe_ini,
                 )[0]
             except UnicodeError as exc:
                 raise ValueError(f"{os.path.join(base_dir, name)}: {exc}") from exc
@@ -1041,7 +1023,7 @@ def _parse_compile_args(
         serial=False,
         max_workers=None,
         set_shuffle=None,
-        csv_path="",
+        csv_path=None,
         gei=False,
     )
     if not check and not test_shuffle:
@@ -1212,20 +1194,21 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
     if charset_arg and not charset:
         sys.stderr.write(f"{prog}: error: unsupported --charset: {charset_arg}\n")
         return 2
-    test_shuffle_csv_path = str(a.csv_path or "").strip()
-    if test_shuffle_csv_path and (
-        os.path.isdir(test_shuffle_csv_path)
-        or test_shuffle_csv_path.endswith(os.sep)
-        or (os.altsep and test_shuffle_csv_path.endswith(os.altsep))
-    ):
-        test_shuffle_csv_path = os.path.join(
-            test_shuffle_csv_path, "test_shuffle_seeds.csv"
-        )
-    if test_shuffle_csv_path:
+    test_shuffle_csv_path = a.csv_path
+    if test_shuffle_csv_path is not None:
+        if not test_shuffle:
+            sys.stderr.write(f"{prog}: error: --csv requires --test-shuffle\n")
+            return 2
+        if not test_shuffle_csv_path:
+            sys.stderr.write(f"{prog}: error: --csv requires an output path\n")
+            return 2
+        if os.path.isdir(test_shuffle_csv_path) or not os.path.basename(
+            test_shuffle_csv_path
+        ):
+            test_shuffle_csv_path = os.path.join(
+                test_shuffle_csv_path, "test_shuffle_seeds.csv"
+            )
         test_shuffle_csv_path = os.path.abspath(test_shuffle_csv_path)
-    if test_shuffle_csv_path and not test_shuffle:
-        sys.stderr.write(f"{prog}: error: --csv requires --test-shuffle\n")
-        return 2
     user_seed = None
     if a.set_shuffle is not None:
         try:
@@ -1249,7 +1232,10 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
         inp = os.path.abspath(inp)
     out = scene_pck = ""
     if not a.check:
-        out_pck_arg = str(a.output_pck)
+        out_pck_arg = a.output_pck
+        if not out_pck_arg:
+            sys.stderr.write(f"{prog}: error: output path must not be empty\n")
+            return 2
         out_pck = os.path.abspath(out_pck_arg)
         if a.gei or os.path.isdir(out_pck) or out_pck_arg.endswith(("/", "\\")):
             out = out_pck
@@ -1268,7 +1254,7 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
         except (FileNotFoundError, NotADirectoryError):
             sys.stderr.write(f"{prog}: error: test_dir not found: {a.test_dir}\n")
             return 1
-    files, ini, inc, ss, scn_ssid_map = _scan_dir(inp)
+    files, ini, inc, ss = _scan_dir(inp)
     if not (a.gei or a.dat_repack):
         if not ss:
             sys.stderr.write(
@@ -1287,16 +1273,19 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
         )
     if not gei_ini:
         gameexe_key = windows_filename_key("Gameexe.ini")
-        config_names = [
-            name
-            for name in ini
-            if ascii_lower(name).startswith("gameexe")
-            and ascii_lower(name).endswith(".ini")
-            and (
-                not (a.check or a.gei or a.no_angou or a.no_lzss)
-                or windows_filename_key(name) == gameexe_key
-            )
-        ]
+        config_names = sorted(
+            (
+                name
+                for name in ini
+                if ascii_lower(name).startswith("gameexe")
+                and ascii_lower(name).endswith(".ini")
+                and (
+                    not (a.check or a.gei or a.no_angou or a.no_lzss)
+                    or windows_filename_key(name) == gameexe_key
+                )
+            ),
+            key=lambda name: (name != "Gameexe.ini", name),
+        )
         validate_input_paths(
             (os.path.join(inp, name) for name in config_names), warn_only=True
         )
@@ -1311,7 +1300,10 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
     auxiliary_names = {}
     for target_name in (KEY_TXT_NAME, "Gameexe.ini"):
         target_key = windows_filename_key(target_name)
-        names = [name for name in files if windows_filename_key(name) == target_key]
+        names = sorted(
+            (name for name in files if windows_filename_key(name) == target_key),
+            key=lambda name: (name != target_name, name),
+        )
         if target_name != "Gameexe.ini":
             validate_input_paths(
                 (os.path.join(inp, name) for name in names), warn_only=True
@@ -1429,11 +1421,6 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"{prog}: error: {exc}\n")
         return 1
-    for path in ss:
-        name = os.path.basename(path)
-        ssid = _scene_ssid_from_text(source_texts.get(name, ""))
-        scn_ssid_map[ascii_lower(name)] = ssid
-        scn_ssid_map[ascii_lower(os.path.splitext(name)[0])] = ssid
     use_utf8 = enc != "cp932"
     if not use_utf8:
         for text in source_texts.values():
@@ -1478,7 +1465,10 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
         "gameexe_ini": gei_ini,
         "exe_el_key": exe_el_key,
         "scn_list": scene_source_names,
-        "scn_ssid_map": scn_ssid_map,
+        "scn_ssid_map": {
+            ascii_lower(name): scene_script_id(source_texts.get(name, ""))
+            for name in scene_source_names
+        },
         "inc_list": inc,
         "source_texts": source_texts,
         "original_sources": [

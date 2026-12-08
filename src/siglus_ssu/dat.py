@@ -765,14 +765,10 @@ def _write_dat_disassembly(dat_path, blob, out_dir, stats):
         name = os.path.basename(str(dat_path))
         write_status(f"Disassembling {name} ...")
         started = time.perf_counter()
-        if not out_dir:
-            return None
         bundle = dat_disassembly_bundle(blob, dat_path, with_trace=False)
         if bundle is None:
             return None
         out_path = _write_dat_txt(dat_path, blob, out_dir, stats, bundle)
-        if not out_path:
-            return None
         add_elapsed_seconds(stats, "disassembly_seconds", time.perf_counter() - started)
         return out_path
     except Exception:
@@ -1220,20 +1216,16 @@ def dat(path, blob: bytes, disam_out_dir=None) -> int:
         )
     print()
     print_sections(secs, len(blob))
+    if not disam_out_dir:
+        return 0
     disam_stats = new_disam_stats()
-    out_txt = _write_dat_disassembly(
-        path,
-        blob,
-        out_dir=disam_out_dir,
-        stats=disam_stats,
-    )
-    if out_txt:
-        print()
-        print(f"wrote: {out_txt}")
-        write_disam_totals(sys.stdout, disam_stats)
-    elif disam_out_dir:
+    out_txt = _write_dat_disassembly(path, blob, disam_out_dir, disam_stats)
+    if not out_txt:
         print(f"failed to write: {path}.txt")
         return 1
+    print()
+    print(f"wrote: {out_txt}")
+    write_disam_totals(disam_stats)
     return 0
 
 
@@ -1266,23 +1258,13 @@ def decode_scn_dat_with_candidates(blob: bytes, candidates=None):
 
 
 def _parse_gameexe_ini_configs(txt):
-    m = {}
-    if not txt:
-        return m
-    for raw in txt.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        k = k.strip()
-        v = v.strip()
-        if not k:
-            continue
-        k = k.upper()
-        m.setdefault(k, []).append(v)
-    return m
+    configs = {}
+    for line in txt.split("\n"):
+        key, separator, value = line.partition("=")
+        key = key.strip(" \t\r")
+        if separator and key:
+            configs.setdefault(key, []).append(value.strip(" \t\r"))
+    return configs
 
 
 def analyze_gameexe_dat(path, explicit_angou: str = ""):
@@ -1446,7 +1428,7 @@ def compare_dat(
             print(f"wrote: {out2}")
         else:
             print(f"failed to write: {p2}.txt")
-        write_disam_totals(sys.stdout, disam_stats)
+        write_disam_totals(disam_stats)
         if not out1 or not out2:
             return 1
     return 1 if payload_status == "INCOMPLETE" else 0

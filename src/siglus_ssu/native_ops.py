@@ -704,6 +704,8 @@ def tile_copy(d, s, bx, by, t, tx, ty, repx, repy, rev, lim):
 
 _MSVCRT_MULTIPLIER = 214013
 _MSVCRT_INCREMENT = 2531011
+_MSVCRT_BYTE_STATE_BITS = 24
+_MSVCRT_BYTE_PERIOD = 1 << _MSVCRT_BYTE_STATE_BITS
 
 
 def msvcrt_rand15(state: int):
@@ -753,10 +755,8 @@ def _py_find_rand_skip(seed: int, pattern: bytes, start_skip: int):
             return start_skip + skip
         state, value = msvcrt_rand_byte(state)
 
-    state_bits = 24
-    period = 1 << state_bits
-    jump_powers = tuple(islice(_msvcrt_jump_powers(), state_bits))
-    earliest = period
+    jump_powers = tuple(islice(_msvcrt_jump_powers(), _MSVCRT_BYTE_STATE_BITS))
+    earliest = _MSVCRT_BYTE_PERIOD
     first_candidate = first * candidate_count
     for candidate in range(first_candidate, first_candidate + candidate_count):
         if not _msvcrt_matches_bytes(candidate, tail):
@@ -769,7 +769,7 @@ def _py_find_rand_skip(seed: int, pattern: bytes, start_skip: int):
                 state = (multiplier * state + increment) & 0xFFFFFFFF
                 distance |= step
         earliest = min(earliest, distance)
-    return start_skip + earliest if earliest < period else None
+    return start_skip + earliest if earliest < _MSVCRT_BYTE_PERIOD else None
 
 
 def find_rand_skip(seed: int, pattern: bytes, start_skip: int = 0):
@@ -778,9 +778,12 @@ def find_rand_skip(seed: int, pattern: bytes, start_skip: int = 0):
     pattern = bytes(pattern)
     if not pattern:
         return start_skip
+    start_in_period = start_skip % _MSVCRT_BYTE_PERIOD
     if _USE_NATIVE and not _runtime._LEGACY_FULL:
-        return native_accel.find_rand_skip(seed, pattern, start_skip)
-    return _py_find_rand_skip(seed, pattern, start_skip)
+        found = native_accel.find_rand_skip(seed, pattern, start_in_period)
+    else:
+        found = _py_find_rand_skip(seed, pattern, start_in_period)
+    return None if found is None else start_skip - start_in_period + found
 
 
 def _py_palette_bgra(palette, indices: bytes) -> bytes:

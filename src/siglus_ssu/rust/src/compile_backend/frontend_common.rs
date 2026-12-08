@@ -24,6 +24,7 @@ pub struct TextCommentOptions {
     pub unclosed_double_message: &'static str,
     pub unclosed_block_message: &'static str,
     pub allow_trailing_escape_eof: bool,
+    pub normalize_line_endings: bool,
     pub with_map: bool,
 }
 
@@ -42,6 +43,7 @@ impl Default for TextCommentOptions {
             unclosed_double_message: "",
             unclosed_block_message: "",
             allow_trailing_escape_eof: false,
+            normalize_line_endings: false,
             with_map: false,
         }
     }
@@ -98,7 +100,17 @@ pub fn scan_text_comments(
     let mut block_line = 1usize;
     let mut source_map = options.with_map.then(Vec::new);
     let mut i = 0usize;
-    while let Some(ch) = chars.next() {
+    while let Some(mut ch) = chars.next() {
+        if ch == '\r' && options.normalize_line_endings {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+                i += 1;
+                column += 1;
+                ch = '\n';
+            } else if !matches!(state, 1..=5) {
+                ch = '\n';
+            }
+        }
         let mut out_ch = ch;
         let source_line = line;
         let source_column = column;
