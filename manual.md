@@ -1,6 +1,6 @@
-# SiglusSceneScriptUtility Manual
+# siglus-ssu Manual
 
-> **CLI only:** This project supports only the `siglus-ssu` command-line interface, provides no support for direct module imports or calls, and accepts no responsibility for any resulting issues.
+> **CLI only:** This project supports only the `siglus-ssu` command-line interface, provides no support for direct Python module imports or calls, and accepts no responsibility for any resulting issues.
 
 **Version:** 0.5.10
 
@@ -8,703 +8,637 @@
 
 **Chinese Manual:** [manual_cn.md](manual_cn.md)
 
+`siglus-ssu` (SiglusSceneScriptUtility) is a command-line utility for compiling, extracting, disassembling, decompiling, semantically comparing, and serving LSP diagnostics for **SiglusEngine** SceneScript scripts, as well as handling game assets (`.g00` images, `.nwa`/`.ovk`/`.owp` audio, `.omv` video, `.dbs` databases, `.sav` save files, `Gameexe.dat`, and executable patches).
+
+Its core design goal is a **definition-level compatible** compiler frontend and bytecode backend that reproduces official SiglusEngine script behavior as closely as possible while providing a complete toolchain for localization, script authoring, and asset verification.
+
+- **High performance with pure-Python fallback**: Includes pure safe Rust native acceleration extensions enabled automatically when available; if native acceleration is unavailable or `--legacy` / `--legacy-full` is passed, execution falls back seamlessly to a behaviorally aligned pure-Python implementation.
+- **Compatibility scope**: Full parsing and compilation guarantees cover combinations of on-disk `.pck` layout, metadata, and payload encodings that `siglus-ssu` can produce through supported generation paths using valid inputs and options; **FlixEngine** resource `.pck` archives are supported as a special read-only case for analysis (`-a`) and extraction (`-x`).
+
 ---
 
 ## Table of Contents
 
-1. [Overview](#overview)
-2. [Installation](#installation)
-   - [Option 1: Install from PyPI](#option-1-install-from-pypi)
-   - [Option 2: Install from Source](#option-2-install-from-source)
-3. [General Usage](#general-usage)
-   - [Global Options](#global-options)
-   - [Const Profiles](#const-profiles)
-   - [Scene String XOR Multiplier](#scene-string-xor-multiplier)
-   - [Command Aliases](#command-aliases)
-   - [Getting Help](#getting-help)
-4. [Modes Reference](#modes-reference)
-   - [-lsp — Start the Language Server](#-lsp--start-the-language-server)
-   - [-c / --compile — Compile Scripts](#-c----compile--compile-scripts)
-   - [-x / --extract — Extract Files](#-x----extract--extract-files)
-   - [-a / --analyze — Analyze and Compare Files](#-a----analyze--analyze-and-compare-files)
-   - [-d / --db — Export and Compile `.dbs` Databases](#-d----db--export-and-compile-dbs-databases)
-   - [-k / --koe — Collect Voice Files by Character](#-k----koe--collect-voice-files-by-character)
-   - [-e / --exec / --execute — Execute at a Script Label](#-e----exec----execute--execute-at-a-script-label)
-   - [-m / --textmap — Text Mapping for Translation](#-m----textmap--text-mapping-for-translation)
-   - [-g / --g00 — Work with `.g00` Image Files](#-g----g00--work-with-g00-image-files)
-   - [-s / --sound — Work with Audio Files](#-s----sound--work-with-audio-files)
-   - [-v / --video — Work with `.omv` Video Files](#-v----video--work-with-omv-video-files)
-   - [-p / --patch — Patch `SiglusEngine.exe`](#-p----patch--patch-siglusengineexe)
-   - [test — Round-Trip Compile Test](#test--round-trip-compile-test)
-5. [SiglusSS Language Specification](#siglusss-language-spec)
+- [1. Installation and Requirements](#1-installation-and-requirements)
+- [2. CLI Conventions and Global Options](#2-cli-conventions-and-global-options)
+- [3. Encryption Keys and `--angou`](#3-encryption-keys-and---angou)
+- [4. Engine Constant Profiles (`--const-profile`)](#4-engine-constant-profiles---const-profile)
+- [5. Modes Reference](#5-modes-reference)
+  - [5.1 Compile Mode (`-c` / `--compile`)](#51-compile-mode--c----compile)
+  - [5.2 Extract, Disassemble, and Decompile Mode (`-x` / `--extract`)](#52-extract-disassemble-and-decompile-mode--x----extract)
+  - [5.3 Analyze and Compare Mode (`-a` / `--analyze`)](#53-analyze-and-compare-mode--a----analyze)
+  - [5.4 Language Server Mode (`-lsp`)](#54-language-server-mode--lsp)
+  - [5.5 Database Mode (`-d` / `--db`)](#55-database-mode--d----db)
+  - [5.6 Voice Collection Mode (`-k` / `--koe`)](#56-voice-collection-mode--k----koe)
+  - [5.7 Text Mapping Mode (`-m` / `--textmap`)](#57-text-mapping-mode--m----textmap)
+  - [5.8 Image Mode (`-g` / `--g00`)](#58-image-mode--g----g00)
+  - [5.9 Audio Mode (`-s` / `--sound`)](#59-audio-mode--s----sound)
+  - [5.10 Video Mode (`-v` / `--video`)](#510-video-mode--v----video)
+  - [5.11 Engine Patch Mode (`-p` / `--patch`)](#511-engine-patch-mode--p----patch)
+  - [5.12 Engine Debug Launch Mode (`-e` / `--exec` / `--execute`)](#512-engine-debug-launch-mode--e----exec----execute)
+  - [5.13 Round-Trip Test Mode (`test`)](#513-round-trip-test-mode-test)
+- [6. Intentional Differences from Official Tools and Compatibility](#6-intentional-differences-from-official-tools-and-compatibility)
+- [7. SiglusSS Language Specification](#7-siglusss-language-specification)
+  - [7.1 Source Files, Encoding, and Preprocessing](#71-source-files-encoding-and-preprocessing)
+  - [7.2 Lexical Tokens](#72-lexical-tokens)
+  - [7.3 Include Declarations (`.inc` and `#inc_start`..`#inc_end`)](#73-include-declarations-inc-and-inc_startinc_end)
+  - [7.4 Scene Grammar](#74-scene-grammar)
+  - [7.5 Form System, Name Resolution, and Semantic Rules](#75-form-system-name-resolution-and-semantic-rules)
+  - [7.6 Complete Example](#76-complete-example)
+- [8. Common Workflows](#8-common-workflows)
+- [9. License](#9-license)
 
 ---
 
-## Overview
+## 1. Installation and Requirements
 
-`siglus-ssu` is the command-line interface for compiling and translating SiglusEngine scripts, analyzing game data, editing saves and engine settings, handling media, and serving editors over LSP. Select the game's [const profile](#const-profiles) for scene script operations.
+### Prerequisites
 
----
+- **Python**: `>= 3.12`
+- **Required runtime dependencies**: None (script compilation, extraction, analysis, LSP, database, text mapping, voice collection, video, executable patching, and round-trip testing depend only on the Python standard library and the bundled native extension).
 
-## Installation
+### Installation Methods
 
-### Option 1: Install from PyPI
-
-Requires Python 3.12 or later.
+#### Option 1: Install from PyPI (Recommended)
 
 ```bash
 pip install siglus-ssu
 ```
 
-Platform wheels include Rust acceleration. A pure Python wheel is also available.
+Or install globally as a CLI tool with `uv`:
 
-### Option 2: Install from Source
+```bash
+uv tool install siglus-ssu
+```
 
-Requires Python 3.12+, [uv](https://github.com/astral-sh/uv), and [Rust 1.88+](https://rustup.rs/).
+Prebuilt platform wheels on PyPI bundle the Rust native acceleration extension; a pure-Python universal wheel is also published.
 
-Run these commands from the repository root.
+#### Option 2: Run and Build from Source
+
+Requires `uv` and a Rust `>= 1.88` toolchain. From the repository root:
 
 ```bash
 uv sync
 uv run siglus-ssu --help
 ```
 
-Use `uv run siglus-ssu` for subsequent commands.
+You can then invoke commands via `uv run siglus-ssu ...` or install locally with `pip install .`.
+
+After installation, both CLI entry points are supported:
+
+```bash
+siglus-ssu --version
+python -m siglus_ssu --version
+```
+
+### Optional Dependencies and External Tools
+
+The following components are only required when using specific media features:
+
+| Component | Kind | Required Modes & Cases | Installation / Setup |
+| :--- | :--- | :--- | :--- |
+| `pillow` | Python package | `-g` (`.g00` image extraction, merge, create, and update; not needed for `-g --a` analysis or Type 3 JPEG extraction without `--trim`) | `pip install pillow` |
+| `psutil` | Python package | `-s --play` (suspending and resuming `ffplay` processes) | `pip install psutil` |
+| `ffmpeg` | External tool | `-s --x --trim` when re-encoding trimmed `.owp` (`libvorbis -q:a 6`); `ffmpeg` is not required for trimming `.nwa` | Add to system `PATH` |
+| `ffplay` | External tool | `-s --play` terminal BGM loop player | Add to system `PATH` |
 
 ---
 
-## General Usage
+## 2. CLI Conventions and Global Options
 
-```
+### Basic Syntax
+
+```text
 siglus-ssu [-h] [-V|--version] [--legacy] [--legacy-full] [--const-profile N] [--string-xor-multiplier N] (-lsp|-c|-x|-a|-d|-k|-e|-m|-g|-s|-v|-p|test) [args]
 ```
 
-Native acceleration is used automatically when available.
-
-On Linux and macOS filesystems without hard links, the tool copies staged output into a new file when overwriting is disallowed. A forced stop during the copy can leave that file incomplete.
-
-In-place translation, save edits, and EXE patches check whether the original changed before replacing it. An interrupted update can leave `.siglus-update.lockdir` in the output directory. Remove that directory only when no update is running.
-
 ### Global Options
 
+Place global options before `--`, on either side of the mode flag. Both `--const-profile=N` and `--string-xor-multiplier=N` are supported; **all long options must be spelled in full—option abbreviations are rejected**.
+
 | Option | Description |
-|---|---|
-| `-h`, `--help` | Show help. |
-| `-V`, `--version` | Show the installed version. |
-| `--legacy` | Use Python compilation while retaining native helpers. |
-| `--legacy-full` | Disable all Rust acceleration. |
-| `--const-profile N` | Select the game's profile (`0`–`11`, default `0`). Cannot be combined with `-c --tmp`. An explicit profile disables automatic retries in `test`; `test --decompile` requires one. |
-| `--string-xor-multiplier N` | Override the scene-string XOR multiplier. Accepts `0`–`0xFFFF` in decimal or hexadecimal. Profiles `3`, `5`, and `8` default to `0`; all others default to `0x7087`. See [Scene String XOR Multiplier](#scene-string-xor-multiplier). |
+| :--- | :--- |
+| `-h`, `--help`, `help` | Print global help and exit (`siglus-ssu help`, `help` right after a mode such as `siglus-ssu -c help`, and `-h`/`--help` anywhere before `--` all display this help). |
+| `-V`, `--version`, `version` | Print `siglus-ssu <version>` and exit (`siglus-ssu version` and `-V`/`--version` anywhere before `--` are accepted). |
+| `--legacy` | Force compile mode (`-c`) to use the pure-Python compiler backend while keeping low-level Rust helpers (LZSS, XOR, disassembly, etc.) enabled. |
+| `--legacy-full` | Disable all Rust native acceleration (implicitly enables `--legacy`) and run pure Python end-to-end. |
+| `--const-profile N` | Select the engine constant profile (`0`–`11`, default `0`). See [Section 4](#4-engine-constant-profiles---const-profile). Incompatible with `-c --tmp`; disables automatic profile fallback in `test`; mandatory for `test --decompile`. |
+| `--string-xor-multiplier N` | Override the per-index scene string table XOR multiplier (`0`..`0xFFFF`, decimal or `0x` hex). Defaults to `0` for profiles `3`, `5`, `8` and `0x7087` for all others; see [details below](#--string-xor-multiplier-details). |
+| `--` | After a mode (and any required sub-action), treat all subsequent arguments as positional (e.g., `siglus-ssu test -- --sample.pck`). All options must precede `--`; if an **option argument** starts with `-`, use an absolute path or prefix `./`. |
 
-Place global options before `--`, on either side of the mode. `--const-profile=N` and `--string-xor-multiplier=N` are also accepted.
+### `--string-xor-multiplier` Details
 
-### Const Profiles
+In a `.dat` scene string table, SiglusEngine XORs every UTF-16LE code unit of string index `i` by `(multiplier * i) & 0xFFFF`.
 
-Profiles select built-in types, element codes, command signatures, and compilation rules. Each row gives the changes from its reference profile and an example engine or game.
-
-Profile `2` is the comparison baseline: scene-string XOR multiplier `0x7087`, local `property` declarations only inside `command`, `&&` higher precedence than `||`, and z-labels `#z0`–`#z999`. It inserts a message block before `global.ruby`, assigns a read flag to `global.koe`, and emits selection blocks for `global.sel`, `global.sel_cancel`, `global.selmsg`, `global.selmsg_cancel`, and `global.sel_image`.
-
-| Profile | Reference | Specific differences | Engine / examples |
-|---|---|---|---|
-| `0` | `1` | Adds `syscom.msg_back_get_chr_no`, `syscom.msg_back_get_koe_no`, `syscom.msg_back_get_message`, and `syscom.msg_back_get_name`. | Modern SiglusEngine; default. |
-| `1` | `2` | Adds types `joypad=1530`, `joystick=1540`, `joytrigger=1550`, and `keyboard=1560`, with keyboard/gamepad input interfaces, button queries, and gamepad-mode settings. Renames `keylist.clear`, `keylist.next`, `keylist.wait`, and `keylist.wait_force` to `__clear`, `__next`, `__wait`, and `__wait_force` in the same type. | Official engine `1.1.140.4`. |
-| `2` | — | Baseline rules above; uses `keylist.clear`, `keylist.next`, `keylist.wait`, and `keylist.wait_force`, without profile `1`'s added types/interfaces. | Official engine `1.1.137.0`. |
-| `3` | `2` | Uses plain scene strings (XOR multiplier `0`); `global.koe` does not receive a read flag. | TheGodofDeath HD. |
-| `4` | `2` | Changes `global.wait_wipe`, `global.koe_wait_key`, `global.exkoe`, `pcmch.wait_key`, and `pcmch.wait_fade_key` from `int` to `void`. Omits selection blocks and the associated selection-command expression restrictions. | Original Rewrite. |
-| `5` | `3` | Changes `global.wait_wipe`, `global.exkoe`, `global.exkoe_play_wait_key`, `counter.wait_key`, `pcmch.wait_fade_key`, and `mov.play_wait_key` from `int` to `void`. Does not insert a message block before `global.ruby`. | nanami/Kisaragi. |
-| `6` | `2` | Allows call-local `property` declarations outside `command`. | Karumaruka. |
-| `7` | `4` | Changes `counter.wait_key` from `int` to `void`; allows call-local `property` outside `command`; treats `&&` and `\|\|` at equal precedence, left to right; limits z-labels to `#z0`–`#z99`. | Rurumi and Yamiiro. |
-| `8` | `5` | Uses type codes `frameaction=1212` and `intlistref=11`; allows call-local `property` outside `command`; limits z-labels to `#z0`–`#z99`. Preserves integer-variable references for `global.wipe(key_skip=...)` and `global.mask_wipe(key_skip=...)`; other integer expressions remain values. | Rewrite trial. |
-| `9` | `2` | Element code `47` is the `global.world` property of type `worldlist`, replacing the `global.msgbtn` command. | Rewrite Harvest festa! |
-| `10` | `0` | Adds mobile UI, touch, network, store, and extension-resource interfaces, including `global.sheet`, `global.touch`, `global.connect`, `global.appstore`, `global.googleplay`, and `global.extend`. Changes `global.message_box` from `void` to `int` and adds named argument `title_str`. | FlixEngine (mobile SiglusEngine). |
-| `11` | `0` | Allows an empty global `#property` to reserve an `int` property slot named U+0000. | 星逢のプリズムギア. |
-
-Use the same profile when compiling, disassembling, decompiling, and comparing a title. For a PCK with embedded sources, `siglus-ssu test Scene.pck` reports the profile used for a successful rebuild.
-
-Profile `10` uses internal `mobile_*` placeholders for parts of the mobile API.
-
-### Scene String XOR Multiplier
-
-Use `--string-xor-multiplier N` for a title with a different scene-string encoding. `0` selects plain UTF-16LE. Scene-string XOR is independent of compression and outer encryption. `--no-angou` leaves this XOR in effect.
-
-Use the same profile and multiplier for decoding, editing, and rebuilding a title. Each invocation uses one multiplier for all scenes and comparison inputs. The extraction directory does not store the settings. An incorrect multiplier can produce unreadable text.
-
-Changing the multiplier invalidates the `-c --tmp` scene cache. Plain extraction, `--dat-repack`, and `--gei` ignore the multiplier.
-
-Example for plain scene strings
+- **`0` means plain UTF-16LE**: This per-index XOR is independent of LZSS compression and outer encryption; `--no-angou` does **not** disable scene-string XOR.
+- **Scope and consistency**: A single multiplier applies to all scenes and comparison inputs in one invocation. Extracted directories do not persist this setting, so keep the same `--const-profile` and multiplier across extraction, editing, comparison, and recompilation of the same title.
+- **Caching and mode support**: Changing the multiplier invalidates `-c --tmp` caches. It takes effect only in modes that read or write scene strings: `-c` (excluding `--gei` and `--dat-repack`), `-x --disam`/`--decompile`, `-a --disam`/`--payload`/`--word`, `-k` (excluding `--single`), `-m`, and `test`. Plain extraction, `--dat-repack`, and `--gei` ignore it, and unsupported operations emit a warning when `--string-xor-multiplier` is explicitly given.
 
 ```bash
-siglus-ssu --string-xor-multiplier 0 -x --disam /path/to/Scene.pck
-siglus-ssu --string-xor-multiplier 0 -m /path/to/extracted/chapter1.dat
-siglus-ssu --string-xor-multiplier 0 -m --apply /path/to/extracted/chapter1.dat
-siglus-ssu --string-xor-multiplier 0 -c /path/to/source/ /path/to/translated.pck
+# Typical workflow for titles with plain UTF-16LE string tables
+siglus-ssu --string-xor-multiplier 0 -x --disam Scene.pck
+siglus-ssu --string-xor-multiplier 0 -m extracted/chapter1.dat
+siglus-ssu --string-xor-multiplier 0 -m --apply extracted/chapter1.dat
+siglus-ssu --string-xor-multiplier 0 -c src_dir translated.pck
 ```
 
-### Command Aliases
+### Exit Codes
 
-`siglus-ssu help` and `siglus-ssu version` are aliases for `--help` and `--version`.
+| Exit Code | Meaning |
+| :--- | :--- |
+| `0` | Success (or help/version printed; note that `-a` two-file comparison also returns `0` when differences exist without incomplete parsing). |
+| `1` | Runtime error, invalid input format, verification/test failure, or I/O failure. |
+| `2` | Invalid command-line syntax, mutually exclusive options, invalid abbreviated options, or missing required arguments. |
 
-After selecting a mode and required sub-operation, use `--` before positional paths beginning with `-`, for example `siglus-ssu test -- --sample.pck`. All options must precede `--`. For an option value beginning with `-`, use an absolute path or prefix it with `./`.
+### Path Case Policy, Write Safety, and Lock Directories
 
-Write long options in full.
-
-### Getting Help
-
-```bash
-siglus-ssu --help
-```
-
-Mode-specific `--help` shows the same global help page.
+- **Cross-platform multi-file collision checks**: Across all platforms, selected multi-file inputs (compile directories, extraction directories, batch runs, multi-layer merges, comparisons, etc.) detect filename collisions using a frozen **Windows 11 26H2 (26300.9974) BMP case-folding table**, independent of host filesystem case sensitivity or OS locale. Collisions among mandatory inputs fail immediately; ambiguous auxiliary file auto-discovery emits a warning and prefers exact spelling. Single-file inputs and output paths follow host OS filesystem rules.
+- **Write safety and non-hardlink filesystems**: Output paths are checked not to overwrite any input file; writes use staged temporary files and atomic replacement (with staged publish and rollback on failure). On Linux/macOS filesystems that do not support hard links, copying staged files when overwrite is disallowed can leave an incomplete destination file if forcefully terminated mid-copy.
+- **In-place verification and stale lock directories**: In-place translation (`-m --apply`), save editing (`-a --readall`/`--apply`), in-place EXE patching (`-p --inplace`), and in-place G00 updates (`-g --c --refer`) verify that the original file did not change externally before replacing it. If a run is aborted abnormally, verify **no corresponding operation is active** before removing stale lock directories:
+  - `.siglus-update.lockdir`: directory containing general in-place updated files;
+  - `.siglus-publish.lockdir`: staged compile output publish directory;
+  - `_compile.lockdir`: `-c --tmp` incremental compile cache directory;
+  - `.siglus-g00.lockdir`: `-g --c --refer` target output directory.
+- **Parallel workers**: Default worker counts and `--max-workers` limits are documented under [Section 5.1 Compile Mode](#51-compile-mode--c----compile).
 
 ---
 
-## Modes Reference
+## 3. Encryption Keys and `--angou`
 
-### `-lsp` — Start the Language Server
+### Encryption Layers and Key Derivation
 
-```bash
-siglus-ssu -lsp [--serial] [--read-sav /path/to/read.sav]
-```
+Encrypted SiglusEngine `Scene.pck` archives (header `scn_data_exe_angou_mod != 0`) and encrypted `Gameexe.dat` files use a 16-byte engine key `exe_el`:
 
-The stdio server supports diagnostics, semantic highlighting, completion, hover, definitions, references, rename, and document symbols for `.ss` and `.inc`. Use the same global `--const-profile` as for compilation. Analysis includes unsaved changes and same-directory include files.
+- **Scene data**: `plain .dat` → LZSS compression → cycling XOR with built-in simple XOR key → cycling XOR with `exe_el` (when enabled).
+- **`Gameexe.dat`**: UTF-16LE text → LZSS compression → cycling XOR with built-in config XOR key → cycling XOR with `exe_el` (when package encryption mode is non-zero).
+- **`exe_el` derivation**: When using `暗号.dat` or `angou=<text>`, the first line of text is encoded as **CP932** (must be at least 8 bytes; trailing spaces on the first line are preserved) and XORed against the engine's built-in key template to yield the 16-byte `exe_el`. (See [Section 6](#6-intentional-differences-from-official-tools-and-compatibility) for differences vs. official Windows conversion.)
 
-| Option | Description |
-| --- | --- |
-| `--serial` | Disable parallel scene scanning. |
-| `--read-sav PATH` | Show saved flag states in hover details and expose read and edit requests to LSP clients. The server can start before the save is available. |
+### `--angou VALUE` Specification
 
-Link checks use the scenes and includes in the document's directory. Push diagnostics refresh file checks as you edit, reusing cached link results. Opening or saving a file, or closing it with unsaved changes, can refresh links. A diagnostic request uses the current source and runs link checks when applicable.
+> **Important constraint**: `--angou VALUE` must be the **final two arguments** on the command line (or immediately before `--`, after other options and any preceding positional arguments—e.g., `siglus-ssu -x Scene.pck --angou key.txt` or `siglus-ssu -x --angou key.txt -- Scene.pck`), and must pass a single separate non-empty, non-option argument separated by whitespace (`--angou=VALUE` is rejected). Leading and trailing whitespace in file or directory paths is treated as part of the path.
 
-Set `SIGLUS_SSU_LSP_CACHE_DIR` to override the workspace index location. The server rebuilds incompatible indexes.
+`VALUE` accepts 4 forms:
 
-- Windows uses the first nonempty setting from `%LOCALAPPDATA%\siglus_ssu\lsp-index` and `%APPDATA%\siglus_ssu\lsp-index`.
-- The fallback on all systems is `$XDG_CACHE_HOME/siglus_ssu/lsp-index`, or `~/.cache/siglus_ssu/lsp-index` if that variable is empty or unset.
+| Form | Parsing and Example |
+| :--- | :--- |
+| `key=<bytes>` | Supply 16 key bytes directly. Explicit `0xNN` hex is strongly recommended to avoid ambiguity, e.g.: `--angou "key=0xA9,0x86,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00"`. |
+| `angou=<text>` | Derive key from literal first-line `暗号.dat` text (including trailing spaces, >= 8 bytes in CP932), e.g.: `--angou "angou=literal_angou_string"`. |
+| Single key-source file | Read from `暗号.dat`, `key.txt`, `SiglusEngine*.exe` (scanning PE32 `.text`), or a `.pck` archive (reading key files from its embedded original-source OS section). |
+| Directory path | Search only the **immediate children** (non-recursive) in order: `Scene.pck` → `Scene*.pck` → `.siglus-ssu-keys/暗号.dat` → `暗号.dat` → `key.txt` → `SiglusEngine*.exe` (case collision handling per [Section 2](#path-case-policy-write-safety-and-lock-directories)). `-p --altkey` does not accept directories. |
 
-#### Read flags
+### `key.txt` and Embedded `暗号.dat` Parsing Details
 
-Flag indices start at `0` in each scene. A saved zero means the engine has yet to mark the flag as read. The engine can commit flags after displaying the content, for example on a wait or text clear. The server matches the scene name and flag count before mapping saved states to the current source. A range points to the text, command, or macro invocation that produced the flag. Multiple flags can share a range.
+- If `key.txt` is **exactly 16 bytes**, it is read directly as raw binary.
+- For any other text content, the parser checks three patterns in order and takes the **first 16 values** from the first pattern yielding at least 16 values: ① `0xNN` hex tokens; ② standalone two-digit hex word tokens; ③ standalone 1–3 digit decimal word tokens parsed via the built-in fixed Unicode decimal table. Therefore, sixteen bare `10` tokens match rule ② first and parse as `0x10`; always use `0xNN` when writing `key.txt` manually.
+- `暗号.dat` files embedded in a `.pck` original-source section support UTF-16 and UTF-32 with BOM.
 
-In the VS Code extension, open **SiglusSS: Read Flags** to enable the mode and select `read.sav`. **Go to First/Last Unread Flag** uses flag order in the current scene. **Go to Previous/Next Unread Flag** uses range starts strictly before or after the cursor, with no wrap. Choose **Mark Flags as Read** or **Mark Flags as Unread** from the editor context menu to update every flag overlapping a selection. If several flags share the cursor position and the selection is empty, choose one from the list.
+### Automatic Key Discovery Order and Validation
 
-`siglus/readFlags` accepts `textDocument.uri`. Send the previous `mappingId` and `saveRevision` to reuse mapped ranges. With the same mapping and a changed save, `states` contains the base64-encoded flag bytes. An unchanged report omits ranges and state bytes. Set `verifySave: true` to recheck file contents.
+When decrypting `.pck`, `.dat`, or `Gameexe.dat`, candidate keys are tried in the following order until decryption succeeds:
 
-Check `experimental.siglusReadFlags` for write capabilities. `siglus/setReadFlag` takes `index`. `siglus/setReadFlags` takes a nonempty `indices` array. Both take the open document's URI and version in `textDocument`, the current `mappingId`, and a boolean `read`. The server validates the mapping and indices, deduplicates a batch, and checks the original save before replacing it. A successful response includes updated counts, `previousRevision`, and `saveRevision`.
+1. Explicit `--angou`;
+2. Key files inside the input `.pck`'s own embedded original-source (OS) section;
+3. The input file's directory;
+4. The parent of the input file's directory (skipped if a file/directory `--angou` already yielded at least one key).
+
+- **Failure fallback**: During `-x` on `.pck` and `.dat` directory disassembly, an invalid explicit key source or unreadable key directory emits a warning and falls back to remaining candidates; other commands require an explicit `--angou` source to yield a key. If one candidate fails to decrypt the payload, the next candidate is tried automatically.
+- **Encrypted `Gameexe.dat` validation**: Decryption with a non-empty `exe_el` checks that every non-empty line after comment stripping matches INI assignment syntax (optional `#`, key starting with ASCII alphanumeric/`_` and containing `.`, `[]`, `+`, `-`, spaces, or tabs, value may contain Unicode; e.g., `#WINDOW_XSIZE=640`). If multiple candidate keys decode to distinct valid INI texts, decryption errors out rather than guessing.
+
+### `.siglus-ssu-keys/暗号.dat` Collision Avoidance
+
+If a title contains a scene named `暗号` (producing a scene `暗号.dat`), the extractor automatically places the embedded key file `暗号.dat` under `<extract_dir>/.siglus-ssu-keys/暗号.dat` to prevent scene and key files from overwriting each other. Both the compiler (`-c`) and key discovery automatically check `.siglus-ssu-keys/`.
 
 ---
 
-### `-c` / `--compile` — Compile Scripts
+## 4. Engine Constant Profiles (`--const-profile`)
 
-Compile scene `.ss` files and same-directory `.inc` files into a PCK. The compiler reads the input directory's immediate files, including dot-prefixed names.
+Different SiglusEngine builds vary in built-in forms, element codes, command signatures, expression precedence, read-flag assignment, and selection-block rules. Pass the global `--const-profile N` matching the target title and keep both the profile and scene-string XOR multiplier consistent across disassembly, decompilation, compilation, LSP, and payload comparison.
+
+> **Baseline Profile `2` (Official Engine `1.1.137.0`)**: Scene-string XOR multiplier `0x7087`; call-local `property` allowed only inside `command`; `&&` binds tighter than `||`; z-labels `#z0`–`#z999`; inserts message block before `global.ruby`; assigns read flag for `global.koe`; emits selection blocks and enforces selection-command expression restrictions for `global.sel`, `global.sel_cancel`, `global.selmsg`, `global.selmsg_cancel`, and `global.sel_image`; uses `keylist.clear`, `keylist.next`, `keylist.wait`, `keylist.wait_force`.
+
+The table below lists **exact deltas** relative to each profile's reference profile (complete definitions live in [const.py](src/siglus_ssu/const.py)):
+
+| Profile `N` | Reference | Exact Differences from Reference | Engine / Game Examples |
+| :---: | :---: | :--- | :--- |
+| `0` | `1` | Adds `syscom.msg_back_get_chr_no`, `syscom.msg_back_get_koe_no`, `syscom.msg_back_get_message`, `syscom.msg_back_get_name`. | Modern SiglusEngine; **default profile**. |
+| `1` | `2` | Adds forms `joypad=1530`, `joystick=1540`, `joytrigger=1550`, `keyboard=1560` along with keyboard/gamepad input, button-query, and gamepad-mode interfaces; renames `keylist.clear`, `keylist.next`, `keylist.wait`, `keylist.wait_force` to `__clear`, `__next`, `__wait`, `__wait_force` on the same type. | Official engine `1.1.140.4`. |
+| `2` | — | Uses baseline rules above and legacy `keylist` member names, without Profile `1`'s added forms and input interfaces. | Official engine `1.1.137.0`. |
+| `3` | `2` | Plain UTF-16LE scene strings (default XOR multiplier `0`); `global.koe` does not allocate a read flag. | *TheGodofDeath HD*. |
+| `4` | `2` | Changes return form from `int` to `void` for `global.wait_wipe`, `global.koe_wait_key`, `global.exkoe`, `pcmch.wait_key`, `pcmch.wait_fade_key`; omits selection blocks and selection-command expression restrictions. | Original *Rewrite*. |
+| `5` | `3` | Changes return form from `int` to `void` for `global.wait_wipe`, `global.exkoe`, `global.exkoe_play_wait_key`, `counter.wait_key`, `pcmch.wait_fade_key`, `mov.play_wait_key`; omits message-block insertion before `global.ruby`. | *nanami* / *Kisaragi* (キサラギ). |
+| `6` | `2` | Allows declaring call-local `property` outside `command` bodies. | *Karumaruka*. |
+| `7` | `4` | Changes `counter.wait_key` to `void`; allows call-local `property` outside `command`; places `&&` and `\|\|` at equal precedence (left-to-right); caps z-labels at `#z0`–`#z99` (limit 100). | *Rurumi* / *Yamiiro*. |
+| `8` | `5` | Uses type codes `frameaction=1212` and `intlistref=11`; allows call-local `property` outside `command`; caps z-labels at `#z0`–`#z99`; preserves integer variable references for `global.wipe(key_skip=...)` and `global.mask_wipe(key_skip=...)` (other integer expressions still pass by value). | *Rewrite* Trial. |
+| `9` | `2` | Assigns element code `47` to `global.world` property of form `worldlist`, replacing `global.msgbtn`. | *Rewrite Harvest festa!*. |
+| `10` | `0` | Adds 24 mobile forms plus UI, touch, network, store, and extended resource APIs (such as `global.sheet`, `global.touch`, `global.connect`, `global.appstore`, `global.googleplay`, `global.extend`; several internal objects use `mobile_*` placeholder names); changes `global.message_box` from `void` to `int` and adds named argument `title_str`. | *FlixEngine* (mobile SiglusEngine). |
+| `11` | `0` | Allows an empty global `#property` declaration to reserve an `int` property slot named `U+0000` (decompiler also emits an empty `#property`). | *星逢のプリズムギア*. |
+
+> **Auto-detection tip**: For `.pck` archives containing embedded original sources, run `siglus-ssu test Scene.pck` without `--const-profile`; it tries profiles `0`–`11` automatically and prints the matching profile ID.
+
+---
+
+## 5. Modes Reference
+
+### 5.1 Compile Mode (`-c` / `--compile`)
+
+Compiles immediate `.inc` headers, `.ss` scene scripts (including dot-prefixed filenames), and optional `Gameexe.ini` and key files in `<input_dir>`, and links them into `.pck` (and `Gameexe.dat`).
 
 #### Syntax
 
+```bash
+siglus-ssu -c [options] <input_dir> <output_pck|output_dir>
+siglus-ssu -c --gei [--debug] [--charset ENC] [--allow-invalid] [--no-angou] <input_dir|Gameexe.ini> <output_dir>
+siglus-ssu -c --check [--charset ENC] [--allow-invalid] [--serial] [--max-workers N] <input_dir>
+siglus-ssu -c --test-shuffle [seed0] [--set-shuffle SEED] [--csv <seed_csv>] [--charset ENC] [--allow-invalid] [compatible options...] <input_dir> <output_pck|output_dir> <test_dir>
 ```
-siglus-ssu -c [options] <input_dir> <output_pck | output_dir>
-siglus-ssu -c --gei <input_dir | Gameexe.ini> <output_dir>
-siglus-ssu -c --check <input_dir>
-siglus-ssu -c --test-shuffle [seed0] [--csv <seed_csv>] <input_dir> <output_pck | output_dir> <test_dir>
-```
 
-#### Parameters
+#### Parameters and Options
 
-| Parameter | Description |
-|---|---|
-| `<input_dir>` | At least one named `.ss`, with optional `.inc`, `Gameexe.ini`, `暗号.dat`, and `key.txt` files. `--dat-repack` and `--gei` take other inputs as described below. |
-| `<output_pck \| output_dir>` | An existing directory or a path ending in `/` or `\` receives `Scene.pck`. Any other path is treated as the exact output filename. |
-| `--check` | Check the selected scene and include sources and validate `Gameexe.ini` when present. The compiler generates scene bytecode in memory and requires exactly one definition for each declared global command. Takes only `<input_dir>` and writes no build artifacts or caches. Incompatible with `--tmp`, `--debug`, `--dat-repack`, `--gei`, `--test-shuffle`, and `--csv`. |
-| `--debug` | Keep intermediate files after compilation. Cannot be combined with `--tmp`. |
-| `--charset ENC` | Force one encoding for text inputs. Otherwise detect UTF-8 or CP932 per file, with BOM detection for UTF-16/32. Shift-JIS aliases select Windows CP932. Other Python text codecs can be selected using ASCII names. |
-| `--allow-invalid` | Replace undecodable bytes with U+FFFD using the selected or BOM-detected codec. In auto mode without a UTF-16/32 BOM, fall back to UTF-8 replacement only if both strict UTF-8 and CP932 fail. |
-| `--no-os` | Omit embedded original sources without changing script encryption or compression. |
-| `--dat-repack` | Pack existing scene DATs. Invalid scenes stop publication. Non-scene `Gameexe.dat` and `暗号.dat` are skipped. Same-directory `.inc` files supply package command metadata. The command warns if no includes are found. Supports `--no-os`, `--no-lzss`, `--charset`, `--allow-invalid`, and global options. A valid `key.txt` takes precedence over `暗号.dat`. |
-| `--no-angou` | Disable LZSS compression, outer XOR encryption, and original-source embedding. Does not disable scene-string XOR. Cannot be combined with `--tmp`. |
-| `--no-lzss` | Disable LZSS compression and original-source embedding, retaining script encryption. Cannot be combined with `--tmp`. |
-| `--serial` | Compile scene scripts sequentially. Packaging can use multiple workers. |
-| `--max-workers N` | Limit parallel scene compilation to a positive worker count. Each stage defaults to half the available CPUs, with a range of 1–16 workers. When this option is omitted, the Rust backend can share the compilation and packaging workers. Python workers on Windows are capped at 61. `--serial` takes precedence. |
-| `--set-shuffle SEED` | Set the string-table shuffle seed. Accepts decimal or hexadecimal in `0`–`0xFFFFFFFF`. Defaults to `1` and implies `--serial`. Cannot be combined with `--tmp`. |
-| `--tmp <tmp_dir>` | Reuse a directory for incremental compilation. Serial builds reuse cached scenes up to the first change and rebuild the rest to preserve string-table order. Concurrent builds cannot share the cache. Cannot be combined with `--debug`, `--dat-repack`, `--no-angou`, `--no-lzss`, `--set-shuffle`, `--test-shuffle`, `--csv`, `--gei`, or global `--const-profile`. |
-| `--test-shuffle [seed0]` | Search from `seed0` (default `0`) for a continuous seed chain that matches the string indexes of every reference DAT in `<test_dir>`. The compiler checks up to `2^31` candidate seeds, with `0xFFFFFFFF` as the upper bound. Seeds that differ only in their highest bit produce the same shuffle order. The compiler matches each source stem to a DAT using the fixed Windows filename case mapping and prefers exact spelling. Requires three paths after the optional seed. If the seed is omitted, a supplied `--set-shuffle` value becomes the search start. Cannot be combined with `--tmp` or `--gei`. |
-| `--csv <seed_csv>` | With `--test-shuffle`, publish per-scene initial and final seeds with the linked PCK. The compiler preserves whitespace in the supplied path and writes `test_shuffle_seeds.csv` for a directory target. |
-| `--gei` | Compile only `Gameexe.ini` to `Gameexe.dat`. The output is a directory. If the input is a directory without `Gameexe.ini`, the command warns and skips output. Cannot be combined with `--tmp` or `--test-shuffle`. |
+| Parameter / Option | Description |
+| :--- | :--- |
+| `<input_dir>` | Outside `--gei` / `--dat-repack`, must contain at least one `.ss` file with a scene name; may optionally contain `.inc`, `Gameexe.ini`, `暗号.dat` (`.siglus-ssu-keys/暗号.dat` checked first), and `key.txt`. |
+| `<output_pck\|output_dir>` | If an existing directory or ending with `/` or `\`, writes `Scene.pck` inside it; otherwise writes the exact output file path. Output must not be empty or overwrite any input file. |
+| `--check` | Validates selected `.ss` / `.inc` sources, global `#command` linking (each declared global command must have **exactly 1 definition** across the directory), and `Gameexe.ini` if present; builds scene bytecode in memory without writing files or caches. Accepts `<input_dir>` only; incompatible with `--tmp`, `--debug`, `--dat-repack`, `--gei`, `--test-shuffle`, `--csv`. |
+| `--debug` | Keeps the temporary working directory (`tmp_YYYYMMDD_HHMMSS_*`) containing `inc/*.txt`, `ca/*.txt`, `bs/*.dat`, `bs/*.lzss`, `EXE_ANGOU.h` (when writing encrypted `Gameexe.dat`), and `_source_hashes.json`. Incompatible with `--tmp`. |
+| `--charset ENC` | Force a specific input text encoding (ASCII Python codec name); aliases like `shift-jis` map to Windows CP932. When omitted, detects UTF-8 (with BOM and CJK heuristics), CP932, or UTF-16/UTF-32 with BOM per file; BOM, newline, and DOS EOF normalization follow [Section 7.1](#71-source-files-encoding-and-preprocessing). |
+| `--allow-invalid` | Replace invalid bytes with `U+FFFD` using the selected or BOM-detected encoding. In auto mode without `--charset` or a UTF-16/32 BOM, falls back to UTF-8 replacement decoding **only after both strict UTF-8 and CP932 fail**. |
+| `--no-os` | Omit the embedded original-source (OS) section without altering scene encryption or compression. |
+| `--dat-repack` | Repack existing `.dat` scene files in `<input_dir>` directly (skipping `.ss` compilation). Skips auxiliary `Gameexe.dat` and `暗号.dat`; aborts publish if any scene `.dat` is invalid. Immediate `.inc` files supply package-level command/property metadata (warns if absent). Only `--no-os`, `--no-lzss`, `--charset`, `--allow-invalid`, and global options are allowed. Valid `key.txt` takes precedence over `暗号.dat`. |
+| `--no-angou` | Disable LZSS compression, outer XOR encryption, and OS section embedding (does not disable scene-string XOR). Incompatible with `--tmp`. |
+| `--no-lzss` | Official "easy link" mode: disables scene LZSS compression and omits OS source chunks while retaining outer encryption. Incompatible with `--tmp`. |
+| `--serial` | Compile `.ss` scenes sequentially while packaging/linking may still use multiple workers. Takes precedence over `--max-workers`. |
+| `--max-workers N` | Cap parallel **scene compilation** to a positive integer `N` workers (packaging/linking independently uses the default `max(1, min(CPU // 2, 16))`). When omitted, both compilation and packaging use defaults and the Rust backend shares worker pools during prepacking; the Python backend is capped at `61` on Windows. |
+| `--set-shuffle SEED` | Set the initial 32-bit MSVCRand seed for `.dat` string-table shuffling (`0`–`0xFFFFFFFF`, decimal or hex, default `1`); implies `--serial`. Incompatible with `--tmp`. |
+| `--tmp <tmp_dir>` | Reuse a directory for incremental builds (protected by `_compile.lockdir` per [Section 2](#path-case-policy-write-safety-and-lock-directories); never share concurrently). Invalidates the cache on version, serial/parallel mode, encoding, `--allow-invalid`, `--string-xor-multiplier`, constant-table, or `.inc` changes; serial builds recompile from the first modified scene onward to preserve the shuffle chain, and compressed/encrypted unchanged OS source chunks are reused. Incompatible with `--check`, `--debug`, `--dat-repack`, `--no-angou`, `--no-lzss`, `--set-shuffle`, `--test-shuffle`, `--csv`, `--gei`, and global `--const-profile`. |
+| `--test-shuffle [seed0]` | Search up to `2^31` candidate seeds from `seed0` (default `0`, or `--set-shuffle` value if `seed0` is omitted) capped at `0xFFFFFFFF` (32-bit seeds differing only in the top bit yield identical shuffles) to find a continuous seed chain matching string order across all reference `.dat` files in `<test_dir>` (matched by fixed path case policy per [Section 2](#path-case-policy-write-safety-and-lock-directories)). Takes three positional paths `<input_dir> <output_pck\|output_dir> <test_dir>`; publishes neither PCK nor CSV if no chain matches. Incompatible with `--check`, `--tmp`, `--gei`, `--dat-repack`. |
+| `--csv <seed_csv>` | With `--test-shuffle`, write per-object seed results alongside the linked `.pck` (`object,initial_seed,initial_seed_hex,final_seed,final_seed_hex,matched`; whitespace in path is preserved; directory target writes `test_shuffle_seeds.csv`). Incompatible with `--tmp`. |
+| `--gei` | Compile only `Gameexe.ini` to `<output_dir>/Gameexe.dat`. Warns and skips if given a directory lacking `Gameexe.ini`. In regular builds `Gameexe.ini` is also optional (missing skips; empty warns and still compiles). Incompatible with `--check`, `--tmp`, `--test-shuffle`, `--dat-repack`. |
 
-`Gameexe.ini` is optional in normal compilation too. If absent, `Gameexe.dat` is skipped. An empty INI produces a warning and is compiled. For commands that write files, pass a nonempty output path. The compiler rejects output paths that refer to its inputs and publishes results only after generating all requested files.
+#### Statistics and Notes
 
-After an interrupted build, check the cache for `_compile.lockdir` and each output file’s resolved parent directory for `.siglus-publish.lockdir`. Remove a leftover lock only after checking that no build is using the directory.
+- **Compiling Stats**: Prints stage timings (compilation and compression stages may overlap), `inc_files`, `scene_files` (total), and `compiled_scene_files` (actually rebuilt), plus preprocessing, statement, expression, string, macro-usage, read-flag, and binary-size stats for full builds, and an `暗号.dat` summary when used.
+- **Reproducing `--test-shuffle`**: Pass the first object's reported `initial_seed` to `--set-shuffle` to replay the matching seed chain across the package.
+- **Scene-name casing**: Runtime `.pck` scene-name tables follow the official compiler in folding ASCII letters only, preserving non-ASCII characters (such as fullwidth `ＥＤ`); embedded OS filenames preserve original spelling.
 
 #### Examples
 
-Recompile the extraction directory printed after `Output:`:
-
 ```bash
-siglus-ssu -c /path/to/translation_work/output_... /path/to/translated.pck
+# Recompile an output_... directory extracted with -x
+siglus-ssu -c translation_work/output_20260101_120000_000000000 translated.pck
+
+# Incremental compile with explicit charset
+siglus-ssu -c --charset utf-8 --tmp build_cache src_dir Scene.pck
+
+# Check syntax, types, and global command linking
+siglus-ssu -c --check src_dir
+
+# Repack edited .dat files or compile Gameexe.ini only
+siglus-ssu -c --dat-repack dat_dir repacked.pck
+siglus-ssu -c --gei src_dir out_dir/
+
+# Search a continuous shuffle seed chain and export CSV
+siglus-ssu -c --test-shuffle 12345 --csv seeds.csv src_dir out_dir/ original_dats/
 ```
-
-Use an incremental cache or limit parallel workers:
-
-```bash
-siglus-ssu -c --tmp /path/to/cache /path/to/src /path/to/Scene.pck
-siglus-ssu -c --max-workers 2 /path/to/src /path/to/Scene.pck
-```
-
-Repack compiled scenes, compile Gameexe alone, or search a shuffle seed:
-
-```bash
-siglus-ssu -c --dat-repack /path/to/dat_dir /path/to/repacked.pck
-siglus-ssu -c --gei /path/to/src /path/to/out/
-siglus-ssu -c --test-shuffle 12345 --csv /path/to/seeds.csv /path/to/src /path/to/out/ /path/to/original_dats/
-```
-
-#### Notes
-
-- See the [language specification](#siglusss-language-spec) for source processing and syntax.
-- **Key compatibility:** Keys derived from `暗号.dat` or `angou=text` use CP932 and can differ from official Windows conversion. For existing official files, prefer the raw 16-byte key or matching engine executable. For normal compilation, put the raw key in `key.txt` and remove any higher-priority `暗号.dat` from the input directory.
-- Incremental builds recompile a scene when its source or cached DAT/LZSS changes or goes missing. Include or setting changes can invalidate the full scene cache. Packaging reuses compressed and encrypted data for unchanged original sources.
-- A shuffle search with no matching chain publishes neither PCK nor CSV. Pass the first scene's reported initial seed to `--set-shuffle` to reproduce a matching chain.
-- Selected multi-file inputs are checked for collisions under a fixed Windows filename case mapping on all platforms. Automatic file discovery warns on ambiguous names and picks a candidate. Runtime scene names fold ASCII case. Embedded source filenames retain their spelling.
-
-#### Compiling Stats
-
-The final summary reports stage timings and file counts. Compilation and scene compression timings can overlap. `scene_files` is the total scene count. `compiled_scene_files` is the number rebuilt this run. Normal full builds also report source, read-flag, and binary-size statistics.
 
 ---
 
-### `-x` / `--extract` — Extract Files
+### 5.2 Extract, Disassemble, and Decompile Mode (`-x` / `--extract`)
 
-Plain extraction writes decoded scene DATs and embedded sources. `--decompile` writes DATs and reconstructs sources from bytecode. It writes speaker names directly in `【】`, adding quotes when needed, as in `【"Alice"】`.
+Extracts `.pck` archives, generates `.dat.txt` disassembly listings, decompiles complete Siglus `.pck` archives into `.ss` and `__decompiled.inc`, or restores `Gameexe.ini` from `Gameexe.dat`.
 
 #### Syntax
 
 ```bash
-siglus-ssu -x [--disam] [--decompile] <input_pck> [output_dir] [--angou <path|angou=text|key=bytes>]
-siglus-ssu -x --disam <input_dir> [output_dir] [--angou <path|angou=text|key=bytes>]
-siglus-ssu -x --gei <Gameexe.dat | input_dir> [output_dir] [--angou <path|angou=text|key=bytes>]
+siglus-ssu -x [--disam] [--decompile] <input_pck> [output_dir] [--angou VALUE]
+siglus-ssu -x --disam <input_dir> [output_dir] [--angou VALUE]
+siglus-ssu -x --gei <Gameexe.dat|input_dir> [output_dir] [--angou VALUE]
 ```
 
-#### Parameters
+#### Parameters and Behavior
 
-| Parameter | Description |
-|---|---|
-| `<input_pck>` | Scene `.pck` to extract. A valid key is needed to decode encrypted scenes to DATs. |
-| `<input_dir>` | With `--disam`, scan immediate `.dat` files, skipping non-scene files. |
-| `[output_dir]` | Base output directory. Defaults to the input file's directory, or the input directory itself. PCK extraction creates a timestamped subdirectory. |
-| `--disam` | Also write `<scene>.dat.txt` disassembly. Cannot be combined with `--gei`. |
-| `--decompile` | With a complete scene PCK, reconstruct `decompiled/<scene>.ss` and, when needed, `decompiled/__decompiled.inc`. Add `--disam` for listings. |
-| `--angou VALUE` | Specify a [decryption key source](#decryption-keys). An explicit key file is checked for filename case collisions with the other selected input files. |
-| `--gei` | Restore `Gameexe.ini` from `Gameexe.dat` or its parent directory. Directory lookup uses the fixed Windows filename case mapping, warns about case-colliding candidates, and prefers the exact spelling `Gameexe.dat`. If the output already exists, use `Gameexe_1.ini` and so on. |
+| Parameter / Option | Description |
+| :--- | :--- |
+| `<input_pck>` | Scene `.pck` or FlixEngine resource `.pck` (Flix resource containers do not support `--disam` / `--decompile`). Decrypting Siglus scene `.dat` entries requires a valid key when encrypted. |
+| `<input_dir>` | With `--disam`, scans immediate `.dat` files (skipping non-scene `.dat`); with `--gei`, locates `Gameexe.dat` using fixed case mapping (see [Section 2](#path-case-policy-write-safety-and-lock-directories)). |
+| `[output_dir]` | Base output directory; defaults to the input file's directory (or the input directory itself). |
+| `--disam` | Also writes `<scene>.dat.txt` (UTF-8 CRLF) containing header, section offsets, `pack_context`, un-XORed `str_list`, `namae_list`, `read_flag_list`, labels, `uncovered_bytes`, and full bytecode disassembly. Incompatible with `--gei`. |
+| `--decompile` | Requires a complete Siglus `.pck` input (not single `.dat`, directory, or Flix `.pck`). Reconstructs `<scene>.ss` and shared `__decompiled.inc` under `<extract_dir>/decompiled/` from bytecode and package metadata (does not read embedded OS sources; fails if disassembly is incomplete). Speaker names are written directly in `【】`, quoted when needed (e.g., `【"Alice"】`). Can combine with `--disam` to also emit `.dat.txt`. |
+| `--gei` | Restores `Gameexe.dat` as UTF-8 CRLF `Gameexe.ini`; increments suffix `Gameexe_1.ini`, `Gameexe_2.ini`, etc. to avoid overwriting existing files. |
+| `--angou VALUE` | Specify [decryption key source](#3-encryption-keys-and---angou); explicit key files participate in case collision checks against other selected inputs. |
 
-PCK extraction prints the timestamped subdirectory after `Output:`. It adds numeric suffixes to resolve output collisions and reports filenames the output filesystem cannot represent. Edit embedded sources in that directory and pass it to `-c`.
-
-PCK extraction warns about invalid key sources and continues looking for a usable key. If no key can decrypt the scenes, it extracts any embedded sources and saves the encrypted scene bytes as `<scene>.enc`. Scene disassembly and decompilation require decrypted DATs. If no usable key is available, extraction with either option returns exit status `1` after saving the available files.
-
-If a scene and its embedded key file are both named `暗号.dat`, the key goes in `.siglus-ssu-keys/`. Compilation and repacking can read the key from there.
-
-Select the profile and string multiplier used by the title. Recompiled output can differ in byte layout. Incomplete disassembly fails decompilation.
-
-FlixEngine scenes use profile `10`. For Flix resource PCKs, use plain `-x` to extract files or plain `-a` to inspect the container.
+- **Timestamped directory and collisions**: Extracting a `.pck` always creates and prints an `output_YYYYMMDD_HHMMSS_nnnnnnnnn` subdirectory under `output_dir` (adding a numeric suffix if needed) and reports filenames unrepresentable on the target filesystem. You can edit the extracted OS sources and pass that folder directly to `-c`.
+- **When decryption fails**: If no valid key decrypts the scenes, extraction still saves any embedded original sources and writes encrypted scenes as `<scene>.enc`—returning `0` normally, or `1` after saving available files if `--disam` or `--decompile` was requested.
 
 #### Examples
 
-Extract original sources, disassemble a DAT directory, or restore Gameexe:
-
 ```bash
-siglus-ssu -x /path/to/Scene.pck /path/to/translation_work/
-siglus-ssu -x --disam /path/to/scene_dir/
-siglus-ssu -x --gei /path/to/Gameexe.dat /path/to/output/
+# Extract Scene.pck and embedded sources
+siglus-ssu -x Scene.pck translation_work/ --angou SiglusEngine.exe
+
+# Disassemble all .dat scenes in a directory
+siglus-ssu -x --disam scene_dir/
+
+# Restore Gameexe.ini
+siglus-ssu -x --gei Gameexe.dat output_dir/ --angou SiglusEngine.exe
+
+# Decompile under profile 0, rebuild, and verify semantic payload parity
+siglus-ssu --const-profile 0 -x --decompile Scene.pck translation_work/
+siglus-ssu --const-profile 0 -c translation_work/output_.../decompiled rebuilt.pck
+siglus-ssu --const-profile 0 -a --payload Scene.pck rebuilt.pck
 ```
-
-Decompile and verify a profile `0` title. Replace `output_...` with the directory printed by extraction; use the appropriate profile and multiplier for other titles:
-
-```bash
-siglus-ssu --const-profile 0 -x --decompile /path/to/Scene.pck /path/to/translation_work/
-siglus-ssu --const-profile 0 -c /path/to/translation_work/output_.../decompiled /path/to/rebuilt.pck
-siglus-ssu --const-profile 0 -a --payload /path/to/Scene.pck /path/to/rebuilt.pck
-```
-
-Check equality using the [payload results](#payload-comparison-results).
 
 ---
 
-### `-a` / `--analyze` — Analyze and Compare Files
+### 5.3 Analyze and Compare Mode (`-a` / `--analyze`)
 
-Analyzes `.pck`, `.dat`, `.gan`, `.sav`, `.cgm`, and `.tcr` files. Two files of the same type are compared; files of different types are analyzed separately. Any analysis failure produces a nonzero exit status. Both analysis and comparison return `1` for truncated `.tcr` files. GAN analysis and comparison strip trailing NUL bytes from G00 resource names.
+Inspects or compares `.pck`, `.dat`, `.gan`, `.sav`, `.cgm`, `.tcr`, key sources, and `Gameexe.dat`, counts dialogue units, and exports unread-flag reports.
 
 #### Syntax
 
-```
+```bash
 siglus-ssu -a [--disam] <input_file> [input_file_2] [--angou VALUE]
 siglus-ssu -a --payload <input_1.pck> <input_2.pck> [--angou VALUE]
 siglus-ssu -a --payload [--disam] <input_1.dat> <input_2.dat> [--angou VALUE]
 siglus-ssu -a [--readall|--apply] <input_file.sav>
 siglus-ssu -a --read-flags <read.sav> [Scene.pck] [--report-json FILE] [--angou VALUE]
 siglus-ssu -a --word <input_pck> [output_csv] [--angou VALUE]
-siglus-ssu -a --angou VALUE
+siglus-ssu -a --angou <path|angou=text|key=bytes>
 siglus-ssu -a --gei <Gameexe.dat> [Gameexe.dat_2] [--angou VALUE]
 ```
 
-#### Parameters
+#### General Rules
 
-| Parameter | Description |
-|---|---|
-| `--disam` | Write disassembly beside each input `.dat` as `<scene>.dat.txt`. Requires one or two scene `.dat` files. For reconstructed `.ss`, use `-x --decompile`. |
-| `--readall` | Mark all scenes read in `read.sav`, or unlock engine-managed CG, BGM, and voice collections in `global.sav`. Does not unlock Steam achievements. Creates a non-overwriting `.bak` backup before rewriting the save. |
-| `--read-flags` | Export unread flag indices to UTF-8 JSON without modifying the save. Default output: `<save_stem>.flags.json`. An optional PCK validates scene names/counts and supplies original source line numbers. `--angou` requires a PCK. |
-| `--report-json FILE` | Set the `--read-flags` report path; also accepts `--report-json=FILE`. Missing parent directories are created. Cannot overwrite the input save, scene PCK, or a file read for its key. |
-| `--apply` | Apply sibling `global.txt` to `global.sav`, creating a non-overwriting `.bak` first. Editable entries are `G[n]`, `Z[n]`, `cg_table[n]`, `bgm_table[n]`, and `chrkoe[n].look_flag`. Conflicting values for the same entry cause an error before writing the save. The command ignores other fields. |
-| `--word` | Count dialogue units per scene `.dat` and embedded `.ss`, print totals, and write CSV. Default output: `<pck_stem>.word.csv` beside the input; a directory target receives that filename. Cannot overwrite an input PCK or a file read for its key. |
-| `--payload` | Compare normalized scene payloads for two `.pck` files or two `.dat` files. See [Payload Comparison Results](#payload-comparison-results). |
-| `--angou VALUE` | Supply a key source for PCK/DAT/Gameexe processing, or inspect a key without another input. See [Decryption Keys](#decryption-keys). |
-| `--gei` | Analyze or compare `Gameexe.dat`. Comparison treats CRLF, LF, and CR outside quotes as equivalent and preserves non-ASCII characters in keys and values. Only `--angou` may be combined with `--gei`. |
+- Two inputs of the same type run a structural comparison; two inputs of different types run standalone analysis for each.
+- Any per-file failure returns non-zero. Truncated `.tcr` files return `1` in both single-file analysis and comparison; `.gan` inspection and comparison strip trailing NUL bytes from G00 asset names; failure to parse either input fails structural comparison for `.gan`, `.cgm`, or `.tcr`.
+- `--readall`, `--apply`, `--read-flags`, and `--word` are standalone sub-operations and cannot be combined with each other or with comparison modifiers.
+- `.pck` analysis and comparison tables include an `ID` column parsed from line 1 of embedded `.ss` sources (`// #SCENE_SCRIPT_ID = NNNN`, supporting UTF-8, CP932, and UTF-16/UTF-32 with BOM) and include `ID` mismatches in comparisons.
+- Inspecting `config.sav` or `global.sav` exports a single-line escaped text dump `<stem>.txt` in the same directory if not already present (existing files are preserved).
 
-`--readall`, `--apply`, `--read-flags`, and `--word` are separate operations; do not combine them with each other or comparison modifiers. `--word` accepts `--angou`. Structural comparison of `.gan`, `.cgm`, or `.tcr` fails if either input cannot be parsed completely.
+#### Mode-Specific Options
 
-PCK reports show an `ID` column for `SCENE_SCRIPT_ID` metadata read from embedded `.ss` sources. The tool detects UTF-8, CP932, and BOM-marked UTF-16 or UTF-32 when reading these IDs. Comparison includes the IDs.
+| Option | Description |
+| :--- | :--- |
+| `--disam` | Write `<scene>.dat.txt` next to each analyzed `.dat`; valid only for 1 or 2 scene `.dat` inputs. |
+| `--payload` | Normalize and compare runtime scene semantics between two `.pck` or two `.dat` files; computationally expensive (automatically parallelized for `.pck`). |
+| `--word` | Count dialogue units for every `.dat` and embedded `.ss` inside a `.pck` using fixed Unicode ranges and write UTF-8-BOM CRLF CSV (default `<pck_stem>.word.csv`; columns: `type,path,status,dialogue_lines,dialogue_count,error`). Must not overwrite the input PCK or key file. |
+| `--readall` | Unlock all read flags in `read.sav` in-place, or unlock engine-managed `cg_table`, `bgm_table`, and `chrkoe[*].look_flag` in `global.sav` (does not unlock Steam achievements or unrelated general global flag arrays). Creates a non-overwriting `.bak` backup first. |
+| `--apply` | Read same-directory `<stem>.txt` (e.g., `global.txt` for `global.sav`, supporting UTF-8 with or without BOM or CP932) and apply edits back to `global.sav` with a non-overwriting `.bak` backup. Supports `G[n]`, `Z[n]`, `cg_table[n]`, `bgm_table[n]`, and `chrkoe[n].look_flag` (`true`/`false` or integer); ignores other fields; aborts before writing if conflicting values appear for the same entry. |
+| `--read-flags` | Export unread flags from `read.sav` to UTF-8 JSON (default `<save_stem>.flags.json`) without modifying the save. Optionally pass `Scene.pck` to validate scene names and flag counts and map each flag to its original 1-based `.ss` source line; `--angou` is accepted only when a PCK is provided. |
+| `--report-json FILE` | Custom JSON report path for `--read-flags` (`--report-json=FILE` also accepted); creates missing parent directories and refuses to overwrite the save, PCK, or key file. |
+| `--angou VALUE` | Key source for `.pck`, `.dat`, `Gameexe.dat`, `--word`, or `--read-flags` with PCK, or run `-a --angou VALUE` alone to print the 16-byte key in `key.txt` format. |
+| `--gei` | Inspect one `Gameexe.dat` or compare two. Line endings (CRLF/LF/CR) outside quotes are normalized before comparison, and non-ASCII keys/values are preserved. Compatible only with `--angou`. |
 
-#### Decryption Keys
+#### `--payload` Comparison Results
 
-Place `--angou VALUE` at the end of the arguments before any `--` separator. Supply `VALUE` as a separate, nonempty argument. For file and directory paths, leading and trailing whitespace is part of the path.
+Payload comparison checks normalized bytecode and operands, labels, properties, the **entire string pool (including unused strings)**, read flags, package command/property routing, and identifier names, while ignoring physical string storage order, trailing zero z-label slots, and debug-only `namae_list` differences. Invalid jump targets/labels, negative argument counts, and bytecode after `CD_EOF` are flagged `INCOMPLETE`.
 
-| Value | Meaning |
-|---|---|
-| File path | Read a key from `暗号.dat`, `key.txt`, `Scene.pck`, or `SiglusEngine*.exe`. |
-| Directory path | Search that directory's immediate files. |
-| `angou=text` | Derive a key from a literal `暗号.dat` first line, including trailing spaces. |
-| `key=bytes` | Supply a 16-byte key. Prefer explicit `0xNN` tokens to avoid numeric ambiguity. |
+| `.pck` Column `PAYLOAD` | `.dat` Output | Meaning |
+| :--- | :--- | :--- |
+| `same` | `identical` | Normalized semantic payload matches identically. |
+| `text_only` | `text_only` | Bytecode structure matches; only string contents differ (note: changing asset or scene names can still alter runtime behavior). |
+| `real_diff` | `real_diff` | Structural or bytecode differences exist beyond strings. |
+| `-` | `unavailable` | Scene is missing or undecodable on one side. |
+| `INCOMPLETE` | `INCOMPLETE` | Disassembly or structural validation failed (even if raw bytes match). |
 
-Key lookup tries the explicit source, the input PCK's embedded keys, the input directory, then its parent. An explicit file or directory that yields a key skips the parent lookup. Directory order is `Scene.pck`, `Scene*.pck`, `暗号.dat`, `key.txt`, then `SiglusEngine*.exe`. Lookup scans immediate files, warns about case collisions, and prefers exact spellings for names such as `key.txt` and `SiglusEngine.exe`. During PCK extraction and DAT directory disassembly, `-x` warns and skips invalid explicit key sources and unreadable key directories. Other commands require an explicit source to yield a key. When a candidate fails decryption, lookup can try subsequent candidates.
+> Whole-package semantic equivalence requires no added/removed scenes and no `text_only`, `real_diff`, unavailable, or `INCOMPLETE` entries. Header and embedded-source diffs are reported separately; scenes verified identical are omitted from the `.pck` scene diff table, whose summary counts only listed rows. **Note**: ordinary differences do not fail the command, so exit code `0` alone does not guarantee equivalence; `INCOMPLETE` or corrupted declared embedded sources return `1`.
 
-Encrypted `Gameexe.dat` requires a configuration assignment on each nonblank line after comment removal. For example, `#WINDOW_XSIZE=640`. The `#` is optional. Names begin with an ASCII letter, digit, or underscore and may also contain periods, brackets, plus signs, hyphens, spaces, and tabs. Values may contain Unicode. Decryption fails if keys produce different valid texts.
+#### `--read-flags` JSON Report Format
 
-Text keys from `暗号.dat` and `angou=text` can differ from official Windows conversion. For existing official files, prefer the matching engine executable or its raw key. Embedded `暗号.dat` supports UTF-16 or UTF-32 with a BOM. A 16-byte `key.txt` is read as binary; other text keys are parsed as `0xNN`, two-digit hex, then decimal, taking the first 16 matches from the first applicable format. The decimal format uses the fixed decimal digit ranges defined in the project. Thus sixteen `10` tokens mean hex `0x10` bytes.
+The report contains `savePath`, `pckPath` (`null` when omitted), `summary`, and `scenes`. Each `unreadFlags` item has `index` and `line` (1-based original `.ss` source line when matched, not decompiled position; `null` otherwise). Scenes never recorded in `read.sav` are all-unread in-game and do not appear in the report; all saved entries (including ignored or mismatched ones) are preserved.
+
+| `status` Value | Meaning and Exit Behavior |
+| :--- | :--- |
+| `notChecked` | No PCK supplied; indices and counts unchecked. |
+| `matched` | Scene name and flag count match the PCK. |
+| `ignored` | Saved scene does not exist in the PCK (ignored by the engine; non-fatal). |
+| `countMismatch` | Flag count differs from the PCK (engine ignores saved flags; writes report and returns `1`). |
+| `sceneUnavailable` | Corresponding PCK scene or flag table could not be decoded (writes report and returns `1`). |
+
+#### `-a --word` Counting Rules and Statuses
+
+Dialogue units are counted from fixed built-in Unicode code-point ranges rather than natural-language tokenization:
+
+- **Per-character units**: Han characters, Hiragana, Katakana, Bopomofo, and iteration marks (such as `々`) count `1` each; a halfwidth Katakana base character followed by a halfwidth voiced/semi-voiced mark counts as `1`.
+- **Word/number runs**: **Hangul**, other non-East-Asian letters, and decimal digits count `1` per contiguous run. In-word apostrophes, hyphens, and underscores join the same word run; `.`, `,`, `/`, `:`, and their fullwidth equivalents between decimal digits join a single number run.
+- **Ignored characters**: Punctuation, whitespace, combining marks, emoji, keycap sequences (`[0-9#*]` + optional `U+FE0F` + `U+20E3`), etc. are excluded.
+- **Dynamic and user-command evaluation**: Statically evaluates `print` calls built from string concatenation (`+`) or repetition (`*` with constant/unary/add-sub-mul integer expressions); integer `print(...)` counts as `1` unit regardless of value. Dialogue produced by user commands is attributed to calling scenes (provably uncalled or empty-string commands count `0`). Partially dynamic calls are marked `partial` (skipping recognizable runtime name placeholders like `％Ａ０` and counting surrounding static text while skipping uncertain subexpressions). Embedded sources stop at DOS EOF; single-scene failures or unavailable scenes leave numeric fields blank (`N/A` in terminal) and return `1` after writing available rows; missing OS sources are reported as `ss_status=not_embedded` and still return `0` if all `.dat` scenes succeed, whereas declared-but-corrupted OS sources report `ss_status=unavailable`.
+
+#### Examples
 
 ```bash
-siglus-ssu -x /path/to/Scene.pck --angou /path/to/SiglusEngine.exe
+siglus-ssu -a Scene.pck
+siglus-ssu -a --payload original.pck rebuilt.pck --angou SiglusEngine.exe
+siglus-ssu -a --word Scene.pck counts.csv --angou 暗号.dat
+siglus-ssu -a --read-flags savedata/read.sav Scene.pck --report-json unread.json
+siglus-ssu -a --readall savedata/read.sav
+siglus-ssu -a savedata/global.sav
+siglus-ssu -a --apply savedata/global.sav
 siglus-ssu -a --angou "angou=literal_angou_string"
-siglus-ssu -a --angou "key=0xA9,0x86,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00"
+siglus-ssu -a --gei Gameexe_jp.dat Gameexe_zh.dat --angou SiglusEngine.exe
 ```
-
-#### Read-Flag JSON
-
-A zero flag means not marked as read, which may differ from whether the content has appeared. Flag indices start at `0` per scene.
-
-The report contains `savePath`, `pckPath` (`null` without a PCK), `summary`, and `scenes`. The summary gives scene and flag counts, read/unread counts, and status counts. Each scene includes its name, status, saved and PCK flag counts, read/unread counts, and `unreadFlags`. Each unread entry has `index` and `line`. A matched `line` is a one-based original source line, not a decompiled-source location; unavailable values are `null`.
-
-| Scene `status` | Meaning |
-|---|---|
-| `notChecked` | No PCK supplied; saved indices are unvalidated. |
-| `matched` | Scene name and flag count match. |
-| `ignored` | Saved scene is absent from the PCK and ignored by the engine. |
-| `countMismatch` | Flag count differs; the engine ignores these saved flags. |
-| `sceneUnavailable` | PCK scene or flag table could not be decoded. |
-
-The report includes saved records only; PCK scenes without a saved record start unread in-game. All saved counts and indices are retained, including ignored or mismatched records. `countMismatch` or `sceneUnavailable` returns `1` after writing the report; `ignored` does not cause failure.
-
-#### Payload Comparison Results
-
-Payload comparison covers bytecode, labels, properties, strings (including unused strings), read flags, and package command/property routing. It ignores string storage order, unused trailing zero Z-label entries, and debug-only name data. Identifier names remain significant.
-
-| `.pck` scene `PAYLOAD` | `.dat` result | Meaning |
-|---|---|---|
-| `same` | `identical` | Normalized payloads match. |
-| `text_only` | `text_only` | Structure matches but strings differ. Resource or scene names may also differ, affecting behavior. |
-| `real_diff` | `real_diff` | Other payload data differs. |
-| `-` | `unavailable` | A scene is missing or cannot be decoded. |
-| `INCOMPLETE` | `INCOMPLETE` | Disassembly or validation is incomplete, even if input bytes match. |
-
-Whole-PCK equality requires no added or missing scenes and no `text_only`, `real_diff`, unavailable, or `INCOMPLETE` results. Header and embedded-source differences are reported separately. Validated identical scenes are omitted from the differences table; its payload summary counts listed scenes only.
-
-Exit status `0` alone does not establish equality: differences are reported as results. `INCOMPLETE` returns `1`.
-
-#### Examples
-
-Analyze and compare files:
-
-```bash
-siglus-ssu -a /path/to/Scene.pck
-siglus-ssu -a --payload /path/to/original.pck /path/to/rebuilt.pck
-siglus-ssu -a --disam /path/to/chapter1.dat
-```
-
-Export unread flags or mark all scenes read:
-
-```bash
-siglus-ssu -a --read-flags /path/to/savedata/read.sav /path/to/Scene.pck
-siglus-ssu -a --readall /path/to/savedata/read.sav
-```
-
-Analyze `global.sav` to generate `global.txt`, edit supported values, then apply them. The export quotes strings and escapes line breaks so each value stays on one line. Analysis preserves an existing `global.txt`.
-
-```bash
-siglus-ssu -a /path/to/savedata/global.sav
-siglus-ssu -a --apply /path/to/savedata/global.sav
-```
-
-#### Word Count Output (`-a --word`)
-
-```bash
-siglus-ssu -a --word /path/to/Scene.pck /path/to/counts.csv
-```
-
-The counter classifies characters using fixed code-point ranges defined in the project.
-
-Counts are dialogue units, not a universal linguistic word count:
-
-- Han, Hiragana, Katakana, and Bopomofo count per character, including iteration marks such as `々`. A halfwidth Katakana base plus voiced/semi-voiced mark counts as one.
-- Hangul, other letters, and numbers count by contiguous word run.
-- Internal apostrophes, hyphens, and underscores join word runs. Internal `.`, `,`, `/`, `:`, and fullwidth equivalents join numeric runs when surrounded by decimal digits.
-- Punctuation, whitespace, combining marks, emoji, and other symbols add no units.
-
-The counter evaluates `print` text built from string literals by concatenation or repetition. Repeat counts can use integer literals, unary signs, and integer addition, subtraction, and multiplication. A call to the integer form of `print` counts as one dialogue unit regardless of the value.
-
-| CSV column | Meaning |
-|---|---|
-| `type` | `dat` or `ss`. |
-| `path` | Relative path inside the PCK. |
-| `status` | `ok`, `partial`, `failed`, or `unavailable`. |
-| `dialogue_lines` | Number of dialogue entries. |
-| `dialogue_count` | Total dialogue units. |
-| `error` | Reason for an incomplete row, if any. |
-
-When the counter resolves dialogue from arguments to a user-defined command, it counts the dialogue in the calling scene. A command can contribute zero when the counter can prove that it has no callers or that all of its calls produce empty text.
-
-The command marks a scene as `partial` when it cannot determine the full dialogue count statically. It skips recognized runtime name placeholders such as `％Ａ０` in full, including the character index, and counts the fixed text around them. It skips expressions whose contribution cannot be determined. Totals include the counts from both `ok` and `partial` rows. Failed or unavailable rows have empty counts. The command writes incomplete results before returning `1`. A missing or unreadable declared source section produces `ss_status=unavailable` and source totals `N/A`; a PCK without embedded sources produces only DAT rows, `ss_status=not_embedded`, and succeeds if all DAT files were counted. Source counting stops at DOS EOF as in compilation.
 
 ---
 
-### `-d` / `--db` — Export and Compile `.dbs` Databases
+### 5.4 Language Server Mode (`-lsp`)
 
-Exports game databases to CSV and compiles edited CSV files back to `.dbs`.
+Stdio JSON-RPC 2.0 language server for SiglusSceneScript, providing compiler-backed analysis and editing support for `.ss` and `.inc` files. Launch with the same global `--const-profile` used for compilation.
 
 #### Syntax
 
+```bash
+siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 ```
-siglus-ssu -d --x <input_dir | input_file.dbs> <output_dir>
+
+#### Options and Cache Directory
+
+- `--serial`: Disable default parallel workspace scanning (single-threaded only).
+- `--read-sav <read.sav>`: Expose read status in hover tooltips and enable `siglus/readFlags`, `siglus/setReadFlag`, and `siglus/setReadFlags` requests (starts cleanly even if the save file does not exist yet).
+- **Index cache directory**: Overridable via `SIGLUS_SSU_LSP_CACHE_DIR`; incompatible caches rebuild automatically. Default fallback order:
+  - Windows: `%LOCALAPPDATA%\siglus_ssu\lsp-index` → `%APPDATA%\siglus_ssu\lsp-index`;
+  - Other platforms (or when Windows env vars are empty): `$XDG_CACHE_HOME/siglus_ssu/lsp-index` → `~/.cache/siglus_ssu/lsp-index`.
+
+#### Supported LSP Capabilities
+
+- **Position encoding negotiation**: `utf-8`, `utf-16`, `utf-32`.
+- **Document and workspace sync**: Full text sync (`didOpen`/`didChange`/`didSave`/`didClose`, including unsaved buffers and sibling `.inc` files) and `workspace/didChangeWatchedFiles`.
+- **Push and pull diagnostics**: `textDocument/publishDiagnostics` and `textDocument/diagnostic`, checking linking across sibling `.ss` and `.inc` files and refreshing or reusing cached workspace diagnostics on open/save/close and unsaved edits.
+- **Completion (`.`, `#`, `@`)**, **Hover**, **Go to Definition**, **Find References**, **`prepareRename` / `rename`**, and **Document Symbols**.
+- **Full Semantic Tokens**: Token types `keyword`, `function`, `variable`, `parameter`, `macro`, `type`, `string`, `dialogue`, `element`, `speakerName`; modifiers `declaration`, `unused`.
+- **Progress and cancellation**: `workDoneProgress` and `$/cancelRequest`.
+
+#### Experimental Read-Flag Protocol (`experimental.siglusReadFlags` v1)
+
+- **Range mapping**: Flag indices start at `0` per scene; ranges point precisely to the text, call, or macro call site generating each flag, and multiple flags may share one source range.
+- **`siglus/readFlags`**: Takes `textDocument.uri`; optionally accepts `mappingId` and `saveRevision` for incremental updates (returns only a Base64-encoded `states` byte array—1 byte per flag—when mapping is unchanged and save changed, omits ranges and `states` when neither changed, or forces disk re-read with `verifySave: true`). `status` values: `notConfigured`, `unsupportedDocument`, `documentUnavailable`, `saveUnavailable`, `analysisError`, `missingScene`, `countMismatch`, `matched`.
+- **`siglus/setReadFlag` / `siglus/setReadFlags`**: Accepts an open `{ uri, version }`, `mappingId`, boolean `read`, and `index` or non-empty `indices` array. Verifies mapping, deduplicates batch indices, re-checks `read.sav` before atomic write, and returns updated `readCount` / `unreadCount`, `previousRevision`, and `saveRevision` (`sourceChanged` if stale or mismatching; `writeFailed` on write error).
+
+#### Client Configuration Example
+
+```json
+{
+  "command": "siglus-ssu",
+  "args": ["--const-profile", "0", "-lsp", "--read-sav", "savedata/read.sav"]
+}
+```
+
+---
+
+### 5.5 Database Mode (`-d` / `--db`)
+
+Extracts, inspects/compares, and compiles SiglusEngine `.dbs` data tables.
+
+#### Syntax
+
+```bash
+siglus-ssu -d --x <input_dir|input_file.dbs> <output_dir>
 siglus-ssu -d --a <input_file.dbs> [input_file_2.dbs]
-siglus-ssu -d --c [--type N] [--set-shuffle SEED] <input_csv | input_dir> <output_dbs | output_dir>
-siglus-ssu -d --c [--type N] [--set-shuffle SEED] --test-shuffle [skip0] <expected.dbs> <input_csv> <output_dbs | output_dir>
+siglus-ssu -d --c [--type N] [--set-shuffle SEED] <input_csv|input_dir> <output_dbs|output_dir>
+siglus-ssu -d --c [--type N] [--set-shuffle SEED] --test-shuffle [skip0] <expected.dbs> <input_csv> <output_dbs|output_dir>
 ```
 
-| Parameter | Description |
-|---|---|
-| `--x` | Export `.dbs` to CSV, preserving existing CSV files. |
-| `--a` | Analyze one database or compare two. |
-| `--c` | Compile CSV to `.dbs`. |
-| `--type N` | Output database type (`0`–`2147483647`). Normal creation defaults to `1`. With `--test-shuffle`, the default comes from the reference DBS. Type `0` uses CP932 strings. Other types use UTF-16LE. |
-| `--set-shuffle SEED` | Set the random-padding seed (decimal or hexadecimal; default `1`). |
-| `--test-shuffle [skip0]` | Try up to 16,777,216 random-generator skip counts from `skip0` (default `0`) to match a reference database's padding. Writes output only after an exact match and preserves the reference file. Single-file mode only. |
+#### Parameters and Behavior
 
-An existing output directory receives the compiled files even when its name ends in `.dbs`. For one CSV, pass a `.dbs` file path to choose the exact output filename. Directory export and compilation scan recursively and preserve subdirectories. Batch compilation rejects output-name collisions such as `name.csv` and `name.dbs.csv`, including case-only collisions.
+| Parameter / Option | Description |
+| :--- | :--- |
+| `--x` | Recursively export `.dbs` tables to CSV while preserving subdirectories; skips existing `.csv` files. |
+| `--a` | Inspect one `.dbs` or compare two `.dbs` files (compares decoded string values; scans up to `2,000,000` cells, prints the first `20` diffs, and notes when capped). |
+| `--c` | Compile CSV to `.dbs` (directories recurse and preserve hierarchy). Existing directories are treated as directories even if their name ends in `.dbs`; for single-CSV builds, pass a path ending in `.dbs` to name the exact output file. Batch builds reject `name.csv` vs. `name.dbs.csv` output collisions (including after case folding) upfront. |
+| `--type N` | Set output string encoding type (`0`–`2147483647`): `0` = CP932; non-zero (`1` default for normal create) = UTF-16LE. With `--test-shuffle` and omitted `--type`, defaults to the reference `.dbs` type. |
+| `--set-shuffle SEED` | Set MSVCRand seed (decimal or hex, default `1`) for trailing padding bytes. |
+| `--test-shuffle [skip0]` | Single-file builds only. Tries up to `16,777,216` MSVCRand skips starting at `skip0` (default `0`) to match `<expected.dbs>` trailing padding bytes; **writes output only on a byte-identical match** while protecting the reference file. |
 
-Comparison uses decoded string values. It checks up to 2,000,000 cells and prints at most 20 differences, reporting when a limit is reached.
+#### CSV Format Specification
+
+Both export and compilation use **UTF-8 with BOM + CRLF** (Excel-friendly). Preserve the two header rows and column 1 IDs:
+
+- Row 1 begins with `#DATANO`, followed by column call numbers;
+- Row 2 begins with `#DATATYPE`, followed by column data types (`S` for string, `V` for 32-bit integer);
+- Data rows begin with the row call number, followed by values in header order. All row and column call numbers must fit in **signed 32-bit integers**.
+- Standard CSV quoting applies: double quotes escape as `""`, backslashes remain literal, and literal newlines/tabs go inside quoted cells. Malformed CSV, extra columns, unencodable characters, or strings containing `U+0000` fail compilation with record start line and column coordinates.
 
 #### Examples
 
 ```bash
-siglus-ssu -d --x /path/to/dbs_dir/ /path/to/csv_out/
-siglus-ssu -d --c /path/to/gamedb.dbs.csv /path/to/translated.dbs
-siglus-ssu -d --a /path/to/original.dbs /path/to/translated.dbs
+siglus-ssu -d --x dbs_dir/ csv_out/
+siglus-ssu -d --c gamedb.dbs.csv translated.dbs
+siglus-ssu -d --a original.dbs translated.dbs
+siglus-ssu -d --c --test-shuffle 0 original.dbs original.dbs.csv exact.dbs
 ```
-
-#### CSV Format
-
-CSV files use UTF-8 with BOM and CRLF, suitable for Excel. Keep the first two rows and the first column:
-
-- `#DATANO`: column call numbers, after the first cell containing `#DATANO`.
-- `#DATATYPE`: corresponding types, commonly `S` (string) and `V` (numeric/32-bit value).
-- Data rows: the first cell is the row call number, followed by values in header order.
-
-Row and column call numbers must fit signed 32-bit integers.
-
-Use normal CSV quoting: double embedded quotes, keep backslashes literal, and place actual newlines or tabs inside quoted fields. Malformed quoting, extra fields, and unencodable strings fail compilation with the CSV location. A string cell containing U+0000 also fails compilation. The error identifies the starting row of the record and the column of the string.
 
 ---
 
-### `-k` / `--koe` — Collect Voice Files by Character
+### 5.6 Voice Collection Mode (`-k` / `--koe`)
 
-Matches scene voice references to `.ovk` entries, extracts `.ogg` files by character, and writes `koe_master.csv` with dialogue and call locations.
+Performs static control-flow/data-flow analysis over compiled scenes to match `z%04d.ovk` entries, organize `.ogg` clips by speaker, and emit `koe_master.csv`, or extracts a single global KOE ID directly.
 
 #### Syntax
 
-```
+```bash
 siglus-ssu -k [--stats-only] <scene_input> <voice_dir> <output_dir> [--angou VALUE]
 siglus-ssu -k [--stats-only] --single KOE_NO <voice_dir> <output_dir>
 ```
 
-| Parameter | Description |
-|---|---|
-| `<scene_input>` | `Scene.pck`, a scene `.dat`, or a recursively scanned DAT directory. Not used with `--single`. |
-| `<voice_dir>` | One `z%04d.ovk` archive, or a directory scanned for those archives at the immediate level. The scene number is padded to four digits when shorter. The `z` prefix is case-insensitive. When an archive repeats an entry number, the collector uses the first matching row in the OVK table. |
-| `<output_dir>` | Destination for audio and, in normal mode, `koe_master.csv`. |
-| `--angou VALUE` | [Decryption key source](#decryption-keys) for encrypted scene input. Not valid with `--single`. |
-| `--stats-only` | Write the CSV and summary without audio. With `--single`, write only the summary. |
-| `--single KOE_NO` | Extract one global voice number as `KOE(%09d).ogg` directly in the output directory, without CSV or character subdirectories. A missing entry returns `1`. |
+#### Parameters and Rules
 
-#### Output Structure
+| Parameter / Option | Description |
+| :--- | :--- |
+| `<scene_input>` | `Scene.pck`, single `.dat`, or a `.dat` directory scanned recursively (omitted with `--single`). |
+| `<voice_dir>` | A single `z%04d.ovk` file or a directory whose **immediate children** follow that pattern (4-digit zero-padded scene number, case-insensitive `z`; if duplicate entry numbers exist inside an archive, the first index row wins). |
+| `<output_dir>` | Output directory. |
+| `--stats-only` | Suppress writing `.ogg` files and print summary only (`koe_master.csv` is still written in normal mode; summary-only with `--single`). |
+| `--single KOE_NO` / `--single=KOE_NO` | Extract one non-negative integer voice ID directly as `<output_dir>/KOE(%09d).ogg` without speaker subdirectories or CSV; returns `1` if missing; incompatible with `--angou`. |
+| `--angou VALUE` | Key source for encrypted scene inputs (incompatible with `--single`). |
 
-```
+#### Output Layout and `koe_master.csv`
+
+```text
 <output_dir>/
   koe_master.csv
-  <character name or %EMPTY>/KOE(000000001).ogg
+  <SpeakerName or %EMPTY>/KOE(000000001).ogg
   unreferenced/KOE(000000002).ogg
 ```
 
-`%EMPTY` means the script evidence does not give the voice number a single character name. Unsafe directory-name characters are percent-escaped. CSV names retain their original text. Case-only differences follow the output filesystem's rules.
-
-Scene scan or OVK index errors stop the command before it writes the CSV or audio. The CSV cannot replace a file read for its key. Archive entries without a resolved script reference go to `unreferenced/`. The summary's voice duration includes referenced entries only. Unreadable durations are counted under `Duration failed` without preventing CSV output.
-
-#### `koe_master.csv` Format (Normal Mode Only)
-
-| Column | Description |
-|---|---|
-| `koe_no` | Global voice number, `scene_no × 100000 + entry_no`. |
-| `character` | Character label from the compiled script. Empty when no label can be established. |
-| `text` | Dialogue from the compiled script, including authored quotation marks. Empty when the script provides no verifiable local text. |
-| `duration_sec` | Duration in seconds; empty when unavailable. |
-| `callsite` | Semicolon-separated `filename:line` locations, or `Scene.pck!scene.dat:line` for PCK input. |
-
-The collector follows the compiled control flow and associates a voice with the window and submessage at the call. `next_msg()` ends the current submessage. When `multi_msg()` explicitly groups several submessages under one voice and a shared name, the collector records each confirmed submessage with that name. The collector resolves the selected window, stage aliases, and indexes from the script. It tracks each identifiable window separately across selection changes. It also collects known text from the same explicit backlog record across window breaks. The collector can recover fields from a record that explicitly writes the same voice reference after playback, follows the playback along a single path with no intervening dialogue, and ends with `msgbk.go_next_msg()`. The collector can also use the known fields of a completed record for standalone playback when the record explicitly writes the same voice reference and its call is the playback’s only predecessor. `msgbk.insert_msg()` adds text to the active record when the record is known to be empty of text and pictures. With automatic backlog recording enabled and the window identified, an automatic print can also supply text to that empty record.
-
-When the script closes a window, immediately plays a voice and waits, and then opens a message block on the same window, the CSV records the playback's voice number and call location. The collector can follow a stage transition between a newly opened voice message and its speaker when the automatic backlog record stays intact. It can retain text across a window switch when the intervening code writes no more dialogue and the script clears the window before the next voiced message. Within a message block, the collector can carry the speaker name across `pp()`. It can also associate displayed dialogue with blocking playback immediately followed by `clear()` on the same window. A mobile `__IAPP_DUMMY` caption in normal mode can supply dialogue for immediately following playback with an explicit wait.
-
-When a custom dialogue command consistently writes the same speaker and text to the backlog or the message window, the collector can resolve those fields from the compiled code. It evaluates string operations and scalar helper calls, including text returned to the caller's `print()`. A command that starts a backlog record and explicitly writes a voice and its dialogue can supply the fields for that voice. After a message starts with voice playback, the collector can follow a custom speaker command whose returning paths all use the same unmodified string argument to set the current window’s speaker.
-
-When branches differ only in indentation or line breaks, the collector can retain their common text. It can recover fields that agree across paths even when a branch depends on a runtime value. It can also recover fields from statically unreachable message blocks using the code in the block and the routines it calls. It keeps distinct character and dialogue pairs for a voice number, including pairs from different branches. Repeated references to the same pair share a row. A resolved voice number keeps its call location even when a character or dialogue can only be resolved at runtime, for example when the dialogue is read from an external DBS. A standalone playback command supplies the voice number and call location. Ordinary extraction uses the character directory when the CSV has a single known character label for the voice number.
+- **Speaker directory assignment**: A `koe_no` is assigned to a speaker folder only when script evidence identifies a single consistent speaker name (unsafe path characters are percent-escaped while CSV retains verbatim text; case-only differences follow the target filesystem). Unknown or conflicting names go to `%EMPTY/`; unreferenced entries go to `unreferenced/`. Summary total duration sums only referenced entries (`Duration failed` is counted when probing fails without blocking CSV output); scene-scan or OVK-index errors abort CSV writing; CSV output cannot overwrite key files.
+- **CSV columns** (sorted by global `koe_no`):
+  - `koe_no`: `scene_no * 100000 + entry_no`
+  - `character`: Resolved speaker name (blank if none)
+  - `text`: Dialogue string from compiled script (preserving script quotes; blank if no static local text)
+  - `duration_sec`: Audio duration in seconds (blank if unavailable)
+  - `callsite`: Semicolon-separated `filename:line` or `Scene.pck!scene.dat:line`
+- **Static tracking**: Tracks message windows, sub-messages, `next_msg()`, `multi_msg()`, `msgbk.go_next_msg()`, `msgbk.insert_msg()`, `pp()`, `clear()`, auto-backlog entries, stage/window switches, and user-defined speaker/dialogue wrapper commands (including string operations and scalar helper returns), while folding formatting-only branches and visiting unreachable message blocks. Runtime-sourced lines (such as `.dbs`) retain resolved `koe_no` and `callsite`; distinct `(character, text)` pairs for the same `koe_no` produce separate deduplicated rows.
 
 #### Examples
 
 ```bash
-siglus-ssu -k /path/to/Scene.pck /path/to/voice/ /path/to/voice_out/
-siglus-ssu -k --stats-only /path/to/scene_dir/ /path/to/voice/ /path/to/voice_out/
-siglus-ssu -k --single 123456789 /path/to/voice/ /path/to/voice_out/
+siglus-ssu -k Scene.pck voice/ voice_out/ --angou SiglusEngine.exe
+siglus-ssu -k --stats-only scene_dir/ voice/ voice_out/
+siglus-ssu -k --single 123456789 voice/ voice_out/
 ```
 
 ---
 
-### `-e` / `--exec` / `--execute` — Execute at a Script Label
+### 5.7 Text Mapping Mode (`-m` / `--textmap`)
 
-Launches `SiglusEngine.exe` at a scene's `#z` label. Requires a compatible Windows execution environment; this command does not configure or invoke Wine.
-
-```
-siglus-ssu -e <path_to_engine> <scene_name> <label>
-```
-
-| Parameter | Description |
-|---|---|
-| `<path_to_engine>` | Path to `SiglusEngine.exe`. |
-| `<scene_name>` | Nonempty bare scene name, optionally ending in `.ss`; no directory components or whitespace-only names. |
-| `<label>` | Non-negative decimal label number. Optional prefixes are `#`, `z`, and `#z`. |
-
-The command creates or reuses `work_YYYYMMDD` beside the executable, launches the engine, and returns immediately. The work directory is retained.
-
-```bash
-siglus-ssu -e /path/to/SiglusEngine.exe chapter2 5
-siglus-ssu -e /path/to/SiglusEngine.exe chapter2.ss "#z5"
-```
-
----
-
-### `-m` / `--textmap` — Text Mapping for Translation
-
-Exports scene `.dat` strings to CSV and applies translations in-place. Source `.ss` editing is not supported.
-
-```
-siglus-ssu -m <path_to_dat | path_to_dir> [--angou VALUE]
-siglus-ssu -m --apply <path_to_dat | path_to_dir> [--angou VALUE]
-```
-
-Directory inputs are scanned recursively. Configuration and key files are skipped. For encrypted files, the command first tries [decryption keys](#decryption-keys) found for the selected directory. If those fail on a nested DAT, it also looks for keys starting in that DAT’s directory.
-
-#### Workflow
-
-1. Export `chapter1.dat.csv` beside the DAT. Re-exporting preserves an existing CSV:
-
-   ```bash
-   siglus-ssu -m /path/to/chapter1.dat
-   ```
-
-2. Edit the CSV's `replacement` column, leaving `index` and `original` unchanged.
-3. Apply translations:
-
-   ```bash
-   siglus-ssu -m --apply /path/to/chapter1.dat
-   ```
-
-The command rewrites the DAT, preserving its encryption and compression. Back up the original before applying translations.
-
-The CSV must include `index`, `original`, and `replacement`. Invalid or duplicate indices and mismatched originals leave that DAT unchanged and return `1`. Already-applied rows are accepted. Directory processing continues after failures and returns `1` if any file failed.
-
-#### `.dat.csv` Format
-
-| Column | Description |
-|---|---|
-| `index` | Zero-based string-table index. Decimal digits follow the project's fixed Unicode ranges. |
-| `kind` | `1` = dialogue, `2` = speaker name, `3` = other text. |
-| `original` | Original string, escaped as below. |
-| `replacement` | Replacement, initially equal to `original`. |
-
-Use `\\`, `\n`, `\r`, and `\t` for backslash, newline, carriage return, and tab. Isolated UTF-16 surrogate units use `\uD800`–`\uDFFF` escapes.
-
----
-
-### `-g` / `--g00` — Work with `.g00` Image Files
-
-Analyzes, extracts, merges, creates, and updates SiglusEngine images.
-
-| Type | Contents |
-|---|---|
-| type0 | Opaque image, decoded as 32-bit BGRA. |
-| type1 | Paletted image, up to 256 colors. |
-| type2 | Multiple image cuts with placement information. |
-| type3 | JPEG image. |
-
-Image processing requires [Pillow](https://pillow.readthedocs.io/) (`pip install pillow`). Analysis and untrimmed type3 JPEG extraction can run without it. Untrimmed extraction checks the primary JPEG's markers and writes the original JPEG bytes.
+Exports compiled scene `.dat` string tables to `.dat.csv` and applies edited replacements back in place. **Never modifies `.ss` sources**.
 
 #### Syntax
 
+```bash
+siglus-ssu -m <path_to_dat|path_to_dir> [--angou VALUE]
+siglus-ssu -m --apply <path_to_dat|path_to_dir> [--angou VALUE]
 ```
+
+#### Workflow and Rules
+
+- **Directory recursion and key lookup**: Directory inputs recurse through all `.dat` files (skipping config/key files); if top-level keys fail on a nested `.dat`, key discovery retries from that file's directory. Batch runs continue past per-file errors and return `1` if any file failed.
+- **Export (without `--apply`)**: Writes `<scene>.dat.csv` (UTF-8-BOM) next to each `.dat` (**preserves existing `.dat.csv` files without overwriting**).
+  - Columns: `index` (0-based string index, parsed using the project's fixed Unicode decimal ranges), `kind` (`1`=dialogue, `2`=speaker name, `3`=other text), `original`, `replacement` (initially copied from `original`). Empty strings are omitted.
+  - Escaping: `\\`, `\n`, `\r`, `\t`, plus `\uD800`–`\uDFFF` for lone UTF-16 surrogates so spreadsheet tools can edit safely.
+- **Apply (`--apply`)**: Atomically updates the `.dat` while preserving its LZSS compression and encryption (simple XOR / `exe_el`; back up files beforehand). CSV requires `index`, `original`, and `replacement` columns; out-of-range/duplicate indices or mismatches against current `.dat` `original` text (unless already equal to `replacement`) leave the `.dat` untouched and return `1`.
+
+#### Examples
+
+```bash
+siglus-ssu -m extracted/chapter1.dat
+siglus-ssu -m --apply extracted/chapter1.dat
+```
+
+---
+
+### 5.8 Image Mode (`-g` / `--g00`)
+
+Inspects, extracts, merges, creates, and updates `.g00` image files. Requires `pillow` (see [Section 1](#optional-dependencies-and-external-tools)) for everything except `-g --a` inspection and Type 3 JPEG extraction without `--trim`.
+
+#### Supported Types
+
+| Type | Description | Extracted Output | Create / Update Support |
+| :--- | :--- | :--- | :--- |
+| Type 0 | 32-bit opaque BGRA (forces alpha=255 and warns if transparent pixels are supplied) | `.png` | Supports create and update (PNG default) |
+| Type 1 | Paletted indexed image (up to 256 colors) | `.png` | Supports `--refer` update only (pixels must exist in base palette); create unsupported |
+| Type 2 | Multi-cut tiled BGRA with alpha and center offsets | `.png` for 1 cut, `_cutNNN.png` for multiple; emits `.type2.json` when `--trim` is off | Supports `--type 2` create and multi-cut `--refer` update |
+| Type 3 | XOR-obfuscated JPEG | `.jpeg` | Supports create and update (JPG/JPEG default) |
+
+#### Syntax
+
+```bash
 siglus-ssu -g --a <input_g00>
-siglus-ssu -g --x [--trim] <input_g00 | input_dir> <output_dir>
+siglus-ssu -g --x [--trim] <input_g00|input_dir> <output_dir>
 siglus-ssu -g --m [--trim] <input_g00[:cutNNN]> <input_g00[:cutNNN]> [...] [--o <output_dir>]
-siglus-ssu -g --c [--type N] [--refer <ref_g00 | ref_dir>] <input_png | input_jpeg | input_layout | input_dir> [output_g00 | output_dir]
+siglus-ssu -g --c [--type N] [--refer <ref_g00|ref_dir>] <input_png|input_jpeg|input_layout|input_dir> [output_g00|output_dir]
 ```
 
-| Parameter | Description |
-|---|---|
-| `--a` | Show image type, dimensions, and cut information. |
-| `--x` | Extract PNG/JPEG files and, for untrimmed type2, a rebuildable `.type2.json` layout. Existing image and JSON targets are skipped. |
-| `--trim` | Crop transparent edges, or top-left background color for opaque images. Available with `--x` and `--m`; trimmed type2 extraction does not create a JSON layout. |
-| `--m` | Composite images or cuts into one PNG, aligning type2 cuts by their centers. |
-| `--c` | Create a new G00, or update from `--refer`. |
-| `--o`, `-o`, `--output`, `--output-dir` | Merge output directory; default is the current directory. |
-| `--type N`, `--t N` | Choose the created type, or validate the reference type during updates. Only valid with `--c`. |
-| `--refer <ref_g00 \| ref_dir>` | Update from a reference. Directory input requires a reference directory. Single-file input accepts a reference file or directory. File lookup in the reference directory warns on case ambiguity. Omitting the output path updates the reference in place. |
-| `:cutNNN` | Select a type2 cut for merging, for example `sprite.g00:cut002`. |
+#### Parameters and Rules
 
-Extraction and creation scan directory inputs at the immediate level only. When creating a new type2 layout, extraction fails if an existing cut PNG is unreadable or has a different size from the untrimmed cut.
+- **`--x`**: Extracts one file or immediate `.g00` files in a directory (**non-recursive**); skips existing PNG/JPEG/JSON targets; `--trim` crops transparent or **top-left background** borders (including Type 3 JPEGs) and suppresses `.type2.json`. Untrimmed Type 3 validates main JPEG markers and writes original JPEG bytes verbatim.
+- **`--m`**: Alpha-composites 2 or more `.g00` layers (accepts `:cutNNN` cut selector on Type 2, e.g. `sprite.g00:cut002`) aligned by `center` into `<layer1>+<layer2>+....png`. `--o` (`-o`, `--output`, `--output-dir`) defaults to CWD; `--trim` crops transparent/background borders of the merged result.
+- **`--c` (Create and Reference Update)**:
+  - `--type N` (`--t N`): Selects output type (`0`, `2`, `3`) on create, or verifies the reference type on `--refer` update.
+  - **Create (without `--refer`)**: PNG defaults to Type 0, JPEG to Type 3; `--type 2` accepts a single PNG (auto-discovering sidecar `.g00.json` / `.g00.jsonc` / `.type2.json` / `.type2.jsonc` / `.json` / `.jsonc`, else building a single-cut Type 2) or a `.json`/`.jsonc` layout file. Directory create is non-recursive; `--type 2` handles layout files if present, otherwise images; `_cut###` inputs are rejected; omitting output writes beside the input.
+  - **Update (`--refer <ref_g00|ref_dir>`)**: Directory inputs require a reference directory; single files accept a reference file or directory (located via fixed case mapping per [Section 2](#path-case-policy-write-safety-and-lock-directories)); omitting output **updates the reference in-place** (lock directory noted in Section 2). Multi-cut updates target cuts via `<basename>_cut###.png`; existing output directories are treated as directories even if their name ends in `.g00`; outputs may not overwrite inputs, layouts, or other references; identical pixels skip in-place rewrites.
 
-#### Create and Update
+#### Type 2 Layout JSON / JSONC Specification
 
-For creation, PNG defaults to type0 and JPEG to type3. Type0 output sets alpha to 255. Use `--type 2` to create from an image or a `.json`/`.jsonc` layout. A single image uses a matching sidecar such as `sprite.type2.json` if found and creates one cut otherwise. For directory input, `--type 2` processes layouts if present and images otherwise. Creation supports types 0, 2, and 3.
-
-Creation without an output path writes beside the input. With directory input, an existing output directory can have a name ending in `.g00`. Output paths must be distinct and must avoid source images, layouts, and other targets' references. In-place updates verify the reference bytes before replacement. If interrupted, remove `.siglus-g00.lockdir` after confirming no update is running.
-
-Use JSON/JSONC layouts in create mode. Name individual replacements `<basename>_cut###.png` when a reference has multiple cuts.
-
-```bash
-siglus-ssu -g --x /path/to/sprite.g00 /path/to/work/
-siglus-ssu -g --m /path/to/sprite.g00:cut005 /path/to/overlay.g00 --o /path/to/out/
-siglus-ssu -g --c /path/to/new_bg.png /path/to/game_bg.g00
-siglus-ssu -g --c /path/to/new_bg.png /path/to/game_bg.g00 --refer /path/to/original_bg.g00
-```
-
-#### Type2 JSON Layout
-
-Untrimmed type2 extraction produces `<basename>.type2.json` and either `<basename>.png` for one cut or `<basename>_cut000.png`, `<basename>_cut001.png`, etc. for multiple cuts. Edit the PNGs, then rebuild from the JSON:
-
-```bash
-siglus-ssu -g --c --type 2 /path/to/work/sprite.type2.json /path/to/rebuilt/sprite.g00
-```
-
-Use the layout to rebuild all cuts. Extraction preserves RGB beneath transparent pixels, and rebuilding uses the edited PNG values. Integer fields can be written as strings using the project's fixed decimal digit mapping.
+Untrimmed Type 2 extraction preserves original RGB values underneath alpha=0 pixels in `.png` for lossless round-trip editing. Layouts accept JSON or **JSONC** (`//` and `/* ... */` comments; **trailing commas rejected**; integers may be strings parsed via the project decimal table):
 
 ```json
 {
@@ -717,184 +651,147 @@ Use the layout to rebuild all cuts. Extraction preserves RGB beneath transparent
       "source": "face/base.png",
       "canvas_rect": { "x": 0, "y": 0, "w": 2048, "h": 2048 }
     },
-    {
-      "index": 1,
-      "source": "face/blink.png",
-      "canvas_rect": { "x": 0, "y": 0, "w": 2048, "h": 2048 }
-    }
+    null
   ]
 }
 ```
 
-- `canvas` sets the output canvas dimensions.
-- `cuts` assigns successive indices. A cut can set an explicit `index`. `null` leaves an empty slot.
-- `source` paths can be relative to the layout. Both `/` and `\` are accepted. A cut without `source` uses `default_source` or the companion image when one was supplied.
-- `canvas_rect` sets placement. Optional `source_rect` selects part of the PNG; otherwise the whole PNG is used. Source and canvas rectangles must have equal dimensions.
-- Per-cut `center` defaults to `default_center`, or `(0, 0)` if absent.
-
----
-
-### `-s` / `--sound` — Work with Audio Files
-
-| Format | Extraction output |
-|---|---|
-| `.nwa` | `.wav` |
-| `.owp` | `.ogg` |
-| `.ovk` | Numbered `.ogg` voice entries |
-
-#### Syntax
-
-```
-siglus-ssu -s --x <input_dir | input_file> <output_dir> [--trim <Gameexe.dat | Gameexe.ini>] [--angou VALUE]
-siglus-ssu -s --a <input_file.(nwa | ovk | owp)> [input_file_2.ovk]
-siglus-ssu -s --c <input_ogg | input_dir> <output_dir>
-siglus-ssu -s --play <input_file.(nwa | owp | ogg) | input_dir> [Gameexe.dat | Gameexe.ini] [--angou VALUE]
-```
-
-| Parameter | Description |
-|---|---|
-| `--x` | Extract `.nwa`, `.owp`, and `.ovk` audio. File and directory inputs use the fixed Windows filename case mapping to check extensions. Directory inputs are recursive and preserve subdirectories. Existing outputs are overwritten unless they collide with another output or a file read for this operation. |
-| `--a` | Analyze one audio file, or compare entries in two OVK archives. |
-| `--c` | Create OWP or OVK from Ogg files using the naming rules below. Directory inputs are recursive and preserve subdirectories. |
-| `--play` | Preview BGM with Gameexe loop points in a terminal player. Requires `ffplay` on `PATH` and `psutil` (`pip install psutil`). Supports NWA/OWP/Ogg, not OVK. |
-| `--trim <Gameexe.dat \| Gameexe.ini>` | Extract only the `repeat`–`end` loop region of matching NWA/OWP tracks. OWP trimming requires `ffmpeg`; NWA trimming does not. OVK is unaffected. |
-| `--angou VALUE` | [Key source](#decryption-keys) for encrypted Gameexe data used by trimming or playback. Ignored by other sound operations. |
-
-Trimming fails if decoding fails or the selected loop region contains no audio samples. NWA extraction fails if a compressed block is incomplete. The tool preserves any existing output for the track in these cases.
-
-#### OVK Naming
-
-Extraction uses `<basename>_<entry_no>.ogg` for a multi-entry OVK with strictly increasing entry numbers. For a single-entry OVK or a table with repeated or out-of-order entry numbers, the tool writes `<basename>.ovk.<position>.<entry_no>.ogg` for every entry. Positions start at 1. For example, `z0502.ovk.102.593.ogg` contains entry 593 from position 102. Creating or extracting OWP and OVK requires complete Ogg streams. OVK extraction reads all entries before publishing files. A changed index stops publication for that archive. The tool rolls back the archive's outputs if publishing fails.
-
-Creation groups files named `<basename>.ovk.<position>.<entry_no>.ogg` into `<basename>.ovk`. It writes the rows in position order, preserving entry numbers including repeats. Positions must be unique within an archive. A single file with this naming pattern can create a one-entry OVK, including when passed as the input file. With directory input, the tool also groups at least two `<basename>_<N>.ogg` files into `<basename>.ovk` in entry-number order. Other files become individual OWP files. For `z%04d.ovk` voice archives, the prefixes `z` and `Z` for the same scene number form one group. A group with mixed prefixes uses lowercase `z` in its archive name. Entry numbers must be in `0`–`99999`. The command reports the source file and number for an out-of-range entry and skips the affected archive. OVK creation and loop playback require a constant sample rate across the links of chained Ogg audio. Loop playback also requires the same codec and channel count across links, and the same bit depth for FLAC. For Vorbis, Opus, Speex, and FLAC, sample counts start at each link's audio origin.
-
-#### Loop Playback
-
-`--trim` and `--play` recognize CRLF, LF, and CR as Gameexe line endings outside quotes. They preserve Unicode and whitespace, including lone CR, inside quoted `#BGM.*` registration names and filenames. In either field, `\"` represents a double quote and `\\` represents a backslash. Spaces and tabs are allowed around the dot in `#BGM.0`. Integers can start with `+` or `-`, followed by optional spaces or tabs. The last definition of an entry number takes effect. Gameexe compilation follows the same line-ending rules. The tool matches audio basenames to the filename field using the fixed Windows filename case mapping. When several entries reference one file, it checks registration names in ascending number order with ASCII case folding and uses the lowest-numbered entry if none matches.
-
-With no Gameexe path, the player uses the fixed Windows filename case mapping to find `Gameexe.dat` in the audio directory's parent. If no name matches, it considers files in the same directory whose names start with `Gameexe` and contain a dot, preferring INI files.
-
-Playback starts at `start` and loops over `repeat`–`end`. `end=-1` or an end beyond the audio length means EOF. Directory input recursively collects matching tracks; unmatched files are skipped with a diagnostic.
-
-| Command | Action |
-|---|---|
-| `p`, `q`, `h` | Pause/resume, quit, help. |
-| `b`, `n` | Previous/next playlist track. |
-| `play N` | Play playlist track `N` (1-based). |
-| `l` | Recenter the playlist on the current track. |
-| `u`, `d` | Scroll the playlist by one page. |
-| `gg`, `G` | Scroll to the first/last playlist page. |
-
-Commands must be ASCII; `N` must use digits `0`–`9` and be positive. Track names and paths may contain Unicode.
+- `type`: Optional; if present must be `2`.
+- `canvas`: Required; accepts `{"width": w, "height": h}` or `[w, h]`.
+- `defaults` (optional) and top-level `default_source` / `default_center`: `center` accepts `{"x": x, "y": y}` or `[x, y]` (default `(0, 0)`).
+- `cuts[]`: `null` marks an empty slot; object entries support optional `index`, `source` (relative to layout, `/` or `\`, defaults to `default_source` or source PNG), optional `center` (defaults to `default_center`), optional `source_rect` (`crop` / `rect`, defaults to full image), and optional `canvas_rect` (`target_rect`, defaults to `source_rect`). Rectangles accept `{"x","y","w","h"}`, `{"x0","y0","x1","y1"}`, or `[x,y,w,h]`; `source_rect` and `canvas_rect` sizes must match.
 
 #### Examples
 
-Extract, trim, or create audio:
-
 ```bash
-siglus-ssu -s --x /path/to/voice/z0001.ovk /path/to/ogg_out/
-siglus-ssu -s --x /path/to/bgm/ /path/to/trimmed/ --trim /path/to/Gameexe.dat
-siglus-ssu -s --c /path/to/translated_ogg/ /path/to/audio_out/
-```
-
-Compare voice archives or preview a BGM playlist:
-
-```bash
-siglus-ssu -s --a /path/to/old/z0001.ovk /path/to/new/z0001.ovk
-siglus-ssu -s --play /path/to/BGM/
+siglus-ssu -g --x sprite.g00 work/
+siglus-ssu -g --m sprite.g00:cut005 overlay.g00 --o out/
+siglus-ssu -g --c new_bg.png game_bg.g00
+siglus-ssu -g --c new_bg.png game_bg.g00 --refer original_bg.g00
+siglus-ssu -g --c --type 2 work/sprite.type2.json rebuilt/sprite.g00
 ```
 
 ---
 
-### `-v` / `--video` — Work with `.omv` Video Files
+### 5.9 Audio Mode (`-s` / `--sound`)
 
-Extraction copies embedded Ogg streams, including audio. Creation wraps only the first Theora stream, without re-encoding. Both reject missing, truncated, or checksum-invalid Ogg pages.
+Handles `.nwa` (PCM/ADPCM → `.wav`), `.owp` (XOR Ogg → `.ogg`), `.ovk` (indexed `.ogg` archive), and `.ogg`, and includes an interactive terminal BGM loop player.
 
 #### Syntax
 
+```bash
+siglus-ssu -s --x <input_dir|input_file> <output_dir> [--trim <Gameexe.dat|Gameexe.ini>] [--angou VALUE]
+siglus-ssu -s --a <input_file.(nwa|ovk|owp)> [input_file_2.ovk]
+siglus-ssu -s --c <input_ogg|input_dir> <output_dir>
+siglus-ssu -s --play <input_file.(nwa|owp|ogg)|input_dir> [Gameexe.dat|Gameexe.ini] [--angou VALUE]
 ```
-siglus-ssu -v --x <input_dir | input_file.omv> <output_dir>
+
+#### Parameters and Format Notes
+
+- **`--x`**: Extracts `.nwa` (`pack_mod` -1 and 0..5, 16-bit mono/stereo PCM), `.owp`, and `.ovk`. Extensions follow fixed case mapping (see [Section 2](#path-case-policy-write-safety-and-lock-directories)); directory input **recurses** and preserves subdirectories; overwrites existing targets by default unless colliding with inputs or other outputs (failed decode/trim or truncated NWA preserves old target); OVK extraction validates the full archive before publishing and rolls back on failure.
+- **`--trim <Gameexe.dat|Gameexe.ini>`**: Trims matched `.nwa` / `.owp` files to their `repeat`–`end` loop span (requires `ffmpeg` for `.owp`, not `.nwa`; ignores `.ovk`; fails and preserves prior target if the loop range has no samples).
+- **`--a`**: Inspects one `.nwa`/`.ovk`/`.owp` or compares two `.ovk` archives entry by entry (entry no, `KOE_NO`, size, samples, and decoded payload SHA-256).
+- **`--c`**: Directory input **recurses** and preserves subdirectories. Both `.ovk`/`.owp` extract and build require valid Ogg streams:
+  - **OVK extract naming**: Strictly ascending multi-entry archives emit `<basename>_<entry_no>.ogg`; single-entry, duplicate, or out-of-order archives emit `<basename>.ovk.<position>.<entry_no>.ogg` (`position` 1-based, e.g. `z0502.ovk.102.593.ogg`).
+  - **OVK packing rules**: `<basename>.ovk.<position>.<entry_no>.ogg` builds a single-entry `.ovk` even from a single file (`position` unique per archive, preserving order and duplicate IDs); in directories, >=2 `<basename>_<N>.ogg` files group into `<basename>.ovk` (same `z`/`Z` scene number merges into lowercase `zNNNN.ovk`, requiring entry IDs `0`–`99999` and skipping the archive on overflow); remaining `.ogg` files encode individually as `.owp` (fixed XOR `0x39`).
+  - **Chained Ogg**: OVK building and `--play` looping require matching sample rates across links (`--play` also requires matching codec, channels, and FLAC bit depth).
+
+#### `#BGM.*` Parsing and Interactive `--play` Player
+
+`--trim` and `--play` parse `#BGM.*` loop definitions: CRLF/LF/CR act as line breaks outside quotes while quoted strings preserve Unicode, whitespace, and lone CRs and unescape `\"` and `\\`; spaces/tabs are allowed around the dot in `#BGM.0` and after integer signs; the last definition per ID wins; filenames match audio stems via fixed case mapping (see [Section 2](#path-case-policy-write-safety-and-lock-directories)), and when multiple entries reference the same file, candidates are checked in ascending ID order for an ASCII-folded registration name matching the audio stem, falling back to the lowest ID. Playback runs from `start` through `end` (`-1` or beyond EOF means EOF) and loops back to `repeat`. When Gameexe is omitted in `--play`, checks the parent of the audio directory for `Gameexe.dat` via fixed case mapping, then files in that same parent directory starting with `Gameexe` and containing `.` (preferring `Gameexe.ini`, other `.ini`, then `.dat`). Unmatched tracks are skipped with a diagnostic; `--play` requires an interactive TTY with `ffplay` and `psutil`.
+
+| Command | Description (ASCII only; track/view navigation commands require multi-track playlist; `N` is positive ASCII digits `0`–`9`) |
+| :--- | :--- |
+| `p` / `pause` / `toggle` | Pause or resume playback |
+| `q` / `quit` / `exit` / `stop` / `s` | Stop and exit (`Ctrl+C` / `Ctrl+D` also exit) |
+| `h` / `help` / `?` | Show help |
+| `b` / `back` / `prev` / `previous` | Previous playlist track |
+| `n` / `next` | Next playlist track |
+| `play N` / `go N` / `goto N` / `jump N` | Jump to track `N` (1-based) |
+| `l` / `list` / `playlist` | Center playlist view on current track |
+| `u` / `d` | Page playlist view up / down |
+| `gg` / `G` | Scroll to top / bottom of playlist (only `G` is case-sensitive) |
+
+#### Examples
+
+```bash
+siglus-ssu -s --x voice/z0001.ovk ogg_out/
+siglus-ssu -s --x bgm/ trimmed/ --trim Gameexe.dat --angou SiglusEngine.exe
+siglus-ssu -s --c translated_ogg/ audio_out/
+siglus-ssu -s --a old/z0001.ovk new/z0001.ovk
+siglus-ssu -s --play bgm/
+```
+
+---
+
+### 5.10 Video Mode (`-v` / `--video`)
+
+Extracts all embedded Ogg streams verbatim (including audio tracks); creates `.omv` from the first Theora video stream without re-encoding. Both strictly validate missing, truncated, or CRC-invalid Ogg pages; existing targets prompt `y`/`yes` to confirm overwrite (refusal or locked target preserves the existing file and fails; source Theora changes during packaging also fail). Directory extraction recurses and preserves structure; batch mode continues past declined overwrites.
+
+#### Syntax
+
+```bash
+siglus-ssu -v --x <input_dir|input_file.omv> <output_dir>
 siglus-ssu -v --a <input_file.omv>
-siglus-ssu -v --c <input_ogv> <output_omv | output_dir> [--refer ref.omv] [--mode N] [--flags N]
+siglus-ssu -v --c <input_ogv> <output_omv|output_dir> [--refer ref.omv] [--mode N] [--flags SPEC]
 ```
 
-| Parameter | Description |
-|---|---|
-| `--x` | Extract `.ogv`. Directory inputs are recursive and preserve subdirectories. |
-| `--a` | Show header, frame, and available Theora stream information. |
-| `--c` | Wrap a Theora stream whose encoded planes already match the selected mode. |
-| `--refer <ref.omv>` | Copy mode and per-frame flags from a reference; explicit `--mode` and `--flags` override them. No video data is copied. |
-| `--mode N` | Set pixel interpretation mode without converting pixels. Accepts decimal or hexadecimal; default `2` without a reference. |
-| `--flags N` | Set raw per-frame flags; normally leave at `0`. Use original bit positions such as `0x1A2B3C00`, or ranges such as `0-9:0x1A2B3C00,10-:0x00000000`. Low 8 bits are generated automatically. |
+#### Parameters and Pixel Layouts
 
-Creation treats its output as a directory if it exists as one, ends in a separator, or has no extension. Use a `.omv` extension for an explicit output file.
+| Option | Description |
+| :--- | :--- |
+| `--refer <ref.omv>` | Copy `mode` and per-frame `flags_hi24` ranges from reference `.omv`; explicit `--mode` / `--flags` override them (copies metadata only, not video frames). |
+| `--mode N` | Set header pixel-layout mode (`@0x28`) without transcoding (decimal or hex; defaults to `2` without reference). |
+| `--flags SPEC` | Set TableB upper 24-bit flags (default `0`; low 8 bits generated automatically), e.g., `0x1A2B3C00` or ranges `0-9:0x1A2B3C00,10-:0x00000000`. |
 
-Existing outputs require `y` or `yes` at `Overwrite? [y/N]`. The command preserves the file and reports failure if you decline or another process fills a previously unused target during conversion. OMV creation also fails if the selected Theora data changes after indexing. Batch extraction continues with other files.
+`-v --c` treats existing directories, separator-terminated paths, and extensionless targets as directories writing `<stem>.omv`; specify an explicit `.omv` suffix to force a file path.
 
-#### Pixel Layouts and `.ogv` Inputs
+Input `.ogv` must use full-resolution 4:4:4 Theora planes matching the target `mode` (inspect originals first with `-v --a`):
 
-Use `-v --a` to record the original OMV mode. The extracted Ogg omits it. For the layouts below, prepare full-size Theora 4:4:4 planes.
+| `mode` | Plane Pixel Layout |
+| :---: | :--- |
+| `0` | Opaque B, G, R planes. |
+| `1` | B, G, R planes stacked with Alpha; visible height `H` requires coded Theora height `H + ceil(H / 3)` (e.g., 1440 coded height for 1080 visible height); header height writes `pic_h * 3 // 4`. |
+| `2` | Full-range BT.601 Y, U, V (default). |
 
-| Mode | Layout |
-|---|---|
-| `0` | B, G, R planes; opaque. |
-| `1` | B, G, R planes, each followed by an alpha segment. |
-| `2` | Full-range BT.601 Y, U, V. |
-
-For mode `1`, visible height `H` needs Theora picture height `H + ceil(H / 3)`. The first `H` rows of each plane hold color. Concatenate the following alpha segments in plane order and take the first `H` rows as alpha. A 1080-row image needs a 1440-row encoded picture.
-
-Ordinary players interpret these planes as YUV. Modes `0` and `1` require color or alpha reconstruction for normal viewing. `--mode` and `--refer` set pixel interpretation metadata, so supply an Ogg encoded for the target layout.
-
-For ordinary opaque SDR video, prepare mode `2` using FFmpeg with `libtheora`:
+Example preparing opaque SDR video (drops audio/alpha; add `in_range` / `in_color_matrix` to `scale` if source color metadata is missing or wrong):
 
 ```bash
 ffmpeg -i input_video -map 0:v:0 -an -vf "scale=out_range=full:out_color_matrix=bt601,format=yuv444p" -c:v libtheora -q:v 8 -color_range pc output.ogv
 siglus-ssu -v --c output.ogv output.omv --mode 2
-```
-
-Correct missing or inaccurate input color metadata using the scale filter's `in_range` / `in_color_matrix` options. This example preserves neither audio nor transparency.
-
-#### Examples
-
-```bash
-siglus-ssu -v --x /path/to/movie/ /path/to/ogv_out/
-siglus-ssu -v --a /path/to/op.omv
-siglus-ssu -v --c /path/to/translated.ogv /path/to/translated.omv --refer /path/to/original.omv
+siglus-ssu -v --c translated.ogv translated.omv --refer original.omv
 ```
 
 ---
 
-### `-p` / `--patch` — Patch `SiglusEngine.exe`
+### 5.11 Engine Patch Mode (`-p` / `--patch`)
 
-Changes engine keys, language settings, or region detection. By default, writes a new executable; `--inplace` overwrites the original.
+Inspects or patches 32-bit PE32 `SiglusEngine.exe` executables to swap encryption keys, toggle region checks, or apply reversible language configurations. Rejects symlinks for both input and output, writes atomically, creates new output files by default, and treats `-o`/`--output` and `--inplace` as mutually exclusive.
 
 #### Syntax
 
 ```bash
-siglus-ssu -p --altkey <input_exe> <input_key> [-o output_exe] [--inplace]
-siglus-ssu -p --lang (cjk | cjk-path | config.json) <input_exe> [-o output_exe] [--inplace] [--allow-partial] [--revert]
 siglus-ssu -p --info <input_exe>
-siglus-ssu -p --loc (0 | 1) <input_exe> [-o output_exe] [--inplace]
+siglus-ssu -p --altkey <input_exe> <input_key> [-o output_exe | --inplace]
+siglus-ssu -p --loc (0|1) <input_exe> [-o output_exe | --inplace]
+siglus-ssu -p --lang (cjk|cjk-path|config.json|JSON_STRING) <input_exe> [-o output_exe | --inplace] [--allow-partial] [--revert]
 ```
 
-| Parameter | Description |
-|---|---|
-| `<input_exe>` | Engine executable. Symbolic-link input and output paths are rejected. |
-| `<input_key>` | For `--altkey`: a `key.txt`, `暗号.dat`, `SiglusEngine*.exe`, or `Scene.pck` file, or a `key=bytes` / `angou=text` literal. Directories are not accepted. The key file is checked for filename case collisions with the input executable and cannot also be the output. |
-| `-o`, `--output` | Choose the output executable. Defaults use `_alt.exe`, `_CJK.exe`, `_CJKPATH.exe`, `_LOC0.exe`, or `_LOC1.exe`; JSON uses `_<CONFIG>.exe` and reverting uses `_ORIGINAL.exe`. |
-| `--inplace` | Overwrite the input; cannot be combined with `-o`. |
-| `--lang cjk` | Set CJK font charset, locale `chinese`, and language code `zh`, keeping game file/save paths unchanged. |
-| `--lang cjk-path` | Apply `cjk` and use `GameexeZH.dat`, `SceneZH.pck`, and `savedata_zh`. |
-| `--lang config.json` | Apply all six fields from a JSON file or one quoted inline JSON object. The output cannot overwrite the configuration file. |
-| `--allow-partial` | Apply supported parts of a language preset even if some components are unavailable. Otherwise all components are required before any output is written. |
-| `--revert` | Restore the byte-identical original from a previous language patch. Requires `--lang`; cannot be combined with `--allow-partial`. |
-| `--info` | Inspect patchable key, language, and region settings without writing. |
-| `--loc 0` | Disable region detection. |
-| `--loc 1` | Restore region detection for an EXE patched by this tool's `--loc 0`. |
+#### Parameters and Patch Details
 
-#### Language Configuration
+| Option | Description and Default Output Filename |
+| :--- | :--- |
+| `--info` | Print SHA-256, `ALTKEY`, `LANG` font charset slots, active UTF-16LE string refs (`Locale`/`Code`/`Scene`/`Save`/`Gameexe`), reversible overlay info, and `LOC` state without modifying files. |
+| `--altkey` | Replace embedded 16-byte `exe_el` from `<input_key>` (`key.txt`, `暗号.dat`, `SiglusEngine*.exe`, or `Scene.pck` file, or `key=bytes`/`angou=text`; **directories rejected**; checks case collisions vs. input EXE and forbids overwriting key file). Default: `<stem>_alt.exe`. |
+| `--loc (0\|1)` | `0` disables region check (rewrites prologue `55 8B EC` to `B0 01 C3`); `1` restores it (only executables previously patched by this tool's `--loc 0`). Default: `<stem>_LOC0.exe` / `<stem>_LOC1.exe`. |
+| `--lang cjk` | Patches recognized Japanese/CJK font charset slots to `134` (GB2312), `locale="chinese"`, `language_code="zh"` while keeping `Scene.pck`, `Gameexe.dat`, and `savedata` paths. Default: `<stem>_CJK.exe`. |
+| `--lang cjk-path` | Like `cjk`, also retargeting paths to `SceneZH.pck`, `GameexeZH.dat`, and `savedata_zh`. Default: `<stem>_CJKPATH.exe`. |
+| `--lang config.json` / `JSON_STRING` | Apply an exact 6-field JSON configuration file or inline JSON object (output cannot overwrite config file). Default: `<stem>_<CONFIG>.exe` or `<stem>_JSON.exe`. |
+| `--allow-partial` | Write supported language patch targets when some preset targets are undetected in that build (requires all targets when omitted; still fails if none match). Incompatible with `--revert`. |
+| `--revert` | Requires matching `--lang` option; verifies trailing patch overlay config and original SHA-256 to restore the byte-identical unpatched executable. Default: `<stem>_ORIGINAL.exe`. |
 
-JSON requires all six fields:
+- **Re-patching**: An executable with a reversible `--lang` patch can be patched directly with a new `--lang` configuration (auto-reverts first).
+- **6-field JSON schema** (missing/extra keys fail; `pck`, `gameexe`, and `save` cannot contain `/`, `\`, or `:`; common `charset` values: `0`=ANSI, `128`=Shift-JIS, `134`=GB2312):
 
 ```json
 {
@@ -907,26 +804,44 @@ JSON requires all six fields:
 }
 ```
 
-An already language-patched engine can be patched directly to another configuration. For `charset`, common values are `0` (ANSI), `128` (Shift-JIS), and `134` (GB2312). CJK presets use `134` for recognized Japanese/CJK font slots; unsupported builds fail unless `--allow-partial` is selected.
-
 #### Examples
 
 ```bash
-siglus-ssu -p --info /path/to/SiglusEngine.exe
-siglus-ssu -p --altkey /path/to/SiglusEngine.exe /path/to/key.txt -o /path/to/patched.exe
-siglus-ssu -p --lang cjk-path /path/to/SiglusEngine.exe
-siglus-ssu -p --lang config.json /path/to/SiglusEngine.exe
-siglus-ssu -p --lang config.json --revert /path/to/SiglusEngine_CONFIG.exe
-siglus-ssu -p --loc 0 /path/to/SiglusEngine.exe
+siglus-ssu -p --info SiglusEngine.exe
+siglus-ssu -p --altkey SiglusEngine.exe key.txt -o patched.exe
+siglus-ssu -p --lang cjk-path SiglusEngine.exe
+siglus-ssu -p --lang config.json --revert SiglusEngine_CONFIG.exe
+siglus-ssu -p --loc 0 SiglusEngine.exe
 ```
 
 ---
 
-### `test` — Round-Trip Compile Test
+### 5.12 Engine Debug Launch Mode (`-e` / `--exec` / `--execute`)
 
-Extracts and rebuilds one PCK or all immediate `.pck` files in a directory, then checks byte identity or normalized payload equality. Directory inputs are processed sequentially, continuing after failures. Temporary files are removed afterward.
+Launches `SiglusEngine.exe` at a specified scene and `#z` label in a compatible Windows execution environment (does not configure or invoke Wine).
 
-By default, the command uses embedded original sources. PCKs with no declared source section are skipped; a declared but unreadable or empty source section fails.
+#### Syntax
+
+```bash
+siglus-ssu -e <path_to_engine> <scene_name> <label>
+```
+
+- `<path_to_engine>`: Path to the engine executable; creates or reuses `work_YYYYMMDD` beside the engine, uses the engine directory as CWD, and returns immediately (leaving `work_YYYYMMDD` intact).
+- `<scene_name>`: Non-empty bare scene name (cannot be whitespace-only or contain directory paths; optional `.ss` suffix).
+- `<label>`: Non-negative decimal integer (optional case-insensitive `#`, `z`, or `#z` prefix). Launches `/work_dir=<...> /start=<scene> /z_no=<N> /end_start`.
+
+#### Examples
+
+```bash
+siglus-ssu -e game/SiglusEngine.exe chapter2 5
+siglus-ssu -e game/SiglusEngine.exe chapter2.ss "#z5"
+```
+
+---
+
+### 5.13 Round-Trip Test Mode (`test`)
+
+Extracts and rebuilds a single `.pck` or immediate `.pck` files in a directory (non-recursive; continues past single-file failures; removes temp directory afterward) to verify byte-identical (`EXACT`) or normalized semantic payload parity (`PAYLOAD_SAME`).
 
 #### Syntax
 
@@ -936,57 +851,55 @@ siglus-ssu --const-profile N test --allow-invalid [--serial] [--report-json FILE
 siglus-ssu --const-profile N test --decompile [--serial] [--report-json FILE] <input_pck|input_dir>
 ```
 
-| Option | Description |
-|---|---|
-| `--decompile` | Reconstruct source without using embedded sources, rebuild it, and compare payloads. Requires an explicit global profile; uses strict UTF-8 without retries. |
-| `--allow-invalid` | With an explicit profile in embedded-source mode, compile as UTF-8 with replacement for invalid bytes. Not accepted with `--decompile`. |
-| `--serial` | Disable parallel compilation during rebuilds. |
-| `--report-json FILE` | Write results and timings as JSON. Also accepts `--report-json=FILE`. The report cannot replace an input PCK or a file read for its key. |
+#### Rules and Result Statuses
 
-An explicit `--const-profile` makes one attempt with that profile and normal encoding detection, unless `--allow-invalid` is supplied. Without an explicit profile, embedded-source tests try profiles `0`–`11`, then retry with UTF-8 replacement if needed. An explicit string multiplier applies to all attempts.
+- **Default (embedded-source round-trip)**: `.pck` archives without a declared OS section report `SKIP`; declared-but-unreadable/empty OS sections report `FAIL`. Without an explicit `--const-profile`, tries `0`–`11` sequentially and retries failed attempts with `--charset utf8 --allow-invalid`; an explicit `--const-profile` tests only that profile with no fallback and is required to enable `--allow-invalid` (UTF-8 replacement decoding on embedded sources). Explicit `--string-xor-multiplier` applies to all attempts.
+- **`--decompile` round-trip**: Requires an **explicit `--const-profile N`** (disallows `--allow-invalid`); rebuilds decompiled sources with `--charset utf8 --no-lzss` and checks payload equivalence (`PAYLOAD_SAME` on success).
+- **`--serial`**: Disable parallel scene compilation during rebuild (compile scenes sequentially).
+- **`--report-json FILE`** (or `--report-json=FILE`): Writes `{"decompile": bool, "results": [...]}` JSON (`path`, `status`, `detail`, `elapsed`, `timings`, `profile`, `allow_invalid`, `compile_backend`; last three are `null` on failure/skip). Must not overwrite any input `.pck` or key file.
+- **Exit code**: `0` when at least one file is `EXACT` or `PAYLOAD_SAME` and `FAIL == 0`; `1` if any file is `FAIL` or all files are `SKIP` (`text_only` and `INCOMPLETE` count as `FAIL`).
 
-#### Results
+---
 
-| Status | Meaning |
-|---|---|
-| `EXACT` | Rebuilt PCK is byte-identical. |
-| `PAYLOAD_SAME` | Normalized payloads match. Decompile-mode success always uses this status. |
-| `FAIL` | Rebuild failed or payloads differ, including `text_only` or incomplete results. |
-| `SKIP` | No embedded sources declared in embedded-source mode. |
+## 6. Intentional Differences from Official Tools and Compatibility
 
-The command exits with `0` if at least one file passes and none fail; any failure or an all-skipped run returns `1`. The summary includes timings and failed files.
+While faithfully matching official SiglusEngine behavior, `siglus-ssu` has the following **intentional behavioral differences from official compilers/tools** for correctness, cross-platform determinism, safety, and maintainability:
 
-JSON contains a `decompile` flag and `results`. Each result has `path`, `status`, `detail`, `elapsed`, `timings`, `profile`, `allow_invalid`, and `compile_backend` (`rust` or `python`). The last three fields are `null` for failed or skipped files.
+1. **Binary expression bytecode operand form fix (`s[0] * 3` vs. `s[0] *= 3`)**
+   The official reference compiler records distinct left/right operand forms (`str`, `int`) for compound assignments like `s[0] *= 3`, but mistakenly writes the left operand's form twice (`str`, `str`) in `CD_OPERATE_2` for ordinary binary expressions like `s[0] * 3`. Both Python and Rust backends in `siglus-ssu` emit the true left and right operand forms consistently, and `--payload` comparison and decompilation operate on true operand semantics.
+2. **Fixed CP932 key derivation (vs. official Windows conversion)**
+   When deriving `exe_el` from `暗号.dat` or `angou=<text>` per [Section 3](#3-encryption-keys-and---angou), `siglus-ssu` uses fixed CP932 encoding on all platforms, which may differ on certain character sequences from official Windows code-page conversion. Prefer official `SiglusEngine.exe` or `key.txt` for existing official assets, and place the raw key in `key.txt` (removing higher-priority `暗号.dat`) when cleanly recompiling.
+3. **Frozen Unicode data and cross-platform casing**
+   Behavior does not depend on host OS locale or runtime Unicode version: multi-file collision checks and auxiliary discovery use the frozen Windows 11 26H2 BMP case-folding table described in [Section 2](#path-case-policy-write-safety-and-lock-directories), text decimal parsing uses frozen UCD 18.0.0 fixed ranges, and compile-time scene names fold ASCII case only (see [Section 5.1](#51-compile-mode--c----compile)).
+4. **Multi-encoding auto-detection and encoding-aware DOS EOF**
+   Whereas official tools target local CP932 environments, `siglus-ssu` supports UTF-8, CP932, and BOM-prefixed UTF-16/UTF-32 (including strict default decoding) and stops compilation input at the first character-level `U+001A` per [Section 7.1](#71-source-files-encoding-and-preprocessing), avoiding false EOF truncation on `0x1A` bytes inside multibyte encodings.
+5. **Expansion and parser safety guards**
+   The preprocessor and parser run iteratively to avoid recursion stack overflows, enforcing hard caps on conditional depth, macro recursion depth, and expansion steps plus deep-nesting and expression-height warnings per [Section 7](#7-siglusss-language-specification).
+6. **Missing `Gameexe.ini` skip and strict encrypted `Gameexe.dat` validation**
+   When `Gameexe.ini` is absent in `-c`, `siglus-ssu` warns and skips emitting an empty `Gameexe.dat`. When decrypting `exe_el`-encrypted `Gameexe.dat`, every stripped non-empty line must be a valid assignment and conflicting candidate keys fail safely (see [Section 3](#3-encryption-keys-and---angou)).
 
-```bash
-siglus-ssu test /path/to/Scene.pck
-siglus-ssu test --report-json /path/to/results.json /path/to/pck_dir/
-siglus-ssu --const-profile 2 test --allow-invalid /path/to/Scene.pck
-siglus-ssu --const-profile 0 test --decompile /path/to/Scene.pck
-```
+---
 
-<a id="siglusss-language-spec"></a>
+## 7. SiglusSS Language Specification
 
-## SiglusSS Language Specification
+This section defines the **definition-level SiglusSS specification** implemented identically by both `siglus-ssu` compiler backends and the LSP. Built-in forms, element codes, command signatures, `#z` limits, default string XOR multipliers, selection restrictions, and profile syntax flags come from the selected `--const-profile` (`0`–`11`); see [const.py](src/siglus_ssu/const.py) and [Section 4](#4-engine-constant-profiles---const-profile).
 
-The selected [const profile](#const-profiles) supplies the forms, built-in members, and command signatures used by both compiler backends. See the profile tables in [const.py](src/siglus_ssu/const.py) for these definitions.
+### 7.1 Source Files, Encoding, and Preprocessing
 
-### Source and preprocessing
+- **File layout**: Each `.ss` file defines one scene; all immediate `.inc` headers in the same directory (sorted by **ASCII-lowercased** filename, including dot-prefixed names) form the shared global include context.
+- **Decoding and physical normalization**: After decoding each file per `--charset` / `--allow-invalid` rules in [Section 5.1](#51-compile-mode--c----compile), leading BOM characters are stripped, CRLF and lone CR are normalized to LF (`\n`), and compiler input stops at the first character-level **DOS EOF (`U+001A`)** in the selected encoding (trailing bytes are still preserved verbatim in the embedded OS section).
+- **Four-stage compilation pipeline**: All global `.inc` headers are processed before any `.ss` scene (declaration collection and registration order are detailed in [Section 7.3](#73-include-declarations-inc-and-inc_startinc_end)). Each `.ss` scene then runs through:
+  1. Stripping comments and folding ASCII characters outside quoted literals to lowercase;
+  2. Resolving conditional directives (`#ifdef` / `#elseifdef` / `#else` / `#endif`) and extracting scene-local declarations between `#inc_start` and `#inc_end`;
+  3. Parsing those scene-local declarations and expanding all text replacements and macro invocations across the remaining scene text;
+  4. Lexing (LA), parsing (SA), form/semantic validation (MA), bytecode and MSVCRand-shuffled/indexed-XOR string emission (BS), and directory-wide verification that every global `#command` has one definition (global link).
+- **Comment rules**:
+  - `;` and `//` start single-line comments to end of line;
+  - `/* ... */` removes a **non-nesting** block comment while preserving line breaks so line numbers remain intact; text before and after a block comment concatenates directly; `/*/` closes an empty block comment;
+  - `;`, `//`, `/*`, and `*/` inside quoted literals are treated as literal text; an unclosed block comment is an error.
+- **Scene Script ID marker**: If line 1 of a `.ss` file starts with exact prefix `// #SCENE_SCRIPT_ID = ` followed immediately by 4 ASCII digits (e.g., `// #SCENE_SCRIPT_ID = 0012`), the toolchain parses that 4-digit integer as the scene ID and ignores the rest of line 1.
 
-A scene is a `.ss` file. Global `.inc` files come from the same directory, in filename order after ASCII lowercasing. The compiler detects the encoding per file unless given `--charset`, removes leading BOM characters, normalizes CRLF and CR to LF, and stops at the first DOS EOF character (U+001A). Use `--allow-invalid` to replace undecodable bytes.
-
-The compiler loads global declarations before processing each scene.
-
-1. Strip comments and lowercase ASCII outside quotes.
-2. Resolve conditional directives and collect the local declarations between `#inc_start` and `#inc_end`.
-3. Process those declarations and expand replacements in the remaining scene text.
-4. Tokenize, parse, check forms, and emit bytecode. Link global user commands across the directory.
-
-`;` and `//` start line comments. `/* ... */` removes a non-nesting block and preserves line breaks. Adjacent text can join across a block comment. `/*/` also closes an empty block comment. Quoted literals protect comment markers. An unclosed block comment is an error.
-
-A first line beginning with `// #SCENE_SCRIPT_ID = ` followed immediately by four ASCII digits supplies the scene ID. The compiler reads the first four digits and ignores the rest of that line.
-
-#### Conditional directives and scene-local declarations
+#### Conditional Directives and Scene-Local Declarations
 
 ```text
 #ifdef name
@@ -995,15 +908,16 @@ A first line beginning with `// #SCENE_SCRIPT_ID = ` followed immediately by fou
 #endif
 ```
 
-`#ifdef` and `#elseifdef` test whether an include name has been registered. A tested name starts with an ASCII letter, a CP932 double-byte character, `_`, or `@`. Subsequent characters can also be ASCII digits. Nesting is limited to 15 levels. Only the innermost condition governs whether text is included. An inner true branch can include text inside an outer false branch.
+- **Name test**: `#ifdef` and `#elseifdef` check whether `name` is currently registered. Tested names start with an ASCII letter, CP932 double-byte character, `_`, or `@`, optionally followed by ASCII digits as well.
+- **Nesting rule**: Maximum depth is **15 levels** (`>= 16` raises `if depth overflow`). **Key semantics: only the innermost active condition state governs inclusion**—a true inner branch inside a false outer branch still includes its body text.
+- **Visibility differences**: In `.ss` files, conditional directives are evaluated before scene-local `#inc_start` declarations are parsed, so they see only global `.inc` names; inside `.inc` declaration bodies (`#replace`, `#define`, `#define_s`, `#macro`, `#expand`), conditional directives see all names collected up to that point.
+- **`#inc_start` / `#inc_end`**: `#inc_start` switches collection to the scene-local include buffer and `#inc_end` switches back. A repeated `#inc_start` while already active keeps collection active; one `#inc_end` closes the region. `#inc_end` outside a region or an unclosed region at EOF is an error.
 
-In `.ss`, conditions have access to global include names. The compiler checks them before registering scene-local names. In a `.inc` file, conditional directives occur in declaration text, where conditions can use the names already registered when that text is collected.
+### 7.2 Lexical Tokens
 
-`#inc_start` switches to collecting local declarations, and `#inc_end` switches back to scene text. A repeated start inside an open region leaves collection active. One end closes the region. An end outside a region or an open region at EOF is an error.
+Spaces, tabs (`\t`), and newlines separate tokens; statements may span multiple lines or share a line.
 
-### Tokens
-
-Spaces, tabs, and newlines separate tokens. Statements can span lines or share a line. In the grammar, braces mean repetition, brackets mark optional parts, and quotes mark literal tokens. `ascii-letter` denotes `a`–`z` after case folding, `digit` denotes `0`–`9`, and `hex-digit` also includes `a`–`f`.
+In the EBNF below, `{ ... }` means zero or more repetitions, `[ ... ]` marks optional items, and quotes denote literals; `ascii-letter` means ASCII lowercase `a`–`z`, `digit` means `0`–`9`, and `hex-digit` means `0`–`9` and `a`–`f`.
 
 ```text
 identifier ::= id-start { id-start | digit }
@@ -1013,178 +927,174 @@ decimal    ::= digit { digit }
 integer    ::= decimal | "0b" { "0" | "1" } | "0x" { hex-digit }
 ```
 
-Reserved words
+#### Reserved Words (16, ASCII Case-Insensitive)
 
 ```text
 command  property  goto  gosub  gosubstr  return
 if  elseif  else  for  while  continue  break  switch  case  default
 ```
 
-The lexer recognizes `#z` followed by one to three digits as a z-label when the number is below `100` in profiles `7` and `8`, or below `1000` in other profiles. All other matches of `label` are ordinary labels, including `#` and `#z1234`. Z-label definitions reserve a numeric slot, so `#z1` and `#z01` cannot both be defined. References use the full spelling after ASCII case folding. Each scene needs a definition for numeric slot `0`. All labels are unique within a scene, and all references must resolve within that scene.
+#### Labels and Z-Labels
 
-Integer literals wrap to signed 32-bit values. A sign is a unary operator. Bare `0b` and `0x` denote zero. A single-quoted literal encloses one character after escape processing and yields its code as `int`. A double-quoted literal has form `str`. Literals written in `.ss` must fit on one physical line.
+- A `#z` prefix followed by 1 to 3 digits whose decimal value is strictly below the profile cap (`100` in profiles `7` and `8`, `1000` in all others) lexes as **`Z_LABEL`**; all other matches of `label` (including bare `#`, `#start`, `#z1000`, `#z1234`) lex as ordinary **`LABEL`**.
+- Z-label **definitions** allocate numeric slots, so `#z1` and `#z01` conflict on definition; label **references** resolve by full ASCII-lowercased spelling.
+- Every scene **must define z-label slot `0` (e.g., `#z0`)**; all definitions in a scene must be unique, and all references must resolve within that scene.
 
-| Escape | Single quotes | Double quotes |
-| --- | --- | --- |
-| `\\` | Backslash | Backslash |
-| `\n` | The character `n` | LF |
-| `\'` | Apostrophe | — |
-| `\"` | — | Double quote |
+#### Integer, Character, and String Literals
 
-Runs of characters that encode to two bytes in Windows CP932 form bare string tokens. The brackets `【` and `】` are delimiters. Use double quotes for text outside that set or to keep spaces and punctuation in one string token.
+- **Integers and characters**: Integer literals wrap modulo 32-bit two's complement; leading `+`/`-` are unary operators rather than part of literals; bare `0b` and `0x` evaluate to `0`. Single-quoted character literals must yield exactly 1 character after escape processing and evaluate to its code point as `int`.
+- **Double-quoted strings**: Have form `str`. Inside `.ss` scene bodies, single-quoted and double-quoted literals **cannot span physical lines**. Escapes follow this table (any other `\x` escape fails):
 
-### Include declarations
+| Escape | Single-Quoted Char Literal | Double-Quoted String Literal |
+| :---: | :--- | :--- |
+| `\\` | Backslash (`\`) | Backslash (`\`) |
+| `\n` | Literal `n` | Newline LF (`\n`) |
+| `\'` | Apostrophe (`'`) | Error (invalid escape) |
+| `\"` | Error (invalid escape) | Double quote (`"`) |
 
-Global `.inc` files and scene-local include regions use the same declaration grammar.
+- **Bare Japanese / CP932 strings**: Contiguous runs of characters that encode as 2 bytes in Windows CP932 (excluding `【` and `】`) form bare string tokens directly; `【` (`U+3010`) and `】` (`U+3011`) are standalone delimiter tokens. Text containing non-CP932-double-byte characters, or requiring whitespace or ASCII punctuation within one string token, must be double-quoted.
+
+### 7.3 Include Declarations (`.inc` and `#inc_start`..`#inc_end`)
+
+Global `.inc` files and scene-local `#inc_start`..`#inc_end` regions share one declaration syntax:
 
 ```text
-inc-file ::= { declaration }
+inc-file    ::= { declaration }
 declaration ::= ("#replace" | "#define" | "#define_s") name text
               | "#macro" macro-name ["(" parameter {"," parameter} ")"] text
               | "#property" name [":" form-name ["[" decimal "]"]]
               | "#command" name ["(" inc-arg {"," inc-arg} ")"] [":" form-name]
               | "#expand" text
 
-parameter ::= parameter-name ["(" default-text ")"]
-inc-arg   ::= form-name ["(" default-literal ")"]
+parameter   ::= parameter-name ["(" default-text ")"]
+inc-arg     ::= form-name ["(" default-literal ")"]
 ```
 
-| Declaration | Where the name ends |
-| --- | --- |
-| `#replace`, `#define` | Space, tab, or newline |
-| `#define_s` | Tab or newline, so the name can contain spaces |
-| `#macro` | Space, tab, newline, or `(`. The name starts with `@`. |
-| `#property` | Space, tab, newline, or `:` |
-| `#command` | Space, tab, newline, `(`, or `:` |
+Name terminators by directive:
 
-Include names share a namespace with the global include declarations visible to the scene. The compiler rejects duplicate names. A declaration name used directly as a scene identifier must also follow the scene identifier grammar.
+| Directive | Name Ends At |
+| :--- | :--- |
+| `#replace`, `#define` | Space, `\t`, `\n` |
+| `#define_s` | `\t`, `\n` (allowing spaces inside the name) |
+| `#macro` | Space, `\t`, `\n`, `(` (name must begin with `@`) |
+| `#property` | Space, `\t`, `\n`, `:` |
+| `#command` | Space, `\t`, `\n`, `(`, `:` |
 
-#### Text replacement and macros
+All include names visible within global `.inc` files or within a single scene share one namespace and forbid duplicates; any include name referenced directly as a scene identifier must also conform to scene `identifier` syntax.
 
-Declaration text skips leading whitespace, ends at the next unescaped `#` in included text or EOF, joins lines with spaces, and trims trailing spaces and tabs. Write `##` to emit a literal `#`, including within a quoted string in declaration text.
+#### Text Replacement and Macro Expansion Rules
 
-`#replace` inserts text and advances past it. `#define` and `#define_s` rescan inserted text. Matches operate on characters before tokenization, including inside quotes. Each replacement table prefers its longest matching name. When a definition and a macro parameter both match, the lexicographically larger name wins. A parameter wins a tie.
+- **Body text capture**: During include comment stripping, single quotes receive string-level protection (supporting `\\`, `\"`, `\n` escapes without single-character length enforcement). When subsequently capturing a declaration body, leading whitespace (` `, `\t`, `\n`) is skipped and text is collected up to the next unescaped `#` or EOF without parsing quotes (so `##` is required for a literal `#` even inside quotes), turning newlines into spaces and trimming trailing spaces/tabs; conditional directives inside the body evaluate eagerly.
+- **Matching and precedence**: Replacements match on the **raw character stream before tokenization** (including inside double-quoted strings). `#replace` advances past its inserted replacement (**no rescan**), whereas `#define` and `#define_s` **rescan** from the insertion start. Each trie picks its longest matching key; when both a normal replacement table and a macro parameter match, **the lexicographically larger name wins, with macro parameters winning exact ties**.
+- **Macro parameters and invocation**: Omit `()` when declaring a zero-parameter macro; omitted trailing macro parameters use non-empty defaults, whose body cannot contain `\t` or `\n` and ends at the first `)`. Call arguments follow the macro name immediately in parentheses, with bare `@name` or `@name()` both passing 0 arguments; arguments split at depth-0 unquoted `,`, rejecting empty arguments (`@m(a,,b)`) and excess arguments.
+- **Expansion order and duplicate parameters**: Arguments and defaults are expanded first, then the macro body is expanded with the bound argument values. If a macro repeats a parameter name, all occurrences bind to the **first** definition's argument/default while trailing slots still participate in argument-count and default-value parsing/validation; after body expansion, scanning resumes after the expanded result.
+- **Deferred registration and hard limits**: `#expand` expands its body immediately and re-parses the output as declarations; `#replace`/`#define`/`#define_s`/`#macro` take effect as collected, while `#property` and `#command` bodies are queued until Pass 1 completes and then expanded and registered in Pass 2 (`#property` before `#command` within each include). Macro recursion is capped at **128** levels; text replacement or `#expand` processing fails if more than **10,000** consecutive steps occur without reaching a strictly smaller remaining text length.
 
-Write macro arguments immediately after the name in parentheses. The name alone and `()` both supply zero arguments. Omitted trailing arguments use nonempty defaults. Commas outside quotes and nested parentheses separate arguments. Empty entries and excess arguments are errors. Omit the parameter list when declaring a zero-parameter macro. A parameter default ends at the first `)` and cannot contain a tab or newline.
+#### `#property` and `#command` Signature Rules
 
-The compiler expands arguments and defaults before substituting them, then expands the body with the resulting parameter values. A repeated parameter name uses its first value. The other occurrences still take arguments or defaults. After expanding the body, scanning resumes after the inserted text.
+- `#property` defaults to form `int` and forbids `void`. Only `intlist` and `strlist` may carry `[decimal]` (unsigned decimal length). **Only Profile `11`** accepts an empty global `#property`, reserving an `int` slot named `U+0000`.
+- `#command` defaults to return form `int`; omit parentheses when taking zero arguments. Parameters accept form names and optional defaults only (no parameter names); once one parameter specifies a default, all subsequent parameters must have defaults. `int` defaults allow an optional `+`/`-` before decimal digits; `str` defaults take a double-quoted literal. **Call note**: omitted trailing `int` defaults are filled automatically by the compiler, whereas `str` defaults are not auto-filled and still require explicit call arguments.
 
-`#expand` expands its text immediately and reads the result as more include declarations. Replacements and macros become available as they are collected. The compiler queues `#property` and `#command` text, expands it after collection, and registers properties before commands within each include. All global includes finish collection before this registration pass.
-
-Macro nesting is limited to 128. Text expansion stops after more than 10,000 consecutive scanning steps without reaching a new minimum remaining length. The same guard counts declarations during `#expand` processing.
-
-#### Property and command signatures
-
-- `#property` defaults to `int` and rejects `void`. Only `intlist` and `strlist` take a bracketed size. The size is an unsigned decimal spelling.
-- Only profile `11` accepts a global `#property` with an empty declaration body. The compiler records a single U+0000 character as the name of an `int` property. The decompiler emits an empty `#property` for that record.
-- `#command` defaults to return form `int`. Write only forms in its parameter list. Omit the parentheses for zero parameters.
-- An `int` default uses signed decimal notation, with an optional `+` or `-` directly before the digits. A `str` default uses a double-quoted literal. Starting with the first default, all parameters must have defaults. The compiler fills omitted `int` arguments. Pass `str` arguments explicitly even when the declaration supplies a default.
-
-### Scene grammar
+### 7.4 Scene Grammar
 
 ```text
-scene         ::= { statement }
-statement     ::= label-target | command-def | property-def | jump | return-stmt
-                | if-stmt | for-stmt | while-stmt | "continue" | "break"
-                | switch-stmt | element-expr [assign-op expr]
-                | "【" string-token "】" | string-token
+scene          ::= { statement }
+statement      ::= label-target | command-def | property-def | jump | return-stmt
+                 | if-stmt | for-stmt | while-stmt | "continue" | "break"
+                 | switch-stmt | element-expr [assign-op expr]
+                 | "【" string-token "】" | string-token
 
-command-def   ::= "command" identifier [ "(" [property-def {"," property-def}] ")" ]
-                  [":" form] block
-property-def  ::= "property" identifier [":" form]
-form          ::= form-name ["[" expr "]"]
-block         ::= "{" { statement } "}"
-jump          ::= "goto" label-target | ("gosub" | "gosubstr") [args] label-target
-label-target  ::= label | z-label
-return-stmt   ::= "return" ["(" expr ")"]
+command-def    ::= "command" identifier [ "(" [property-def {"," property-def}] ")" ] [":" form] block
+property-def   ::= "property" identifier [":" form]
+form           ::= form-name ["[" expr "]"]
+block          ::= "{" { statement } "}"
+jump           ::= "goto" label-target | ("gosub" | "gosubstr") [args] label-target
+label-target   ::= label | z-label
+return-stmt    ::= "return" ["(" expr ")"]
 
-if-stmt       ::= "if" "(" expr ")" block {"elseif" "(" expr ")" block} ["else" block]
-for-stmt      ::= "for" "(" {statement} "," expr "," {statement} ")" block
-while-stmt    ::= "while" "(" expr ")" block
-switch-stmt   ::= "switch" "(" expr ")" "{" {case-clause} [default-clause] "}"
-case-clause   ::= "case" "(" expr ")" {statement}
+if-stmt        ::= "if" "(" expr ")" block {"elseif" "(" expr ")" block} ["else" block]
+for-stmt       ::= "for" "(" {statement} "," expr "," {statement} ")" block
+while-stmt     ::= "while" "(" expr ")" block
+switch-stmt    ::= "switch" "(" expr ")" "{" {case-clause | default-clause} "}"
+case-clause    ::= "case" "(" expr ")" {statement}
 default-clause ::= "default" {statement}
 
-expr          ::= unary {binary-op unary}
-unary         ::= {"+" | "-" | "~"} primary
-primary       ::= "(" expr ")" | "[" expr {"," expr} "]" | jump
-                | integer | character-literal | string-token | label | element-expr
-element-expr  ::= element {"." element | "[" expr "]"}
-element       ::= identifier [args]
-args          ::= "(" [arg {"," arg}] ")"
-arg           ::= [identifier "="] expr
+expr           ::= unary {binary-op unary}
+unary          ::= {"+" | "-" | "~"} primary
+primary        ::= "(" expr ")" | "[" expr {"," expr} "]" | jump
+                 | integer | character-literal | string-token | label | element-expr
+element-expr   ::= element {"." element | "[" expr "]"}
+element        ::= identifier [args]
+args           ::= "(" [arg {"," arg}] ")"
+arg            ::= [identifier "="] expr
 ```
 
-Binary operators associate from left to right at each level. Precedence increases down the table.
+#### Operator Precedence and List Literals
 
-| Level | Operators |
-| --- | --- |
-| 1 | `\|\|` |
-| 2 | `&&` |
-| 3 | `\|` |
-| 4 | `^` |
-| 5 | `&` |
-| 6 | `==`, `!=` |
-| 7 | `>`, `>=`, `<`, `<=` |
-| 8 | `<<`, `>>`, `>>>` |
-| 9 | `+`, `-` |
-| 10 | `*`, `/`, `%` |
+All binary operators are **left-associative** with precedence increasing downward; unary prefix operators (`+`, `-`, `~`) bind tighter than all binary operators. Profile `7` groups `&&` and `||` at level `1`. **Both operands of `&&` and `||` are always evaluated (no short-circuiting)**. Non-empty list literals `[expr, ...]` have form `list`; parenthesizing a list argument preserves its form and element length metadata (e.g., `wipe(option=([1,2]))`).
 
-Prefix operators bind more tightly than any binary operator. Profile `7` groups `&&` and `||` at level 1. Both logical operands are evaluated. A list literal has form `list` and contains at least one expression. Parentheses preserve the form and length of a list argument, as in `wipe(option=([1,2]))`.
+| Precedence | Operators |
+| :---: | :--- |
+| `1` | `\|\|` |
+| `2` | `&&` (merged into level `1` in Profile `7`) |
+| `3` | `\|` |
+| `4` | `^` |
+| `5` | `&` |
+| `6` | `==`, `!=` |
+| `7` | `>`, `>=`, `<`, `<=` |
+| `8` | `<<`, `>>`, `>>>` |
+| `9` | `+`, `-` |
+| `10` | `*`, `/`, `%` |
 
-Assignments use these operators:
+Assignment operators (`=` and 11 compound assignments):
 
 ```text
 =  +=  -=  *=  /=  %=  &=  |=  ^=  <<=  >>=  >>>=
 ```
 
-### Forms and name resolution
+### 7.5 Form System, Name Resolution, and Semantic Rules
 
-Unqualified element names are looked up in call, scene, then global scope. The call scope contains parameters and local `property` declarations. The scene scope contains scene-local include declarations and scene commands. The global scope contains global include declarations and the profile's built-ins. A member is looked up on the preceding segment's form. Indexing requires an indexed member and an `int` or `intref` expression.
+- **Scope chain**: Unqualified identifiers resolve from inner to outer in **`call` (parameters and call-local `property`) → `scene` (scene-local includes and scene `command`s) → `global` (global `.inc` declarations and built-in members)**; `.` resolves members on the preceding form; `[expr]` resolves the `array` member using an `int` or `intref` index.
+- **Implicit bare string identifiers and label literals**: An unresolvable single argumentless identifier containing neither `@` nor `$` in an expression folds to an ASCII-lowercased string literal (`str`). A standalone ordinary label in an expression has form `label` (pushed at bytecode level as an `int` label ID).
+- **Reference promotion and statement constraint**: Chains ending in `int`, `str`, `intlist`, or `strlist` properties acquire reference forms `intref`, `strref`, `intlistref`, `strlistref` (auto-dereferenced via `CD_PROPERTY` when a value is needed). Standalone non-assignment element statements must end in a command.
 
-An unresolved single name used as an expression becomes a string after ASCII case folding. The name must contain neither `@` nor `$` and take zero arguments. A standalone ordinary label in an expression has form `label`. Z-label tokens are jump targets and definitions.
+#### Operator Type Checking and Assignment Semantics
 
-An element chain ending in a property of form `int`, `str`, `intlist`, or `strlist` has the corresponding reference form `intref`, `strref`, `intlistref`, or `strlistref`. A chain used as a statement without an assignment must end in a command.
+| Left Operand | Right Operand | Allowed Operators and Result Form |
+| :--- | :--- | :--- |
+| (Unary prefix) `int` or `intref` | — | `+`, `-`, `~` → `int` |
+| `int` / `intref` | `int` / `intref` | All 19 binary operators above → `int` |
+| `str` / `strref` | `str` / `strref` | `+` → `str`; `==`, `!=`, `>`, `>=`, `<`, `<=` → `int` |
+| `str` / `strref` | `int` / `intref` | `*` → `str` |
 
-#### Operators and assignment
+- **Assignment rules**: The LHS must be assignable (not a plain value or `void`). Plain `=` into `intref` or `strref` accepts the matching value or reference form; other assignable forms require an exact form match between both sides. Compound assignments evaluate the corresponding binary operator and store the result back into the LHS (e.g., `s[0] *= 3` repeats `s[0]` three times in place). (See [Section 6](#6-intentional-differences-from-official-tools-and-compatibility) for `s[0] * 3` bytecode differences vs. the official compiler.)
 
-| Operands | Operators and result |
-| --- | --- |
-| One `int` or `intref` | Prefix `+`, `-`, `~` yield `int`. |
-| Two `int`/`intref` operands | All binary operators in the precedence table yield `int`. |
-| Two `str`/`strref` operands | `+` yields `str`. `==`, `!=`, `>`, `>=`, `<`, and `<=` yield `int`. |
-| `str`/`strref` followed by `int`/`intref` | `*` yields `str`. |
+#### Declaration and Command Call Semantics
 
-Plain assignment to `intref` or `strref` accepts the corresponding value or reference. Other assignable forms must match exactly. Compound assignment applies the binary operator and assigns the result. For example, `s[0] *= 3` repeats a string in place.
+- Scene `property` and `command` return forms default to `int`. Only Profiles `6`–`8` allow call-local `property` outside `command` bodies; upon finishing any `command` body (including nested command definitions), the compiler exits command context and clears `call` scope.
+- Bracketed `[expr]` sizes in properties/parameters must have form `int`; omitting size on `intlist` / `strlist` pushes `0`. Command return types ignore bracketed dimensions and use the form name only.
+- Command definitions fall into 3 cases: a global `.inc` `#command` must have **exactly 1 definition** in the directory (even if uncalled) with identical return form, arity, and parameter forms; a scene-local `#inc_start`..`#inc_end` `#command` requires a matching definition within **that scene**; a bare `command` definition with no prior header declaration registers itself directly under `scene` scope.
+- Calls match overload signatures across positional and named arguments (positional arguments are ordered before all named arguments while preserving order within each group): plain value parameters (`int` / `str`) and `__args` accept scalar references (`intref` / `strref`, auto-dereferenced); explicit reference parameters and `__argsref` require lvalue references (`__argsref` records scalar argument forms as reference forms in semantic metadata, whereas bytecode emission rejects literals, operator expressions, jumps, and lists wherever a reference is needed); Profile `8` preserves `intref` for `wipe(key_skip=...)` and `mask_wipe(key_skip=...)`.
+- Callers observe the command's declared return form; `return(expr)` checks expression validity without enforcing a match against the declared command return form.
 
-For bytecode comparisons with the reference Siglus compiler, `s[0] *= 3` records both operand forms correctly in both compilers. The reference compiler writes the left form twice for binary expressions such as `s[0] * 3`.
+#### Control Flow, Selection Command Restrictions, and Dialogue Markers
 
-#### Declaration and call rules
+- Conditions in `if`, `elseif`, `for`, and `while` must be `int` or `intref`; `for` clauses are separated by commas `,` (not semicolons). `switch` allows at most one `default` arm (in any position); a `switch` with `case` arms requires an integer or string condition and matching integer/string `case` values; the condition evaluates once at runtime, testing all `case` arms in order and jumping out after the first matched arm or optional `default` fallback (**no fallthrough**). `break` and `continue` are valid only inside loops.
+- Jump expressions have forms `goto` → `void`, `gosub` → `int`, `gosubstr` → `str`. Pass individual scalar integer/string arguments to `gosub` / `gosubstr` when output must remain compatible with disassembly and decompilation.
+- In all profiles except `4` and `7`, the active profile's selection commands (`sel`, `sel_cancel`, `selmsg`, `selmsg_cancel`, `sel_image`) are **forbidden** inside loop/branch conditions, `case` values, command arguments, standalone `gosub`/`gosubstr` statement arguments, and array indices `[expr]`.
+- Standalone `string-token` statements emit a message block and text output (`CD_TEXT`), allocating a 0-based read flag with the current line number; `【 string-token 】` emits a message block and speaker name (`CD_NAME`, deduplicated into `namae_list`); certain built-in commands also trigger message-block insertion or read-flag allocation per the active profile in [Section 4](#4-engine-constant-profiles---const-profile) (see `const.py`).
+- Syntax nesting depth exceeding `64` or expression-tree height exceeding `128` produces a warning from the compiler and LSP and continues compilation.
 
-- Scene `property` and `command` return forms default to `int`. Profiles `6`–`8` allow call-local properties outside commands. Other profiles require a command body. Finishing a command definition clears the call scope and exits command context, including after a nested definition.
-- A bracketed expression in a property or parameter form must have form `int`. For `intlist` and `strlist`, the expression supplies the runtime length, with zero used when omitted. The form name alone determines a command's return form.
-- A global `.inc #command` needs exactly one definition in the directory, even if unused. The definition must match the return form, parameter count, and positional forms. A scene-local `#command` needs a definition in that scene and supplies the call signature there.
-- Arguments match the selected command signature. A value parameter of form `int` or `str` can take its scalar reference form. Pass references to reference parameters. Named arguments require recognized names and matching forms. The compiler places positional arguments before named arguments, preserving order within each group. Profile `8` preserves integer references for `wipe(key_skip=...)` and `mask_wipe(key_skip=...)`.
-- The declared return form determines the form at call sites. The compiler checks the expression in `return(expr)` without matching it against the declared return form.
+### 7.6 Complete Example
 
-#### Control flow and dialogue
-
-- `if`, `elseif`, `for`, and `while` conditions use `int` or `intref`. A `switch` with cases compares integer values to integer values, or strings to strings. The runtime evaluates the condition once and executes the first matching case or the optional `default`. Each branch exits the switch. `break` and `continue` target loops.
-- `goto`, `gosub`, and `gosubstr` have forms `void`, `int`, and `str` in expressions. Pass individual integers or strings to `gosub` and `gosubstr` when the result needs to be disassembled or decompiled.
-- The compiler rejects selection commands from the active profile in conditions, `case` expressions, command arguments, standalone subroutine-call arguments, and index expressions. See the [profile table](#const-profiles) for the selection command family.
-- A bare string statement displays text and allocates a read flag. `【 string-token 】` displays a speaker name. Certain built-in calls also allocate flags according to the selected profile.
-- The compiler and LSP warn when syntax nesting exceeds 64 levels or expression-tree height exceeds 128. Macro expansion has separate hard limits.
-
-### Example
-
-`names.inc` declares a command and its integer default.
+`names.inc` declares a global text replacement (`#define`) and a command with an integer default:
 
 ```text
 #define title "ABC"
 #command repeat_name(int(3)) : void
 ```
 
-`main.ss` calls the command and defines it.
+`main.ss` calls and defines the command from `#z0`:
 
 ```text
 #z0
@@ -1196,3 +1106,50 @@ command repeat_name(property count : int) : void {
     set_namae(s[0])
 }
 ```
+
+---
+
+## 8. Common Workflows
+
+### 1. Full Script Localization (Embedded or Decompiled Sources)
+
+```bash
+# 1) Extract Scene.pck into work/output_YYYYMMDD_HHMMSS_nnnnnnnnn
+#    (If OS sources are absent, add --decompile with the matching --const-profile; sources appear under decompiled/)
+siglus-ssu -x Scene.pck work --angou SiglusEngine.exe
+
+# 2) Restore Gameexe.ini if embedded sources were absent
+siglus-ssu -x --gei Gameexe.dat work/output_20260101_120000_000000000 --angou SiglusEngine.exe
+
+# 3) Run full check and global command link verification after editing .ss / .inc / Gameexe.ini
+siglus-ssu -c --check --charset utf-8 work/output_20260101_120000_000000000
+
+# 4) Build SceneZH.pck and Gameexe.dat (rename Gameexe.dat -> GameexeZH.dat when using cjk-path)
+siglus-ssu -c --charset utf-8 work/output_20260101_120000_000000000 out/SceneZH.pck
+
+# 5) Apply reversible CJK charset and path-redirect patch to SiglusEngine.exe
+siglus-ssu -p --lang cjk-path SiglusEngine.exe
+```
+
+### 2. Lightweight Textmap Replacement (Without Recompiling `.ss`)
+
+```bash
+# 1) Extract plain .dat scenes (plus sibling .inc and key files)
+siglus-ssu -x Scene.pck work --angou SiglusEngine.exe
+
+# 2) Recursively export .dat.csv for all scenes
+siglus-ssu -m work/output_20260101_120000_000000000
+
+# 3) Fill replacement column in .dat.csv and atomically apply back to .dat
+siglus-ssu -m --apply work/output_20260101_120000_000000000
+
+# 4) Repack into Scene.pck with --dat-repack (keep sibling .inc and key files)
+siglus-ssu -c --dat-repack work/output_20260101_120000_000000000 out/Scene.pck
+```
+
+---
+
+## 9. License
+
+- **Source code**: Dual-licensed under your choice of **Unlicense** or **BSD Zero Clause License (`0BSD`)**.
+- **Built-in fixed Unicode tables** (derived from Unicode Character Database 18.0.0): Licensed under the **Unicode License (`Unicode-3.0`)**.
