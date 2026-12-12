@@ -366,7 +366,7 @@ pub fn pack(src: &[u8], suppress_empty_tail_group: bool) -> Result<Vec<u8>, Stri
     Ok(pack_buf)
 }
 
-pub fn unpack(src: &[u8]) -> Result<Vec<u8>, String> {
+pub fn unpack(src: &[u8], require_complete: bool) -> Result<Vec<u8>, String> {
     if src.is_empty() {
         return Ok(Vec::new());
     }
@@ -389,7 +389,7 @@ pub fn unpack(src: &[u8]) -> Result<Vec<u8>, String> {
         let mut fl = src[si];
         si += 1;
 
-        for _ in 0..8 {
+        for bit in 0..8 {
             if out.len() >= org {
                 break;
             }
@@ -415,6 +415,9 @@ pub fn unpack(src: &[u8]) -> Result<Vec<u8>, String> {
                     return Err("lzss back".to_string());
                 }
                 let start = out.len() - off;
+                if require_complete && ln > org - out.len() {
+                    return Err("lzss match exceeds output size".into());
+                }
                 let count = ln.min(org - out.len());
                 let mut copied = off.min(count);
                 out.extend_from_within(start..start + copied);
@@ -425,6 +428,12 @@ pub fn unpack(src: &[u8]) -> Result<Vec<u8>, String> {
                 }
             }
             fl >>= 1;
+            if require_complete
+                && out.len() == org
+                && (fl != 0 || (si != src.len() && !(bit == 7 && src[si..] == [0])))
+            {
+                return Err("lzss trailing data".into());
+            }
         }
     }
 

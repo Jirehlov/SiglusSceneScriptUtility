@@ -32,9 +32,9 @@ fn lzss_pack(
     Ok(PyBytes::new(py, &result).into())
 }
 
-#[pyfunction]
-fn lzss_unpack(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyBytes>> {
-    let result = lzss::unpack(data).map_err(PyValueError::new_err)?;
+#[pyfunction(signature = (data, require_complete=false))]
+fn lzss_unpack(py: Python<'_>, data: &[u8], require_complete: bool) -> PyResult<Py<PyBytes>> {
+    let result = lzss::unpack(data, require_complete).map_err(PyValueError::new_err)?;
     Ok(PyBytes::new(py, &result).into())
 }
 

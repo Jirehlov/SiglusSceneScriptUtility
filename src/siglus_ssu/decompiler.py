@@ -217,7 +217,7 @@ def _label_spans(text, *, references=True):
     if "#l" not in text:
         return ()
     if references:
-        if "goto" not in text and "gosub" not in text:
+        if "goto" not in text and "gosub" not in text and "return" not in text:
             return ()
         match = _GOTO_LABEL_REF_RE.fullmatch(text)
         if match:
@@ -245,28 +245,33 @@ def _label_spans(text, *, references=True):
     after_arguments = False
     for idx, atom in enumerate(atoms):
         token = atom["type"]
+        prev, previous = previous, token
+        follows_arguments, after_arguments = after_arguments, False
         if token == open_paren:
-            parentheses.append(previous in gosubs)
-        elif (
-            token == label_token
-            and (after_arguments or previous in jumps) == references
-        ):
-            span = spans[idx]
-            label = span["text"]
-            suffix = label[2:]
-            if label.startswith("#l") and suffix.isascii() and suffix.isdigit():
-                start = line_starts[int(span["line"]) - 1]
-                matches.append(
-                    (
-                        start + int(span["start_char"]),
-                        start + int(span["end_char"]),
-                        label,
-                    )
-                )
-        after_arguments = (
-            token == close_paren and bool(parentheses) and parentheses.pop()
+            parentheses.append(prev in gosubs)
+        elif token == close_paren and parentheses:
+            after_arguments = parentheses.pop()
+        if token != label_token:
+            continue
+        returned = (
+            prev == open_paren
+            and idx >= 2
+            and atoms[idx - 2]["type"] == codes["RETURN"]
         )
-        previous = token
+        if (follows_arguments or prev in jumps or returned) != references:
+            continue
+        span = spans[idx]
+        label = span["text"]
+        suffix = label[2:]
+        if label.startswith("#l") and suffix.isascii() and suffix.isdigit():
+            start = line_starts[int(span["line"]) - 1]
+            matches.append(
+                (
+                    start + int(span["start_char"]),
+                    start + int(span["end_char"]),
+                    label,
+                )
+            )
     return tuple(matches)
 
 
@@ -274,7 +279,7 @@ def _line_label_refs(lines):
     refs = set()
     for line in lines or []:
         text = _line_text(line)
-        if "#l" in text and ("goto" in text or "gosub" in text):
+        if "#l" in text:
             refs.update(ref for _, _, ref in _label_spans(text))
     return refs
 
@@ -830,9 +835,6 @@ class _Decompiler:
         unused_strings.subtract({"dummy": 1})
         self.preserve_string_pool = any(count > 0 for count in unused_strings.values())
         self.string_pool_carrier = False
-        self._for_init_block_cache = {}
-        self._for_init_block_prefix = None
-        self._simple_line_cache = {}
         self.local_command_name_by_id = {
             info["cmd_id"]: info["name"]
             for info in self.local_command_by_ofs.values()
@@ -857,10 +859,9 @@ class _Decompiler:
                 self.next_different_line_offsets[idx] = next_line_offset
                 next_nl = idx
             self.next_nl_index[idx] = next_nl
-        self.next_goto_index = self._build_next_op_index("CD_GOTO")
         self.next_goto_false_index = self._build_next_op_index("CD_GOTO_FALSE")
         self.next_goto_true_index = self._build_next_op_index("CD_GOTO_TRUE")
-        self.for_candidate_by_goto_index = self._build_for_candidate_index()
+        self.for_loops = self._index_for_loops()
         self.label_list = self.bundle["label_list"]
         self.z_label_list = self.bundle["z_label_list"]
         self.active_z_label_count = self._active_z_label_count()
@@ -878,9 +879,9 @@ class _Decompiler:
                     self.conditional_target_ref_counts.get(target, 0) + 1
                 )
         self.scene_inc_lines = self._build_scene_inc_lines()
-        self.suppressed_label_offsets = {}
-        self.placed_z_label_offsets = {}
-        self.for_header_offsets = {}
+        self.suppressed_label_offsets = set()
+        self.placed_z_label_offsets = set()
+        self.for_header_offsets = set()
 
     def _prepare_command_analysis(self):
         cached = self.hints.get("scene_analysis", {}).get(self.bundle["dat_path"])
@@ -909,23 +910,44 @@ class _Decompiler:
             out[idx] = next_idx
         return out
 
-    def _build_for_candidate_index(self):
-        out = {}
-        for g_idx, op in enumerate(self.event_ops):
+    def _index_for_loops(self):
+        loops = {}
+        initializers = []
+        for idx, op in enumerate(self.event_ops):
+            if op == "CD_NL":
+                first = self._skip_sel_start(idx + 1, 1 << 30)
+                if (
+                    self.event_ops[first] == "CD_NL"
+                    and not self.events[first]["labels"]
+                ):
+                    initializers.append(idx)
+                continue
             if op != "CD_GOTO":
                 continue
-            cond_ofs = self.event_targets[g_idx]
-            cond_idx = self.offset_to_index[cond_ofs]
-            loop_ofs = self.event_offsets[g_idx + 1]
-            if not (self.event_offsets[g_idx] < loop_ofs <= cond_ofs):
+            condition = self.event_targets[idx]
+            update = self.event_offsets[idx + 1]
+            if condition < update:
                 continue
-            gf_idx = self._scan_stmt_until(
-                cond_idx, 1 << 30, self.next_goto_false_index
+            guard = self._scan_stmt_until(
+                self.offset_to_index[condition], 1 << 30, self.next_goto_false_index
             )
-            if gf_idx is None:
+            label = self.events[idx]["label_id"]
+            if guard is None or self.events[guard]["label_id"] != label + 2:
                 continue
-            out[g_idx] = (gf_idx, loop_ofs, cond_ofs)
-        return out
+            end = self.offset_to_index[self.event_targets[guard]]
+            if end <= guard or self._tail_goto(end, update) is None:
+                continue
+            if self.events[end - 1]["label_id"] != label + 1:
+                continue
+            start = idx - 1
+            if self.event_ops[start] == "CD_SEL_BLOCK_START":
+                start -= 1
+            if self.event_ops[start] != "CD_NL" or self.events[idx]["labels"]:
+                if not initializers:
+                    continue
+                start = initializers.pop()
+            loops[start] = (idx, guard)
+        return loops
 
     def _annotate_event_fields(self):
         fm_global = C.resolve_form_code(C.FM_GLOBAL)
@@ -1124,15 +1146,6 @@ class _Decompiler:
         out = dict(ctx or {})
         out.update(kw)
         return out
-
-    def _simple_ctx_sig(self, ctx):
-        if ctx is None:
-            return False, None, None
-        return (
-            bool(ctx.get("allow_compound_assign")),
-            ctx.get("break_ofs"),
-            ctx.get("continue_ofs"),
-        )
 
     def _expr(self, expr, ctx):
         src = _expr_to_source(expr)
@@ -2388,152 +2401,11 @@ class _Decompiler:
                     parts.append(part)
         return "\t".join(parts)
 
-    def _render_simple_line_range(self, stmt_idx, next_idx, ctx):
-        key = (stmt_idx, next_idx, self._simple_ctx_sig(ctx))
-        cached = self._simple_line_cache.get(key)
-        if cached is not None:
-            return cached
-        stmt_idx, next_idx = self._trim_sel_bounds(stmt_idx, next_idx)
-        ops = self.events[stmt_idx:next_idx]
-        value = (bool(ops), self._render_simple_line(ops, ctx) if ops else "")
-        self._simple_line_cache[key] = value
-        return value
-
-    def _render_simple(self, start_idx, end_ofs, ctx, *, inline):
-        has_nl = self.event_ops[start_idx] == "CD_NL"
-        stmt_idx = start_idx + int(has_nl)
-        next_idx = self._next_stmt_idx(stmt_idx, end_ofs)
-        has_ops, line = self._render_simple_line_range(stmt_idx, next_idx, ctx)
-        if inline:
-            labels = self._event_labels(self.events[start_idx])
-            if (
-                labels
-                and self.event_offsets[start_idx] in self.suppressed_label_offsets
-            ):
-                labels = [label for label in labels if label.startswith("Z")]
-            if labels and (
-                not has_nl
-                or start_idx == 0
-                or self.event_ops[start_idx - 1] != "CD_NL"
-                or self.event_lines[start_idx - 1] != self.event_lines[start_idx]
-                or any(label.startswith("Z") for label in labels)
-            ):
-                return None, start_idx
-            if (
-                has_ops
-                and any(x in line for x in ("\n", "{", "}"))
-                and line not in ("continue", "break")
-            ):
-                return None, start_idx
-            if labels:
-                line = _join_inline_sentences([*self._label_lines(labels), line])
-            return line, next_idx
-        out = [line] if line else []
-        return (self._with_event(start_idx, out) if has_nl else out), next_idx
-
-    @iterative_method
-    def _parse_inline_block(self, start_idx, end_ofs, ctx):
-        out = []
-        idx = start_idx
-        while idx < len(self.events):
-            if self.event_offsets[idx] >= end_ofs:
-                break
-            line, idx2 = yield (self._parse_statement_inline, idx, end_ofs, ctx)
-            if line is None or idx2 <= idx:
-                return None
-            if line:
-                out.append(line)
-            idx = idx2
-        return out
-
-    @iterative_method
-    def _parse_statement_inline(self, start_idx, end_ofs, ctx):
-        line, idx2 = self._render_simple(start_idx, end_ofs, ctx, inline=True)
-        if line is not None and idx2 > start_idx:
-            return line, idx2
-        if self.event_ops[start_idx] != "CD_NL":
-            return None, start_idx
-        stmt_lines, idx2 = yield (self._parse_statement, start_idx, end_ofs, ctx)
-        if idx2 <= start_idx:
-            return None, start_idx
-        texts = []
-        targets = []
-        for one in stmt_lines or []:
-            text = str(_line_text(one) or "").strip(C.UNICODE_WHITESPACE)
-            if not text:
-                continue
-            if _LINE_LABEL_RE.match(text):
-                return None, start_idx
-            texts.append(text)
-            target = _line_target(one)
-            if target is not None:
-                targets.append(target)
-        if len(texts) != 1:
-            if (
-                texts
-                and texts[0].endswith("{")
-                and texts[-1] == "}"
-                and texts[0].startswith(("if(", "elseif(", "else{", "while(", "for("))
-                and targets
-                and len(set(targets)) == 1
-            ):
-                return texts[0] + _join_inline_sentences(texts[1:-1]) + "}", idx2
-            return None, start_idx
-        return texts[0], idx2
-
-    def _split_inline_region_by_line(self, start_idx, end_ofs, ctx, *, inline_line):
-        prefix_lines = []
-        inline_lines = []
-        inline_start_idx = None
-        idx = start_idx
-        stop_idx = self._end_index_for_ofs(end_ofs)
-        while idx < stop_idx:
-            inline_ok = self.event_lines[idx] == inline_line
-            if inline_ok:
-                line, idx2 = self._render_simple(idx, end_ofs, ctx, inline=True)
-                if line is not None and idx2 > idx:
-                    if line:
-                        inline_lines.append(line)
-                        if inline_start_idx is None:
-                            inline_start_idx = idx
-                    idx = idx2
-                    continue
-            stmt_lines, idx2 = self._render_simple(idx, end_ofs, ctx, inline=False)
-            if self.event_ops[idx] != "CD_NL":
-                stmt_lines = self._with_event(idx, stmt_lines)
-            if idx2 <= idx:
-                return None, None, None
-            prefix_lines.extend(stmt_lines)
-            idx = idx2
-        return prefix_lines, inline_lines, inline_start_idx
-
-    def _range_blocks_for_init(self, start_idx, end_ofs):
-        cache_key = (start_idx, end_ofs)
-        cached = self._for_init_block_cache.get(cache_key)
-        if cached is not None:
-            return cached
-        if self._for_init_block_prefix is None:
-            prefix = [0]
-            count = 0
-            wanted = {
-                "CD_DEC_PROP",
-                "CD_GOTO",
-                "CD_GOTO_FALSE",
-                "CD_GOTO_TRUE",
-                "CD_RETURN",
-                "CD_TEXT",
-                "CD_NAME",
-            }
-            for op in self.event_ops:
-                if op in wanted:
-                    count += 1
-                prefix.append(count)
-            self._for_init_block_prefix = prefix
-        prefix = self._for_init_block_prefix
-        stop_idx = self._end_index_for_ofs(end_ofs)
-        found = prefix[stop_idx] != prefix[start_idx]
-        self._for_init_block_cache[cache_key] = found
-        return found
+    def _render_simple(self, start_idx, end_ofs, ctx):
+        next_idx = self._next_stmt_idx(start_idx + 1, end_ofs)
+        start, stop = self._trim_sel_bounds(start_idx + 1, next_idx)
+        line = self._render_simple_line(self.events[start:stop], ctx)
+        return self._with_event(start_idx, [line] if line else []), next_idx
 
     def _scan_stmt_until(self, start_idx, end_ofs, next_indexes):
         stop_idx = self._end_index_for_ofs(end_ofs)
@@ -2576,7 +2448,7 @@ class _Decompiler:
     def _add_suppressed_offsets(self, *offsets):
         for offset in offsets:
             if offset is not None:
-                self.suppressed_label_offsets[offset] = None
+                self.suppressed_label_offsets.add(offset)
 
     def _tail_goto(self, idx, target_ofs=None):
         tail = self.events[idx - 1]
@@ -2665,16 +2537,11 @@ class _Decompiler:
 
     @iterative_method
     def _parse_statement(self, start_idx, end_ofs, ctx):
+        if start_idx in self.for_loops:
+            return (yield (self._parse_for, start_idx, end_ofs, ctx))
         if self._next_stmt_idx(start_idx + 1, end_ofs) == start_idx + 1:
-            if self.event_lines[start_idx] == self.event_lines[start_idx + 1]:
-                res = yield (self._match_for, start_idx, end_ofs, ctx)
-                if res is not None:
-                    return res
-            return self._render_simple(start_idx, end_ofs, ctx, inline=False)
+            return self._render_simple(start_idx, end_ofs, ctx)
         res = yield (self._match_command_def, start_idx, end_ofs, ctx)
-        if res is not None:
-            return res
-        res = yield (self._match_for, start_idx, end_ofs, ctx)
         if res is not None:
             return res
         res = yield (self._match_while, start_idx, end_ofs, ctx)
@@ -2686,7 +2553,7 @@ class _Decompiler:
         res = yield (self._match_if, start_idx, end_ofs, ctx)
         if res is not None:
             return res
-        return self._render_simple(start_idx, end_ofs, ctx, inline=False)
+        return self._render_simple(start_idx, end_ofs, ctx)
 
     @iterative_method
     def _match_command_def(self, start_idx, end_ofs, ctx):
@@ -2821,7 +2688,7 @@ class _Decompiler:
                     self._with_labels(z_labels, [], self.event_lines[end_idx - 1])
                 )
                 clauses[-1]["inline"] = None
-                self.placed_z_label_offsets[int(end_target)] = None
+                self.placed_z_label_offsets.add(end_target)
         out = []
         inline_clause_lines = {
             int(clause.get("source_line"))
@@ -2925,132 +2792,65 @@ class _Decompiler:
         return self._with_event(start_idx, out), tramp_idx
 
     @iterative_method
-    def _match_for(self, start_idx, end_ofs, ctx):
-        j = self._skip_sel_start(start_idx + 1, end_ofs)
-        stop_idx = self._end_index_for_ofs(end_ofs)
-        g_idx = self.next_goto_index[j]
-        if g_idx >= stop_idx:
-            return None
-        candidate = self.for_candidate_by_goto_index.get(g_idx)
-        if candidate is None:
-            return None
-        gf_idx, loop_ofs, cond_ofs = candidate
-        if gf_idx >= stop_idx:
-            return None
-        ofs = self.event_offsets[g_idx]
-        out_ofs = self.event_targets[gf_idx]
-        if j != g_idx and self._range_blocks_for_init(j, ofs):
-            return None
-        offsets = (
-            self.suppressed_label_offsets,
-            self.placed_z_label_offsets,
-            self.for_header_offsets,
-        )
-        counts = tuple(map(len, offsets))
-        carrier = self.string_pool_carrier
-        accepted = False
-        try:
-            parsed = yield (
-                self._parse_guarded_block,
-                gf_idx,
-                out_ofs,
-                loop_ofs,
-                ctx,
-                self.event_lines[start_idx],
-            )
-            if parsed is None:
-                return None
-            out_idx, body_lines, inline_body = parsed
-            header_line = self.event_lines[g_idx]
-            head_event_idx = g_idx
-            prefix_init_lines = []
-            inline_prefix_init_lines = []
-            if j == g_idx:
-                init_lines = []
-            else:
-                header_idx = None
-                nl_idx = self.next_nl_index[start_idx]
-                while nl_idx + 1 < g_idx:
-                    if (
-                        self.event_ops[nl_idx + 1] == "CD_NL"
-                        and self.event_lines[nl_idx] == header_line
-                        and self.event_lines[nl_idx + 1] == header_line
-                        and (
-                            nl_idx == start_idx
-                            or self.event_ops[nl_idx - 1] != "CD_NL"
-                            or self.event_lines[nl_idx - 1] != header_line
+    def _parse_for(self, start_idx, end_ofs, ctx):
+        jump, guard = self.for_loops[start_idx]
+        loop_ofs = self.event_offsets[jump + 1]
+        cond_ofs = self.event_targets[jump]
+        out_ofs = self.event_targets[guard]
+        if out_ofs > end_ofs:
+            raise ValueError("for loop crosses block boundary")
+        loop_ctx = self._merge_ctx(ctx, continue_ofs=loop_ofs, break_ofs=out_ofs)
+        self._add_suppressed_offsets(loop_ofs, cond_ofs, out_ofs)
+        self.for_header_offsets.add(self.event_offsets[start_idx])
+        first = self._skip_sel_start(start_idx + 1, end_ofs)
+        init = yield (self._parse_block, first, self.event_offsets[jump], loop_ctx)
+        update = yield (self._parse_block, jump + 1, cond_ofs, loop_ctx)
+        target = self.event_lines[start_idx]
+        header = []
+        head = ""
+        condition = self._cond_expr(self.event_conds[guard], ctx)
+        for prefix, lines in (("for(", init), (f", {condition}, ", update)):
+            head += prefix
+            parts = []
+            for line in lines:
+                text = _line_text(line).strip(C.UNICODE_WHITESPACE)
+                match = _LINE_LABEL_RE.match(text)
+                if (
+                    match
+                    and match.group(2).startswith("#l")
+                    and self._label_offset(match.group(2))
+                    in self.suppressed_label_offsets
+                ):
+                    text = match.group(3) or ""
+                if not text:
+                    continue
+                line_no = _line_target(line)
+                if line_no is not None and line_no != target:
+                    header.append(
+                        _line_item(
+                            (head + _join_inline_sentences(parts)).rstrip(" "), target
                         )
-                    ):
-                        header_idx = nl_idx
-                    nl_idx = self.next_nl_index[nl_idx + 1]
-                if header_idx is not None:
-                    prefix_split = self._split_inline_region_by_line(
-                        j, self.event_offsets[header_idx], ctx, inline_line=header_line
                     )
-                    if prefix_split[0] is None:
-                        return None
-                    prefix_init_lines, inline_prefix_init_lines, _ = prefix_split
-                    init_split = self._split_inline_region_by_line(
-                        header_idx + 1, ofs, ctx, inline_line=header_line
-                    )
-                    head_event_idx = header_idx
-                else:
-                    init_split = self._split_inline_region_by_line(
-                        j, ofs, ctx, inline_line=header_line
-                    )
-                if init_split[0] is None:
-                    return None
-                prefix_init_lines.extend(init_split[0])
-                init_lines = init_split[1]
-                if header_idx is None:
-                    if len(init_lines) > 1:
-                        inline_prefix_init_lines = list(init_lines[:-1])
-                        init_lines = init_lines[-1:]
-                    if init_split[2] is not None:
-                        head_event_idx = init_split[2]
-            loop_idx = g_idx + 1
-            if self.event_offsets[loop_idx] >= cond_ofs:
-                loop_lines = []
-            else:
-                self._add_suppressed_offsets(loop_ofs)
-                loop_lines = yield (
-                    self._parse_inline_block,
-                    loop_idx,
-                    cond_ofs,
-                    ctx,
-                )
-                if loop_lines is None:
-                    return None
-            self._add_suppressed_offsets(loop_ofs, cond_ofs, out_ofs)
-            head = (
-                "for("
-                + _join_inline_sentences(init_lines)
-                + ", "
-                + self._cond_expr(self.event_conds[gf_idx], ctx)
-                + ", "
-                + _join_inline_sentences(loop_lines)
-                + ")"
-            )
-            if inline_prefix_init_lines:
-                head = _join_inline_sentences(inline_prefix_init_lines + [head])
-            loop_out = self._wrap_block(head, body_lines, inline_body)
-            if inline_body is None:
-                loop_out[-1:] = self._with_event(out_idx - 1, ["}"])
-            prefix_out = list(prefix_init_lines)
-            if head_event_idx != start_idx:
-                prefix_out = self._with_event(start_idx, prefix_out)
-            out = list(prefix_out)
-            out.extend(self._with_event(head_event_idx, loop_out))
-            out, tramp_idx = self._append_trampolines(out, out_idx, end_ofs, ctx)
-            self.for_header_offsets[self.event_offsets[head_event_idx]] = None
-            accepted = True
-            return out, tramp_idx
-        finally:
-            if not accepted:
-                for group, count in zip(offsets, counts, strict=True):
-                    while len(group) > count:
-                        group.popitem()
-                self.string_pool_carrier = carrier
+                    parts.clear()
+                    head = ""
+                    target = line_no
+                parts.append(text)
+            head += _join_inline_sentences(parts)
+        out_idx, body, inline = yield (
+            self._parse_guarded_block,
+            guard,
+            out_ofs,
+            loop_ofs,
+            ctx,
+            target,
+        )
+        out = self._wrap_block(head + ")", body, inline)
+        if inline is None:
+            out[-1:] = self._with_event(out_idx - 1, ["}"])
+        out[0] = _line_item(_line_text(out[0]), target)
+        header.extend(out)
+        header, next_idx = self._append_trampolines(header, out_idx, end_ofs, ctx)
+        return self._with_event(start_idx, header), next_idx
 
     @iterative_method
     def _match_switch(self, start_idx, end_ofs, ctx):

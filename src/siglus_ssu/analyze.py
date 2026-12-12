@@ -16,7 +16,6 @@ from .common import (
     first_option_token,
     I32_STRUCT,
     looks_like_siglus_pck,
-    parse_i32_header_checked,
     open_atomic_output,
     read_struct_list,
 )
@@ -33,7 +32,6 @@ from . import gan
 from . import sav
 from . import cgm
 from . import tcr
-from . import const as C
 
 SUPPORTED_TYPES = ("pck", "dat", "gan", "sav", "cgm", "tcr")
 
@@ -278,11 +276,7 @@ def analyze_read_flags(
             ):
                 name = ascii_lower(item["scene_name"])
                 scene = item["blob"]
-                header = (
-                    parse_i32_header_checked(scene, C.SCN_HDR_FIELDS, C.SCN_HDR_SIZE)
-                    if scene is not None and dat.scn_structure_valid(scene)
-                    else None
-                )
+                header = dat.read_validated_scn_header(scene)
                 lines = None
                 if header:
                     lines = read_struct_list(

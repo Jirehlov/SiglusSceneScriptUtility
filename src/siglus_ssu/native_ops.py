@@ -513,7 +513,7 @@ def _py_lzss32_unpack(src: bytes) -> bytes:
     return bytes(out)
 
 
-def _py_lzss_unpack(src: bytes) -> bytes:
+def _py_lzss_unpack(src: bytes, require_complete: bool) -> bytes:
     if not src:
         return b""
     if len(src) < 8:
@@ -528,7 +528,7 @@ def _py_lzss_unpack(src: bytes) -> bytes:
             raise ValueError("lzss eof")
         fl = src[si]
         si += 1
-        for _ in range(8):
+        for bit in range(8):
             if len(out) >= org:
                 break
             if fl & 1:
@@ -548,11 +548,15 @@ def _py_lzss_unpack(src: bytes) -> bytes:
                 st = len(out) - off
                 if st < 0:
                     raise ValueError("lzss back")
-                for j in range(ln):
-                    if len(out) >= org:
-                        break
+                if require_complete and ln > org - len(out):
+                    raise ValueError("lzss match exceeds output size")
+                for j in range(min(ln, org - len(out))):
                     out.append(out[st + j])
             fl >>= 1
+            if require_complete and len(out) == org:
+                empty_tail = bit == 7 and si + 1 == len(src) and src[si] == 0
+                if fl or (si != len(src) and not empty_tail):
+                    raise ValueError("lzss trailing data")
     return bytes(out)
 
 
@@ -658,10 +662,10 @@ def lzss_pack(src: bytes, suppress_empty_tail_group: bool = False) -> bytes:
     return _py_lzss_pack(src, suppress_empty_tail_group)
 
 
-def lzss_unpack(src: bytes) -> bytes:
+def lzss_unpack(src: bytes, *, require_complete: bool = False) -> bytes:
     if _USE_NATIVE and not _runtime._LEGACY_FULL:
-        return native_accel.lzss_unpack(src)
-    return _py_lzss_unpack(src)
+        return native_accel.lzss_unpack(src, require_complete)
+    return _py_lzss_unpack(src, require_complete)
 
 
 def lzss32_pack(src: bytes) -> bytes:

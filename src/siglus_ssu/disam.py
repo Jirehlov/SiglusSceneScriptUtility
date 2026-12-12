@@ -383,7 +383,7 @@ def disassemble_scn_bytes(
             goto_fields = {}
             if detailed_trace:
                 goto_fields["label_id"] = lid
-            if decompile_trace or koe_trace:
+            if decompile_trace:
                 goto_fields["target_ofs"] = target
             _trace(opname, ofs, **goto_fields)
             continue
@@ -532,7 +532,7 @@ def disassemble_scn_bytes(
                 )
                 if detailed_trace:
                     fields["text"] = text
-            if op == cd_text and detailed_trace:
+            if op == cd_text and stack_trace:
                 fields["read_flag"] = rf
             if render_text:
                 preview = f' "{_escape_preview(text)}"' if text is not None else ""
@@ -637,9 +637,10 @@ def disassemble_scn_bytes(
                     ret_form=ret_form,
                     arg_list_id=arg_list_id,
                 )
+            if detailed_trace or (stack_trace and read_flag is not None):
+                cmd_fields["read_flag"] = read_flag
             if detailed_trace:
                 cmd_fields.update(
-                    read_flag=read_flag,
                     element_code=int(element_code)
                     if element_code is not None
                     else None,

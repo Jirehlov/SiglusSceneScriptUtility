@@ -28,7 +28,6 @@ from .common import (
     print_sections,
     diff_kv,
     build_sections,
-    parse_i32_header_checked,
     read_bytes,
     write_text,
     write_unique_bytes,
@@ -36,6 +35,7 @@ from .common import (
     new_disam_stats,
     add_elapsed_seconds,
     read_scn_metadata,
+    read_scn_payload_header,
     decode_utf16le_strings,
     write_status,
     write_disam_totals,
@@ -267,8 +267,12 @@ def dat_disassembly_bundle(
             and trace_profile == "decompile"
             and is_native_available()
         ):
-            header = parse_i32_header_checked(blob, C.SCN_HDR_FIELDS, C.SCN_HDR_SIZE)
-            if not header or not (validated or scn_structure_valid(blob)):
+            header = (
+                read_scn_payload_header(blob)
+                if validated
+                else read_validated_scn_header(blob)
+            )
+            if not header:
                 return None
             trace, complete = native_accel.disassemble_scene_dat(
                 _disam_native_config(),
@@ -337,9 +341,7 @@ def dat_disassembly_bundle(
                 parse_status.clear()
             parameters["trace_profile"] = None
         str_list = None
-        if str_idx and (
-            payload_trace or (trace_profile == "decompile" and not emit_text)
-        ):
+        if str_idx and payload_trace:
             from .native_ops import decode_payload_strings_native
 
             str_list = decode_payload_strings_native(
@@ -775,56 +777,63 @@ def _write_dat_disassembly(dat_path, blob, out_dir, stats):
         return None
 
 
-def scn_structure_valid(blob):
-    header = parse_i32_header_checked(blob, C.SCN_HDR_FIELDS, C.SCN_HDR_SIZE)
+def read_validated_scn_header(blob):
+    header = read_scn_payload_header(blob)
     if not header:
-        return False
+        return {}
     size = len(blob)
-    header_size = header["header_size"]
+    cursor = C.SCN_HDR_SIZE
     for name, count_key, item_size in (
+        ("str", "str_cnt", None),
         ("scn", "scn_size", 1),
-        ("str_index_list", "str_index_cnt", 8),
         ("label_list", "label_cnt", 4),
         ("z_label_list", "z_label_cnt", 4),
         ("cmd_label_list", "cmd_label_cnt", 8),
         ("scn_prop_list", "scn_prop_cnt", 8),
-        ("scn_prop_name_index_list", "scn_prop_name_index_cnt", 8),
+        ("scn_prop_name", "scn_prop_name_cnt", None),
         ("scn_cmd_list", "scn_cmd_cnt", 4),
-        ("scn_cmd_name_index_list", "scn_cmd_name_index_cnt", 8),
-        ("call_prop_name_index_list", "call_prop_name_index_cnt", 8),
+        ("scn_cmd_name", "scn_cmd_name_cnt", None),
+        ("call_prop_name", "call_prop_name_cnt", None),
         ("namae_list", "namae_cnt", 4),
         ("read_flag_list", "read_flag_cnt", 4),
     ):
-        offset = header[f"{name}_ofs"]
         count = header[count_key]
-        if offset < 0 or count < 0 or offset + count * item_size > size:
-            return False
-        if count and offset < header_size:
-            return False
-    for name in ("str", "scn_prop_name", "scn_cmd_name", "call_prop_name"):
-        count = header[f"{name}_index_cnt"]
-        if count != header[f"{name}_cnt"]:
-            return False
-        blob_ofs = header[f"{name}_list_ofs"]
-        if blob_ofs < 0 or blob_ofs > size:
-            return False
-        if count and blob_ofs < header_size:
-            return False
-        index_ofs = header[f"{name}_index_list_ofs"]
-        index_end = index_ofs + count * I32_PAIR_STRUCT.size
-        for offset, length in I32_PAIR_STRUCT.iter_unpack(
-            memoryview(blob)[index_ofs:index_end]
+        if count < 0:
+            return {}
+        if item_size is not None:
+            if header[f"{name}_ofs"] != cursor:
+                return {}
+            cursor += count * item_size
+            continue
+        index_end = cursor + count * I32_PAIR_STRUCT.size
+        if (
+            header[f"{name}_index_list_ofs"] != cursor
+            or header[f"{name}_index_cnt"] != count
+            or header[f"{name}_list_ofs"] != index_end
+            or index_end > size
         ):
-            if offset < 0 or length < 0:
-                return False
-            if blob_ofs + (offset + length) * 2 > size:
-                return False
+            return {}
+        pairs = I32_PAIR_STRUCT.iter_unpack(memoryview(blob)[cursor:index_end])
+        if name == "str":
+            pairs = sorted(pairs)
+        units = 0
+        for offset, length in pairs:
+            if offset != units or length < 0:
+                return {}
+            units += length
+        cursor = index_end + units * 2
+    if cursor != size:
+        return {}
     for value in read_struct_list(
         blob, header["namae_list_ofs"], header["namae_cnt"], I32_STRUCT
     ):
         if not 0 <= value < header["str_cnt"]:
-            return False
-    return True
+            return {}
+    return header
+
+
+def scn_structure_valid(blob):
+    return bool(read_validated_scn_header(blob))
 
 
 def _payload_trace_normalize_value(ev, key, value):
@@ -941,6 +950,7 @@ def _scn_payload_bundle(blob, pack_context, scene_name, with_trace):
         emit_text=False,
         trace_profile="payload",
         with_trace=with_trace,
+        validated=True,
     )
     if bundle is None:
         return None
@@ -1247,8 +1257,7 @@ def decode_scn_dat_with_candidates(blob: bytes, candidates=None):
             )
         except Exception:
             parsed = None
-            plain_blob = blob
-        if parsed and looks_like_siglus_dat(plain_blob):
+        if parsed:
             sys.stderr.write(f"key source accepted: {format_exe_el_source(src)}\n")
             return bytes(plain_blob)
         sys.stderr.write(

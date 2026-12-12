@@ -2,6 +2,7 @@ import csv
 import os
 import re
 import sys
+from contextlib import redirect_stdout
 from . import CA
 from . import BS
 from . import LA
@@ -14,7 +15,6 @@ from .native_ops import lzss_pack, lzss_unpack, xor_cycle_inplace
 from .common import (
     eprint,
     hint_help as _hint_help,
-    max_pair_end,
     iter_files_by_ext,
     iter_exe_el_sources,
     is_auxiliary_dat_name,
@@ -34,7 +34,7 @@ from .common import (
     new_scene_element_resolver,
     to_i32,
 )
-from .path_policy import open_read, resolve_read_path
+from .path_policy import open_read, resolve_read_path, validate_input_paths
 
 TEXTMAP_KIND_DIALOGUE = 1
 TEXTMAP_KIND_NAME = 2
@@ -529,43 +529,45 @@ def iter_dat_string_uses(bundle, *, with_text=False, global_elements=None):
                 state.stack[-1]["string_use"] = value
 
 
-def _collect_dat_string_kinds(bundle, source_name: str = ""):
+def _collect_dat_string_kinds(blob, dat_path, context=None):
+    bundle = DAT.dat_disassembly_bundle(
+        blob, dat_path, emit_text=False, pack_context=context, validated=True
+    )
+    if not bundle or not bundle["complete"]:
+        return None
     out = {}
-    prefix = f"textmap: {source_name}" if source_name else "textmap"
-    if not isinstance(bundle, dict):
-        eprint(f"{prefix}: skipped invalid disassembly bundle", errors="replace")
-        return out
-    trace = bundle.get("trace") or []
-    if not isinstance(trace, (list, tuple)):
-        eprint(f"{prefix}: skipped invalid trace container", errors="replace")
-        return out
-    fm_str = int((C._FORM_CODE or {}).get(C.FM_STR, -1))
-    if fm_str < 0:
-        return out
-    skipped_trace = 0
-    for ev in trace:
-        if not isinstance(ev, dict):
-            skipped_trace += 1
-            continue
-        op = str(ev.get("op") or "")
-        if op != "CD_PUSH":
-            continue
-        if _int_value(ev.get("form")) != fm_str:
-            continue
-        sid = _int_value(ev.get("value"))
-        if sid < 0:
-            continue
-        out[sid] = _merge_textmap_kind(out.get(sid), TEXTMAP_KIND_OTHER)
-    if not skipped_trace:
-        for kind, ids in iter_dat_string_uses(bundle):
-            for sid in ids:
-                out[sid] = _merge_textmap_kind(out.get(sid), kind)
-    if skipped_trace:
-        eprint(
-            f"{prefix}: skipped {skipped_trace} invalid trace item(s)",
-            errors="replace",
-        )
+    expected_flag = 0
+    fm_str = C.resolve_form_code(C.FM_STR)
+    for event in bundle["trace"]:
+        if "read_flag" in event:
+            if event["read_flag"] != expected_flag:
+                return None
+            expected_flag += 1
+        if event["op"] == "CD_PUSH" and event["form"] == fm_str:
+            out[event["value"]] = TEXTMAP_KIND_OTHER
+    if expected_flag != bundle["header"]["read_flag_cnt"]:
+        return None
+    for kind, ids in iter_dat_string_uses(bundle):
+        for sid in ids:
+            out[sid] = _merge_textmap_kind(out.get(sid), kind)
     return out
+
+
+def _include_context(directory):
+    names = BS.scene_include_names(directory)
+    if not names:
+        return None
+    validate_input_paths(os.path.join(directory, name) for name in names)
+    with redirect_stdout(None):
+        iad = BS.build_ia_data({"scn_path": directory, "inc_list": names})
+    return {
+        "inc_property_cnt": iad["inc_property_cnt"],
+        "inc_property_defs": [
+            {**prop, "form": C.resolve_form_code(prop["form"])}
+            for prop in iad["property_list"]
+        ],
+        "inc_command_cnt": iad["inc_command_cnt"],
+    }
 
 
 def _read_map(csv_path: str):
@@ -588,39 +590,19 @@ def _read_map(csv_path: str):
 
 
 def _parse_scn_dat(blob: bytes):
-    if not DAT.scn_structure_valid(blob):
-        return None
-    try:
-        _, meta = DAT.dat_sections(blob, with_raw_names=False)
-        h = meta.get("header") or {}
-    except Exception:
+    h = DAT.read_validated_scn_header(blob)
+    if not h:
         return None
     idx_pairs = read_struct_list(
-        blob,
-        h.get("str_index_list_ofs", 0),
-        h.get("str_index_cnt", 0),
-        I32_PAIR_STRUCT,
+        blob, h["str_index_list_ofs"], h["str_index_cnt"], I32_PAIR_STRUCT
     )
-    str_blob_end = int(meta.get("str_blob_end", 0) or 0)
-    if str_blob_end <= 0:
-        str_blob_end = int(h.get("str_list_ofs", 0) or 0) + max_pair_end(idx_pairs) * 2
-    str_list = (
-        DAT.decode_xor_utf16le_strings(
-            blob, idx_pairs, h.get("str_list_ofs", 0), str_blob_end
-        )
-        if idx_pairs
-        else []
-    )
-    order = sorted(
-        range(len(idx_pairs)),
-        key=lambda i: (int((idx_pairs[i] or (0, 0))[0] or 0), i),
-    )
-    so = int(h.get("scn_ofs", 0) or 0)
-    ss = int(h.get("scn_size", 0) or 0)
-    scn_bytes = b""
-    if so >= 0 and ss > 0 and so + ss <= len(blob):
-        scn_bytes = blob[so : so + ss]
-    out_scn = {"scn_bytes": scn_bytes, "str_sort_index": order}
+    so = h["scn_ofs"]
+    str_list = DAT.decode_xor_utf16le_strings(blob, idx_pairs, h["str_list_ofs"], so)
+    order = sorted(range(len(idx_pairs)), key=lambda i: idx_pairs[i][0])
+    out_scn = {
+        "scn_bytes": blob[so : so + h["scn_size"]],
+        "str_sort_index": order,
+    }
     scn_meta = read_scn_metadata(blob, h, allow_empty_name_blob=True)
     for key in (
         "label_list",
@@ -764,6 +746,7 @@ def _process_dat(
     exe_el_candidates=None,
     *,
     skip_auxiliary=False,
+    include_contexts,
 ) -> int | None:
     try:
         dat_path = resolve_read_path(dat_path, kind="file")
@@ -807,8 +790,24 @@ def _process_dat(
         return 1
     str_list, out_scn = parsed
     if not apply_mode:
-        bundle = DAT.dat_disassembly_bundle(_plain_blob, dat_path, emit_text=False)
-        kind_map = _collect_dat_string_kinds(bundle, fname)
+        kind_map = _collect_dat_string_kinds(_plain_blob, dat_path)
+        if kind_map is None:
+            directory = os.path.dirname(dat_path)
+            if directory not in include_contexts:
+                try:
+                    include_contexts[directory] = _include_context(directory)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    eprint(f"textmap: {directory}: {exc}", errors="replace")
+                    include_contexts[directory] = None
+            if context := include_contexts[directory]:
+                kind_map = _collect_dat_string_kinds(_plain_blob, dat_path, context)
+        if kind_map is None:
+            eprint(
+                f"textmap: {fname}: incomplete disassembly or inconsistent read flags; "
+                "check the profile and matching .inc files. CSV was not created.",
+                errors="replace",
+            )
+            return 1
         try:
             _write_dat_map(csv_path, str_list, kind_map)
         except FileExistsError:
@@ -927,12 +926,14 @@ def main(argv):
             yield from local_sources[directory]
 
         errors = processed = 0
+        include_contexts = {}
         for file_path in dat_files:
             rc = _process_dat(
                 file_path,
                 apply_mode,
                 exe_el_candidates=candidates_for(file_path),
                 skip_auxiliary=True,
+                include_contexts=include_contexts,
             )
             if rc is not None:
                 processed += 1
@@ -961,4 +962,5 @@ def main(argv):
         dat_path,
         apply_mode,
         exe_el_candidates=exe_el_candidates,
+        include_contexts={},
     )

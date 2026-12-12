@@ -1032,12 +1032,11 @@ def new_expression_state(
 
     def _pop_stack_top():
         if not stack:
-            return None
-        it = stack.pop()
+            return
+        stack.pop()
         stack_start = len(stack)
         while elm_points and elm_points[-1]["stack_len"] >= stack_start:
             elm_points.pop()
-        return it
 
     def _push_stack_value(
         form,
@@ -1535,8 +1534,8 @@ def new_expression_state(
             elm_points.append({"stack_len": len(stack)})
         elif op == "CD_DEC_PROP":
             form = event["form"]
-            if form in list_forms:
-                result["size"] = _stack_int_value(stack[-1]) if stack else None
+            if stack and form in list_forms:
+                result["size"] = _stack_int_value(stack[-1])
                 if render_expressions:
                     result["_size_expr"] = _peek_arg_expr(fm_int)
                 _pop_stack_top()
@@ -2474,29 +2473,22 @@ def read_scn_header(blob):
     return parse_i32_header(blob, fields, C.SCN_HDR_SIZE)
 
 
-def parse_i32_header_checked(dat: bytes, fields, size: int, *, data_size=None) -> dict:
-    h = parse_i32_header(dat, fields, size)
-    if not h:
-        return {}
-    hs = h.get("header_size", 0)
-    if data_size is None:
-        data_size = len(dat)
-    if hs < int(size or 0) or hs > data_size:
-        return {}
-    return h
-
-
 def read_scn_payload_header(blob, *, data_size=None) -> dict:
-    header = parse_i32_header_checked(
-        blob, C.SCN_HDR_FIELDS, C.SCN_HDR_SIZE, data_size=data_size
-    )
-    if not header:
+    header = parse_i32_header(blob, C.SCN_HDR_FIELDS, C.SCN_HDR_SIZE)
+    if header.get("header_size") != C.SCN_HDR_SIZE:
         return {}
     if data_size is None:
         data_size = len(blob)
-    scene_offset = header.get("scn_ofs", 0)
-    scene_size = header.get("scn_size", 0)
-    if scene_offset < 0 or scene_size < 0 or scene_offset + scene_size > data_size:
+    count = header["str_index_cnt"]
+    if (
+        header["str_index_list_ofs"] != C.SCN_HDR_SIZE
+        or count < 0
+        or count != header["str_cnt"]
+        or header["str_list_ofs"] != C.SCN_HDR_SIZE + count * I32_PAIR_STRUCT.size
+        or header["scn_ofs"] < header["str_list_ofs"]
+        or header["scn_size"] < 0
+        or header["scn_ofs"] + header["scn_size"] > data_size
+    ):
         return {}
     return header
 

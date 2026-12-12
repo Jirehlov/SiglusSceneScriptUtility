@@ -173,7 +173,7 @@ impl SourceFrontend {
             return Vec::new();
         }
         if references {
-            if !text.contains("goto") && !text.contains("gosub") {
+            if !text.contains("goto") && !text.contains("gosub") && !text.contains("return") {
                 return Vec::new();
             }
             if let Some(reference) = decompile_goto_reference(text) {
@@ -207,9 +207,15 @@ impl SourceFrontend {
             } else if token == codes.close_paren {
                 after_arguments = parentheses.pop().unwrap_or(false);
             }
+            if token != codes.label {
+                continue;
+            }
+            let returned = prev == Some(codes.open_paren)
+                && index >= 2
+                && lex.atom_list[index - 2].atom_type == codes.return_;
             let is_reference =
-                follows_arguments || prev.is_some_and(|token| jumps.contains(&token));
-            if token != codes.label || is_reference != references {
+                follows_arguments || prev.is_some_and(|token| jumps.contains(&token)) || returned;
+            if is_reference != references {
                 continue;
             }
             let Some(span) = lex.atom_span_list.get(index) else {

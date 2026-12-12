@@ -2052,11 +2052,11 @@ def _decode_scene_blob(blob, hdr, exe_el, *, header_only=False):
     return clear
 
 
-def looks_like_lzss(blob: bytes, *, packed_size=None) -> bool:
+def looks_like_lzss(blob: bytes, *, packed_size: int) -> bool:
     if not blob or len(blob) < 8:
         return False
     pack_sz, org_sz = struct.unpack_from("<II", blob, 0)
-    if pack_sz != (len(blob) if packed_size is None else packed_size):
+    if pack_sz != packed_size:
         return False
     if org_sz <= 0:
         return False

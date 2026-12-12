@@ -202,7 +202,8 @@ When decrypting `.pck`, `.dat`, or `Gameexe.dat`, candidate keys are tried in th
 4. The parent of the input file's directory (skipped if a file/directory `--angou` already yielded at least one key).
 
 - **Failure fallback**: During `-x` on `.pck` and `.dat` directory disassembly, an invalid explicit key source or unreadable key directory emits a warning and falls back to remaining candidates; other commands require an explicit `--angou` source to yield a key. If one candidate fails to decrypt the payload, the next candidate is tried automatically.
-- **Encrypted `Gameexe.dat` validation**: Decryption with a non-empty `exe_el` checks that every non-empty line after comment stripping matches INI assignment syntax (optional `#`, key starting with ASCII alphanumeric/`_` and containing `.`, `[]`, `+`, `-`, spaces, or tabs, value may contain Unicode; e.g., `#WINDOW_XSIZE=640`). If multiple candidate keys decode to distinct valid INI texts, decryption errors out rather than guessing.
+- To validate a scene key, the tool checks the decoded `.dat` header, section boundaries, and UTF-16 string indices. For an encrypted `.pck`, at least one scene must pass these checks with the candidate key. `--dat-repack` applies the same checks to every input scene.
+- For **encrypted `Gameexe.dat`**, each candidate key must decode a complete LZSS stream of the declared size. An empty final group is allowed after a full group of eight tokens. After comments are stripped, each non-empty line must be an INI assignment such as `#WINDOW_XSIZE=640`. The optional `#` precedes a key that starts with an ASCII letter, digit or `_` and can also contain `.`, `[]`, `+`, `-`, spaces or tabs. Values may contain Unicode. If candidate keys produce different valid INI texts, decryption stops with an error.
 
 ### `.siglus-ssu-keys/暗号.dat` Collision Avoidance
 
@@ -592,6 +593,7 @@ siglus-ssu -m --apply <path_to_dat|path_to_dir> [--angou VALUE]
 
 - **Directory recursion and key lookup**: Directory inputs recurse through all `.dat` files (skipping config/key files); if top-level keys fail on a nested `.dat`, key discovery retries from that file's directory. Batch runs continue past per-file errors and return `1` if any file failed.
 - **Export (without `--apply`)**: Writes `<scene>.dat.csv` (UTF-8-BOM) next to each `.dat` (**preserves existing `.dat.csv` files without overwriting**).
+  - If disassembly is incomplete or the read flags disagree with the scene metadata, the tool retries with the `.inc` files in the same directory as the `.dat`. If the scene still cannot be decoded consistently, the tool skips its CSV and returns `1` after processing the remaining files.
   - Columns: `index` (0-based string index, parsed using the project's fixed Unicode decimal ranges), `kind` (`1`=dialogue, `2`=speaker name, `3`=other text), `original`, `replacement` (initially copied from `original`). Empty strings are omitted.
   - Escaping: `\\`, `\n`, `\r`, `\t`, plus `\uD800`–`\uDFFF` for lone UTF-16 surrogates so spreadsheet tools can edit safely.
 - **Apply (`--apply`)**: Atomically updates the `.dat` while preserving its LZSS compression and encryption (simple XOR / `exe_el`; back up files beforehand). CSV requires `index`, `original`, and `replacement` columns; out-of-range/duplicate indices or mismatches against current `.dat` `original` text (unless already equal to `replacement`) leave the `.dat` untouched and return `1`.

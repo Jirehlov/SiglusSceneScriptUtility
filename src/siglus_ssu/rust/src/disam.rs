@@ -362,10 +362,9 @@ struct SceneAnalysis {
     definitions: HashMap<i64, CommandDefinition>,
     calls: HashMap<i64, CommandCall>,
 }
-struct ForCandidate {
+struct ForLoop {
+    jump: usize,
     guard: usize,
-    loop_offset: i64,
-    condition_offset: i64,
 }
 struct HintProperty {
     name: SourceText,
@@ -387,42 +386,20 @@ struct DecompileHints {
     declarations: OnceLock<Result<IaData, String>>,
     analyses: HashMap<Key, Arc<SceneAnalysis>>,
 }
-#[derive(Default)]
-struct ParsedOffsets {
-    values: HashSet<i64>,
-    order: Vec<i64>,
-}
-
-impl ParsedOffsets {
-    fn insert(&mut self, offset: i64) {
-        if self.values.insert(offset) {
-            self.order.push(offset);
-        }
-    }
-
-    fn rewind(&mut self, count: usize) {
-        for offset in self.order.drain(count..) {
-            self.values.remove(&offset);
-        }
-    }
-}
-
 struct DecompilerState {
     scene: Arc<DecompileScene>,
     hints: Arc<DecompileHints>,
-    meta: V,
     analysis: Arc<SceneAnalysis>,
     annotations: Arc<Annotations>,
-    render_cache: RefCell<HashMap<RenderKey, (bool, SourceText)>>,
     preserve_string_pool: bool,
     string_pool_carrier: std::cell::Cell<bool>,
-    candidates: HashMap<usize, ForCandidate>,
+    for_loops: HashMap<usize, ForLoop>,
     target_counts: HashMap<i64, i64>,
     conditional_target_counts: HashMap<i64, i64>,
     scene_inc_lines: Vec<SourceText>,
-    suppressed: RefCell<ParsedOffsets>,
-    placed: RefCell<ParsedOffsets>,
-    for_headers: RefCell<ParsedOffsets>,
+    suppressed: RefCell<HashSet<i64>>,
+    placed: RefCell<HashSet<i64>>,
+    for_headers: RefCell<HashSet<i64>>,
 }
 struct ReadCommand {
     jump: usize,
@@ -459,7 +436,6 @@ impl NativeValue {
             let NativeObject::Scene(scene) = value.as_ref() else {
                 return None;
             };
-            scene.meta.get()?;
             if let Some(rendered) = &scene.rendered {
                 let retained = match rendered {
                     Ok(source) => source.capacity(),
@@ -599,35 +575,7 @@ fn from_py(value: &Bound<'_, PyAny>) -> PyResult<V> {
             && let V::Native(trace_value) = &trace.inner
             && let NativeObject::Scene(scene) = trace_value.as_ref()
         {
-            let meta = if let Some(meta) = scene.meta.get() {
-                meta.clone()
-            } else {
-                let meta = value
-                    .get_item("meta")?
-                    .ok_or_else(|| PyValueError::new_err("missing scene metadata"))?;
-                let meta = meta.cast::<PyDict>()?;
-                let fields = [
-                    "scn_prop_defs",
-                    "scn_cmd_list",
-                    "scn_cmd_names",
-                    "cmd_label_list",
-                ]
-                .iter()
-                .map(|key| {
-                    Ok((
-                        *key,
-                        match meta.get_item(key)? {
-                            Some(value) => from_py(&value)?,
-                            None => V::None,
-                        },
-                    ))
-                })
-                .collect::<PyResult<Vec<_>>>()?;
-                let meta = native_record(fields).map_err(|error| PyValueError::new_err(error.0))?;
-                scene.meta.get_or_init(|| meta).clone()
-            };
             return native_record(vec![
-                ("meta", meta),
                 ("trace", trace.inner.clone()),
                 ("pack_context", scene.context.clone()),
                 (
@@ -1125,7 +1073,7 @@ pub(crate) mod decompiler {
         rt: &Runtime,
         instance: &DecompilerState,
     ) -> Result<Vec<SourceText>, Failure> {
-        let meta = &instance.meta;
+        let meta = &instance.scene.meta;
         let mut out = vec![];
         for (id, info) in values(&record_get(meta, "scn_prop_defs")?)?
             .iter()
@@ -1217,7 +1165,6 @@ pub(crate) mod decompiler {
         instance: &DecompilerState,
         index: usize,
         id: i64,
-        context: RenderContext,
     ) -> SourceText {
         let event = &instance.scene.events[index];
         let name = trim_source(&event.name.clone().unwrap_or_else(empty_source));
@@ -1238,7 +1185,7 @@ pub(crate) mod decompiler {
         );
         let mut tail = empty_source();
         if form == rt.native_tables.int_list_name || form == rt.native_tables.string_list_name {
-            let expr = native_expression_source(rt, &size_expr, context.compound, false);
+            let expr = native_expression_source(rt, &size_expr, false, false);
             let parsed = source_strip_parens(&expr);
             let value = integer_literal(&parsed);
             if !expr.chars.is_empty() && value != Some(0) {
@@ -3103,8 +3050,10 @@ impl ExpressionState {
             self.points.pop();
         }
     }
-    fn pop(&mut self) -> Option<StackValue> {
-        let item = self.stack.pop()?;
+    fn pop(&mut self) {
+        if self.stack.pop().is_none() {
+            return;
+        }
         while self
             .points
             .last()
@@ -3112,7 +3061,6 @@ impl ExpressionState {
         {
             self.points.pop();
         }
-        Some(item)
     }
     fn consume_element(&mut self) {
         if let Some(start) = self.points.last().copied() {
@@ -3746,7 +3694,9 @@ impl ExpressionState {
                 let form = event
                     .form
                     .ok_or_else(|| Failure("missing declaration form".into()))?;
-                if form == self.tables.int_list || form == self.tables.string_list {
+                if !self.stack.is_empty()
+                    && (form == self.tables.int_list || form == self.tables.string_list)
+                {
                     out.size = self.stack.last().and_then(|item| self.int_value(item));
                     if self.render {
                         out.size_expr = Some(self.peek_expression(self.tables.int).source());
@@ -4256,6 +4206,9 @@ fn trace_instruction(rt: &Runtime, event: &Instruction, command: Option<&Command
         op => source(op.name()),
     };
     let mut fields = vec![("op", V::Str(opcode)), ("ofs", V::Int(event.offset))];
+    if let Some(flag) = event.read_flag {
+        fields.push(("read_flag", V::Int(flag)));
+    }
     match event.op {
         Opcode::Push => fields.extend([
             ("form", optional_int(event.form)),
@@ -5054,7 +5007,12 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
             }))
             .value()
         } else if decompile {
+            let meta = record_get(parameters, "decompile_meta")?;
+            if matches!(meta, V::None) {
+                return Err(Failure("missing scene metadata".into()));
+            }
             let mut scene = DecompileScene::from_events(DecodedScene {
+                meta,
                 prepare_output: (annotate && replay.is_none())
                     || render_early
                     || (emit_text
@@ -5076,36 +5034,25 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
                     Arc::new(replay)
                 }),
             });
-            let meta = record_get(parameters, "decompile_meta")?;
-            if !matches!(meta, V::None) {
-                if complete && annotation_budget.is_some() {
-                    validate_decompile_strings(&scene)?;
-                    let analysis =
-                        Arc::new(analyze_decompile_scene(&rt.native_tables, &scene, &meta)?);
-                    if render_early && analysis.local.entries.is_empty() {
-                        let mut cached = scene.with_events(Vec::new(), false);
-                        let hints = DecompileHints {
-                            command_count: scene.pack.counts.1,
-                            property_count: scene.pack.counts.0,
-                            ..DecompileHints::default()
-                        };
-                        scene.replay = None;
-                        cached.rendered = Some(
-                            make_decompiler(
-                                rt,
-                                Arc::new(scene),
-                                meta.clone(),
-                                Arc::new(hints),
-                                analysis.clone(),
-                            )
+            if complete && annotation_budget.is_some() {
+                validate_decompile_strings(&scene)?;
+                let analysis = Arc::new(analyze_decompile_scene(&rt.native_tables, &scene)?);
+                if render_early && analysis.local.entries.is_empty() {
+                    let mut cached = scene.with_events(Vec::new(), false);
+                    let hints = DecompileHints {
+                        command_count: scene.pack.counts.1,
+                        property_count: scene.pack.counts.0,
+                        ..DecompileHints::default()
+                    };
+                    scene.replay = None;
+                    cached.rendered = Some(
+                        make_decompiler(rt, Arc::new(scene), Arc::new(hints), analysis.clone())
                             .and_then(|instance| decompiler::decompile_scene(rt, &instance))
                             .map_err(|error| error.0),
-                        );
-                        scene = cached;
-                    }
-                    scene.analysis = Some(analysis);
+                    );
+                    scene = cached;
                 }
-                let _ = scene.meta.set(meta);
+                scene.analysis = Some(analysis);
             }
             NativeObject::Scene(Arc::new(scene)).value()
         } else if mode.koe {
@@ -5153,6 +5100,7 @@ struct SceneReplay {
 }
 
 struct DecodedScene {
+    meta: V,
     replay: Option<Arc<SceneReplay>>,
     prepare_output: bool,
     tables: Arc<NativeTables>,
@@ -5225,14 +5173,13 @@ impl std::ops::Index<usize> for EventLabels {
 
 struct DecompileScene {
     replay: Option<Arc<SceneReplay>>,
-    for_blockers: Vec<usize>,
     tables: Arc<NativeTables>,
     annotation_commands: HashMap<i64, SourceText>,
     pack: Arc<PackState>,
     strings: Vec<SourceText>,
     context: V,
     command_ranges: V,
-    meta: OnceLock<V>,
+    meta: V,
     analysis: Option<Arc<SceneAnalysis>>,
     rendered: Option<Result<String, String>>,
     events: Arc<Vec<Instruction>>,
@@ -5240,7 +5187,6 @@ struct DecompileScene {
     offsets: Vec<i64>,
     next_nl: Vec<usize>,
     next_different_line_offsets: Vec<i64>,
-    next_goto: Vec<usize>,
     next_false: Vec<usize>,
     next_true: Vec<usize>,
     label_offsets: Vec<i64>,
@@ -5251,6 +5197,7 @@ struct DecompileScene {
 impl DecompileScene {
     fn from_events(input: DecodedScene) -> Self {
         let DecodedScene {
+            meta,
             replay,
             prepare_output,
             tables,
@@ -5272,17 +5219,14 @@ impl DecompileScene {
             EventLabels::default()
         };
         let annotations = Arc::new(scene_annotations);
-        let mut next_goto = Vec::new();
         let mut next_false = Vec::new();
         let mut next_true = Vec::new();
         let mut next_nl = Vec::new();
         let mut next_different_line_offsets = Vec::new();
         let mut active_z = 0;
-        let mut for_blockers = Vec::new();
         if prepare_output {
             let mut newline = events.len();
-            let [mut goto, mut false_jump, mut true_jump] = [events.len(); 3];
-            next_goto = vec![goto; events.len()];
+            let [mut false_jump, mut true_jump] = [events.len(); 2];
             next_false = vec![false_jump; events.len()];
             next_true = vec![true_jump; events.len()];
             let mut next_line_offset = i64::MAX;
@@ -5300,12 +5244,10 @@ impl DecompileScene {
                 }
                 next_nl[index] = newline;
                 match event.op {
-                    Opcode::Goto => goto = index,
                     Opcode::GotoFalse => false_jump = index,
                     Opcode::GotoTrue => true_jump = index,
                     _ => (),
                 }
-                next_goto[index] = goto;
                 next_false[index] = false_jump;
                 next_true[index] = true_jump;
             }
@@ -5315,35 +5257,16 @@ impl DecompileScene {
                 .rfind(|(index, offset)| *index == 0 || **offset != 0)
                 .map(|(index, _)| index + 1)
                 .unwrap_or(0);
-            for_blockers.reserve(events.len() + 1);
-            for_blockers.push(0);
-            let mut blockers = 0;
-            for event in events.iter() {
-                if matches!(
-                    event.op,
-                    Opcode::DecProp
-                        | Opcode::Goto
-                        | Opcode::GotoTrue
-                        | Opcode::GotoFalse
-                        | Opcode::Return
-                        | Opcode::Text
-                        | Opcode::Name
-                ) {
-                    blockers += 1;
-                }
-                for_blockers.push(blockers);
-            }
         }
         Self {
             replay,
-            for_blockers,
             tables,
             annotation_commands,
             pack,
             strings,
             context,
             command_ranges,
-            meta: OnceLock::new(),
+            meta,
             analysis: None,
             rendered: None,
             events,
@@ -5351,7 +5274,6 @@ impl DecompileScene {
             offsets,
             next_nl,
             next_different_line_offsets,
-            next_goto,
             next_false,
             next_true,
             label_offsets,
@@ -5362,6 +5284,7 @@ impl DecompileScene {
     }
     fn with_events(&self, events: Vec<Instruction>, prepare_output: bool) -> Self {
         let mut scene = Self::from_events(DecodedScene {
+            meta: self.meta.clone(),
             replay: None,
             prepare_output,
             tables: self.tables.clone(),
@@ -5375,7 +5298,6 @@ impl DecompileScene {
             label_offsets: self.label_offsets.clone(),
             z_labels: self.z_labels.clone(),
         });
-        scene.meta = self.meta.clone();
         scene.analysis = self.analysis.clone();
         scene
     }
@@ -5484,7 +5406,6 @@ impl DecompileScene {
         let placed = instance
             .placed
             .borrow()
-            .values
             .contains(&self.events[index].offset);
         Ok(labels
             .iter()
@@ -5531,13 +5452,12 @@ fn new_decompiler(
     if scene.analysis.is_none() {
         validate_decompile_strings(&scene)?;
     }
-    let meta = record_get(&bundle, "meta")?;
     let key = record_get(&bundle, "dat_path")?.key()?;
     let analysis = match scene.analysis.as_ref().or_else(|| hints.analyses.get(&key)) {
         Some(cached) => cached.clone(),
-        None => Arc::new(analyze_decompile_scene(&rt.native_tables, &scene, &meta)?),
+        None => Arc::new(analyze_decompile_scene(&rt.native_tables, &scene)?),
     };
-    make_decompiler(rt, scene, meta, hints, analysis)
+    make_decompiler(rt, scene, hints, analysis)
 }
 
 fn decompile_trace(bundle: &V) -> Result<Arc<DecompileScene>, Failure> {
@@ -5553,20 +5473,17 @@ fn decompile_trace(bundle: &V) -> Result<Arc<DecompileScene>, Failure> {
 fn make_decompiler(
     rt: &Runtime,
     scene: Arc<DecompileScene>,
-    meta: V,
     hints: Arc<DecompileHints>,
     analysis: Arc<SceneAnalysis>,
 ) -> Result<DecompilerState, Failure> {
     let mut instance = DecompilerState {
         scene: scene.clone(),
-        meta,
         hints,
         analysis,
         annotations: scene.annotations.clone(),
-        render_cache: RefCell::new(HashMap::new()),
         preserve_string_pool: false,
         string_pool_carrier: std::cell::Cell::new(false),
-        candidates: HashMap::new(),
+        for_loops: HashMap::new(),
         target_counts: HashMap::new(),
         conditional_target_counts: HashMap::new(),
         scene_inc_lines: vec![],
@@ -5607,11 +5524,21 @@ fn make_decompiler(
     if !annotation_ready {
         instance.annotations = Arc::new(native_annotate_scene(rt, &instance, local_names)?);
     }
+    let mut initializers = Vec::new();
     for (index, event) in scene.events.iter().enumerate() {
+        if event.op == Opcode::Nl {
+            let first = scene.skip_selection(index + 1, 1 << 30);
+            if scene.events.get(first).is_some_and(|e| e.op == Opcode::Nl)
+                && scene.labels[first].is_empty()
+            {
+                initializers.push(index);
+            }
+            continue;
+        }
         if event.op != Opcode::Goto {
             continue;
         }
-        let Some(condition) = event.target else {
+        let (Some(condition), Some(label)) = (event.target, event.label) else {
             continue;
         };
         let Some(cond_index) = scene.event_index(condition) else {
@@ -5620,19 +5547,41 @@ fn make_decompiler(
         let Some(next) = scene.events.get(index + 1) else {
             continue;
         };
-        if !(event.offset < next.offset && next.offset <= condition) {
+        if condition < next.offset {
             continue;
         }
-        if let Some(guard) = scene.scan(cond_index, 1 << 30, &scene.next_false) {
-            instance.candidates.insert(
-                index,
-                ForCandidate {
-                    guard,
-                    loop_offset: next.offset,
-                    condition_offset: condition,
-                },
-            );
+        let Some(guard) = scene.scan(cond_index, 1 << 30, &scene.next_false) else {
+            continue;
+        };
+        if scene.events[guard].label != Some(label + 2) {
+            continue;
         }
+        let Some(end) = scene.events[guard]
+            .target
+            .and_then(|t| scene.event_index(t))
+        else {
+            continue;
+        };
+        if end <= guard
+            || scene.events[end - 1].op != Opcode::Goto
+            || scene.events[end - 1].target != Some(next.offset)
+            || scene.events[end - 1].label != Some(label + 1)
+        {
+            continue;
+        }
+        let mut start = index.saturating_sub(1);
+        if scene.events[start].op == Opcode::SelStart {
+            start = start.saturating_sub(1);
+        }
+        if scene.events[start].op != Opcode::Nl || !scene.labels[index].is_empty() {
+            let Some(header) = initializers.pop() else {
+                continue;
+            };
+            start = header;
+        }
+        instance
+            .for_loops
+            .insert(start, ForLoop { jump: index, guard });
     }
     for event in scene.events.iter() {
         if matches!(
@@ -5677,7 +5626,7 @@ fn native_annotate_scene(
         command_ends: vec![],
         version: 0,
     }));
-    let meta = &instance.meta;
+    let meta = &instance.scene.meta;
     let pack = &scene.pack;
     let properties = resolver_properties(
         &record_get(meta, "scn_prop_defs")?,
@@ -6028,11 +5977,6 @@ fn label_references(
     }
     if let Some(found) = rt.label_cache.borrow().entries.get(text) {
         return Ok(Some(found.clone()));
-    }
-    if !text_contains(text, &[103, 111, 116, 111])
-        && !text_contains(text, &[103, 111, 115, 117, 98])
-    {
-        return Ok(None);
     }
     let refs = Arc::new(
         rt.frontend
@@ -7075,7 +7019,7 @@ fn native_late_line_pass(
                         out.push(line);
                     } else if line.target != targets.get(alias).copied().flatten()
                         && !source_label_offset(scene, &definition_token(&line.text, label))
-                            .is_some_and(|offset| headers.values.contains(&offset))
+                            .is_some_and(|offset| headers.contains(&offset))
                     {
                         line.text =
                             Arc::new(Text::new(line.text.chars[..label.label_end].to_vec()));
@@ -7476,19 +7420,12 @@ impl PayloadTrace {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-struct RenderContext {
-    compound: bool,
+#[derive(Clone, Copy, Default)]
+struct ParserContext {
     break_offset: Option<i64>,
     continue_offset: Option<i64>,
 }
 
-#[derive(PartialEq, Eq, Hash)]
-struct RenderKey {
-    start: usize,
-    end: usize,
-    context: RenderContext,
-}
 fn native_expression_source(
     rt: &Runtime,
     expression: &SourceText,
@@ -7518,7 +7455,7 @@ fn native_expression_source(
 fn native_render_goto(
     scene: &DecompileScene,
     index: usize,
-    context: Option<RenderContext>,
+    context: Option<ParserContext>,
 ) -> Result<SourceText, Failure> {
     let target = scene.events[index].target;
     if let Some(context) = context {
@@ -7560,7 +7497,7 @@ fn native_render_line(
     scene: &DecompileScene,
     start: usize,
     end: usize,
-    context: RenderContext,
+    context: ParserContext,
 ) -> Result<SourceText, Failure> {
     let annotations = &instance.annotations;
     let expression = |index: usize, compound: bool, condition: bool| {
@@ -7580,7 +7517,7 @@ fn native_render_line(
         && scene.events.get(tail + 1).map(|event| event.offset) == scene.events[tail].target
         && scene.events[previous].op == Opcode::Pop
     {
-        let expr = expression(previous, context.compound, false);
+        let expr = expression(previous, false, false);
         if !expr.chars.is_empty()
             && (start..previous).all(|index| {
                 matches!(
@@ -7609,8 +7546,7 @@ fn native_render_line(
             ]));
         }
     }
-    let assign_compound =
-        context.compound || (start..end).any(|index| scene.events[index].op == Opcode::CopyElm);
+    let assign_compound = (start..end).any(|index| scene.events[index].op == Opcode::CopyElm);
     let mut parts: Vec<SourceText> = vec![];
     let mut saw_command = false;
     for index in start..end {
@@ -7626,10 +7562,10 @@ fn native_render_line(
                 };
                 source_concat(&[&[0x3010], &text.chars, &[0x3011]])
             }
-            Opcode::DecProp => decompiler::render_param(rt, instance, index, -1, context),
+            Opcode::DecProp => decompiler::render_param(rt, instance, index, -1),
             Opcode::Assign => expression(index, assign_compound, false),
             Opcode::Return => {
-                let expr = expression(index, context.compound, false);
+                let expr = expression(index, false, false);
                 if !expr.chars.is_empty() {
                     source_concat(&[&source_token!("return(").chars, &expr.chars, &[41]])
                 } else if parts.is_empty() {
@@ -7646,7 +7582,7 @@ fn native_render_line(
                 }
             }
             Opcode::GotoTrue | Opcode::GotoFalse => {
-                let condition = expression(index, context.compound, true);
+                let condition = expression(index, false, true);
                 let target = native_render_goto(scene, index, None)?;
                 if event.op == Opcode::GotoTrue {
                     source_concat(&[
@@ -7667,7 +7603,7 @@ fn native_render_line(
                 }
             }
             Opcode::Pop => {
-                let mut part = expression(index, context.compound, false);
+                let mut part = expression(index, false, false);
                 if !part.chars.is_empty() && !saw_command {
                     part = empty_source();
                 }
@@ -7678,7 +7614,7 @@ fn native_render_line(
                         Opcode::Command | Opcode::Gosub | Opcode::GosubStr
                     )
                 {
-                    part = expression(index - 1, context.compound, false);
+                    part = expression(index - 1, false, false);
                 }
                 part
             }
@@ -7694,7 +7630,7 @@ fn native_render_line(
                 if next.is_some_and(|next| scene.events[next].op == Opcode::Pop) {
                     continue;
                 }
-                expression(index, context.compound, false)
+                expression(index, false, false)
             }
             _ => continue,
         };
@@ -7940,9 +7876,8 @@ fn native_restore_empty_lines(
 fn analyze_decompile_scene(
     tables: &NativeTables,
     scene: &DecompileScene,
-    meta: &V,
 ) -> Result<SceneAnalysis, Failure> {
-    let local = decompiler::build_local_command_index(meta, &scene.pack.commands)?;
+    let local = decompiler::build_local_command_index(&scene.meta, &scene.pack.commands)?;
     let mut returns = Vec::new();
     let mut calls: HashMap<i64, CommandCall> = HashMap::new();
     for event in scene.events.iter() {
@@ -8119,11 +8054,7 @@ fn native_build_hints(
                 Some(analysis) => analysis.clone(),
                 None => {
                     validate_decompile_strings(&scene)?;
-                    Arc::new(analyze_decompile_scene(
-                        &config.native_tables,
-                        &scene,
-                        &record_get(&bundle, "meta")?,
-                    )?)
+                    Arc::new(analyze_decompile_scene(&config.native_tables, &scene)?)
                 }
             };
             for (id, info) in &analysis.calls {
@@ -8172,10 +8103,6 @@ fn native_build_hints(
     Ok(Some(hints))
 }
 
-#[derive(Clone, Copy, Default)]
-struct ParserContext {
-    render: RenderContext,
-}
 struct SourceParser<'a> {
     rt: &'a Runtime,
     instance: &'a DecompilerState,
@@ -8183,7 +8110,6 @@ struct SourceParser<'a> {
 }
 
 type GuardedBody = (usize, Vec<SourceLine>, Option<Vec<SourceText>>);
-type SplitRegion = (Vec<SourceLine>, Vec<SourceText>, Option<usize>);
 type SourceStatement = (Vec<SourceLine>, usize);
 type ParsedBody = (Vec<SourceLine>, Option<Vec<SourceText>>, bool);
 struct IfClause {
@@ -8270,7 +8196,7 @@ impl<'a> SourceParser<'a> {
         }
         Ok(lines)
     }
-    fn expression(&self, index: usize, context: ParserContext, condition: bool) -> SourceText {
+    fn expression(&self, index: usize, condition: bool) -> SourceText {
         let annotations = &self.instance.annotations;
         let expression = if condition {
             annotations[index].condition.clone()
@@ -8278,15 +8204,15 @@ impl<'a> SourceParser<'a> {
             annotations[index].expr.as_ref().map(ExpressionText::source)
         }
         .unwrap_or_else(empty_source);
-        native_expression_source(self.rt, &expression, context.render.compound, condition)
+        native_expression_source(self.rt, &expression, false, condition)
     }
 
     fn raw(&self, index: usize, context: ParserContext) -> Result<SourceStatement, Failure> {
         let event = &self.scene.events[index];
         let text = match event.op {
-            Opcode::Goto => native_render_goto(&self.scene, index, Some(context.render))?,
+            Opcode::Goto => native_render_goto(&self.scene, index, Some(context))?,
             Opcode::GotoTrue | Opcode::GotoFalse => {
-                let expression = self.expression(index, context, true);
+                let expression = self.expression(index, true);
                 let target = native_render_goto(&self.scene, index, None)?;
                 if event.op == Opcode::GotoTrue {
                     source_concat(&[
@@ -8307,16 +8233,14 @@ impl<'a> SourceParser<'a> {
                 }
             }
             Opcode::Return => {
-                let expression = self.expression(index, context, false);
+                let expression = self.expression(index, false);
                 if expression.chars.is_empty() {
                     source_token!("return")
                 } else {
                     source_concat(&[&source_token!("return(").chars, &expression.chars, &[41]])
                 }
             }
-            Opcode::DecProp => {
-                decompiler::render_param(self.rt, self.instance, index, -1, context.render)
-            }
+            Opcode::DecProp => decompiler::render_param(self.rt, self.instance, index, -1),
             _ => empty_source(),
         };
         Ok((
@@ -8332,195 +8256,22 @@ impl<'a> SourceParser<'a> {
         ))
     }
 
-    fn line(
-        &self,
-        start: usize,
-        end: usize,
-        context: ParserContext,
-    ) -> Result<(bool, SourceText), Failure> {
-        let key = RenderKey {
-            start,
-            end,
-            context: context.render,
-        };
-        if let Some(value) = self.instance.render_cache.borrow().get(&key) {
-            return Ok(value.clone());
-        }
-        let (start, end) = self.scene.trim(start, end);
-        let value = (
-            start < end,
-            if start < end {
-                native_render_line(
-                    self.rt,
-                    self.instance,
-                    &self.scene,
-                    start,
-                    end,
-                    context.render,
-                )?
-            } else {
-                empty_source()
-            },
-        );
-        self.instance
-            .render_cache
-            .borrow_mut()
-            .insert(key, value.clone());
-        Ok(value)
-    }
     fn simple(
         &self,
         start: usize,
-        end: i64,
+        next: usize,
         context: ParserContext,
-        inline: bool,
-    ) -> Result<(Option<SourceText>, Vec<SourceLine>, usize), Failure> {
-        let has_nl = self.scene.events[start].op == Opcode::Nl;
-        let statement = start + usize::from(has_nl);
-        let stop = self.scene.end(end);
-        let next = if statement >= stop {
-            statement
-        } else {
-            self.scene.next_nl[statement].min(stop)
-        };
-        let (has_ops, line) = self.line(statement, next, context)?;
-        if inline {
-            let event = &self.scene.events[start];
-            let mut labels = self.scene.active_labels(self.instance, start)?;
-            if !labels.is_empty()
-                && self
-                    .instance
-                    .suppressed
-                    .borrow()
-                    .values
-                    .contains(&event.offset)
-            {
-                labels.retain(|label| label.z);
-            }
-            if !labels.is_empty()
-                && (!has_nl
-                    || start == 0
-                    || self.scene.events[start - 1].op != Opcode::Nl
-                    || self.scene.events[start - 1].line != event.line
-                    || labels.iter().any(|label| label.z))
-            {
-                return Ok((None, vec![], start));
-            }
-            if has_ops
-                && line
-                    .chars
-                    .iter()
-                    .any(|code| matches!(*code, 10 | 123 | 125))
-                && line != source_token!("continue")
-                && line != source_token!("break")
-            {
-                return Ok((None, vec![], start));
-            }
-            if !labels.is_empty() {
-                let mut parts = native_label_tokens(&labels);
-                if !line.chars.is_empty() {
-                    parts.push(line);
-                }
-                return Ok((Some(source_join(&parts, "\t")), vec![], next));
-            }
-            return Ok((Some(line), vec![], next));
-        }
-        let lines = if line.chars.is_empty() {
-            vec![]
-        } else {
-            vec![SourceLine::new(line, None)]
-        };
-        let lines = if has_nl {
-            self.with_event(start, lines)?
-        } else {
-            lines
-        };
-        Ok((None, lines, next))
-    }
-    async fn inline_statement<'s>(
-        &'s self,
-        executor: crate::compile_backend::Executor<'s>,
-        start: usize,
-        end: i64,
-        context: ParserContext,
-    ) -> Result<(Option<SourceText>, usize), Failure> {
-        let (line, _, next) = self.simple(start, end, context, true)?;
-        if line.is_some() && next > start {
-            return Ok((line, next));
-        }
-        if self.scene.events[start].op != Opcode::Nl {
-            return Ok((None, start));
-        }
-        let (lines, next) = self
-            .statement(executor.clone(), start, end, context)
-            .await?;
-        if next <= start {
-            return Ok((None, start));
-        }
-        let mut texts = vec![];
-        let mut targets = vec![];
-        for line in lines {
-            let text = trim_source(&line.text);
-            if text.chars.is_empty() {
-                continue;
-            }
-            if label_definition(&text).is_some() {
-                return Ok((None, start));
-            }
-            texts.push(text);
-            if let Some(target) = line.target {
-                targets.push(target);
-            }
-        }
-        if texts.len() == 1 {
-            return Ok((texts.pop(), next));
-        }
-        let structured = texts.first().is_some_and(|text| {
-            ["if(", "elseif(", "else{", "while(", "for("]
-                .iter()
-                .any(|prefix| text.starts_with(prefix))
-        });
-        if !texts.is_empty()
-            && texts[0].chars.last() == Some(&123)
-            && texts.last() == Some(&source("}"))
-            && structured
-            && !targets.is_empty()
-            && targets.iter().all(|target| *target == targets[0])
-        {
-            let inner = source_join(&texts[1..texts.len() - 1], "\t");
-            return Ok((
-                Some(source_concat(&[&texts[0].chars, &inner.chars, &[125]])),
-                next,
-            ));
-        }
-        Ok((None, start))
-    }
-    async fn inline_block<'s>(
-        &'s self,
-        executor: crate::compile_backend::Executor<'s>,
-        start: usize,
-        end: i64,
-        context: ParserContext,
-    ) -> Result<Option<Vec<SourceText>>, Failure> {
+    ) -> Result<SourceStatement, Failure> {
+        let (first, stop) = self.scene.trim(start + 1, next);
         let mut lines = vec![];
-        let mut index = start;
-        let stop = self.scene.end(end);
-        while index < stop {
-            let (line, next) = self
-                .inline_statement(executor.clone(), index, end, context)
-                .await?;
-            let Some(line) = line else {
-                return Ok(None);
-            };
-            if next <= index {
-                return Ok(None);
-            }
+        if first < stop {
+            let line =
+                native_render_line(self.rt, self.instance, &self.scene, first, stop, context)?;
             if !line.chars.is_empty() {
-                lines.push(line);
+                lines.push(SourceLine::new(line, None));
             }
-            index = next;
         }
-        Ok(Some(lines))
+        Ok((self.with_event(start, lines)?, next))
     }
     async fn body<'s>(
         &'s self,
@@ -8579,7 +8330,6 @@ impl<'a> SourceParser<'a> {
         guard: usize,
         exit: i64,
         continue_offset: i64,
-        context: ParserContext,
         line: Option<i64>,
     ) -> Result<Option<GuardedBody>, Failure> {
         let out = self
@@ -8593,11 +8343,8 @@ impl<'a> SourceParser<'a> {
             return Ok(None);
         };
         let context = ParserContext {
-            render: RenderContext {
-                continue_offset: Some(continue_offset),
-                break_offset: Some(exit),
-                ..context.render
-            },
+            continue_offset: Some(continue_offset),
+            break_offset: Some(exit),
         };
         let (body, mut inline, _) = self
             .body(
@@ -8614,44 +8361,6 @@ impl<'a> SourceParser<'a> {
         Ok(Some((out, body, inline)))
     }
 
-    fn split_region(
-        &self,
-        start: usize,
-        end: i64,
-        context: ParserContext,
-        line: Option<i64>,
-    ) -> Result<Option<SplitRegion>, Failure> {
-        let mut prefix = vec![];
-        let mut inline = vec![];
-        let mut inline_start = None;
-        let mut index = start;
-        let stop = self.scene.end(end);
-        while index < stop {
-            if self.scene.events[index].line == line {
-                let (text, _, next) = self.simple(index, end, context, true)?;
-                if let Some(text) = text.filter(|_| next > index) {
-                    if !text.chars.is_empty() {
-                        inline.push(text);
-                        inline_start.get_or_insert(index);
-                    }
-                    index = next;
-                    continue;
-                }
-            }
-            let (_, lines, next) = self.simple(index, end, context, false)?;
-            let lines = if self.scene.events[index].op != Opcode::Nl {
-                self.with_event(index, lines)?
-            } else {
-                lines
-            };
-            if next <= index {
-                return Ok(None);
-            }
-            prefix.extend(lines);
-            index = next;
-        }
-        Ok(Some((prefix, inline, inline_start)))
-    }
     async fn match_command<'s>(
         &'s self,
         executor: crate::compile_backend::Executor<'s>,
@@ -8704,9 +8413,7 @@ impl<'a> SourceParser<'a> {
             .parameters
             .into_iter()
             .enumerate()
-            .map(|(id, index)| {
-                decompiler::render_param(self.rt, self.instance, index, id as i64, context.render)
-            })
+            .map(|(id, index)| decompiler::render_param(self.rt, self.instance, index, id as i64))
             .collect::<Vec<_>>();
         let mut form = declaration_form_source(self.rt, ret, None);
         if self.instance.preserve_string_pool && !self.instance.string_pool_carrier.get() {
@@ -8751,7 +8458,6 @@ impl<'a> SourceParser<'a> {
                 guard,
                 exit,
                 loop_offset,
-                context,
                 self.scene.events[start].line,
             )
             .await?
@@ -8762,7 +8468,7 @@ impl<'a> SourceParser<'a> {
         self.suppress(exit);
         let head = source_concat(&[
             &source_token!("while(").chars,
-            &self.expression(guard, context, true).chars,
+            &self.expression(guard, true).chars,
             &[41],
         ]);
         let multiline = inline.is_none();
@@ -8776,167 +8482,103 @@ impl<'a> SourceParser<'a> {
         let (out, next) = self.append_trampolines(out, out_index, end, context)?;
         Ok(Some((self.with_event(start, out)?, next)))
     }
-    async fn match_for<'s>(
+    async fn parse_for<'s>(
         &'s self,
         executor: crate::compile_backend::Executor<'s>,
         start: usize,
         end: i64,
         context: ParserContext,
-    ) -> Result<Option<SourceStatement>, Failure> {
-        let first = self.scene.skip_selection(start + 1, end);
-        let stop = self.scene.end(end);
-        let goto = self
-            .scene
-            .next_goto
-            .get(first)
-            .copied()
-            .unwrap_or(self.scene.events.len());
-        if goto >= stop {
-            return Ok(None);
+        candidate: &'s ForLoop,
+    ) -> Result<SourceStatement, Failure> {
+        let ForLoop { jump, guard } = *candidate;
+        let events = &self.scene.events;
+        let loop_offset = events[jump + 1].offset;
+        let condition = events[jump]
+            .target
+            .ok_or_else(|| Failure("for condition missing".into()))?;
+        let exit = events[guard]
+            .target
+            .ok_or_else(|| Failure("loop end missing".into()))?;
+        if exit > end {
+            return Err(Failure("for loop crosses block boundary".into()));
         }
-        let Some(candidate) = self.instance.candidates.get(&goto) else {
-            return Ok(None);
+        let loop_context = ParserContext {
+            continue_offset: Some(loop_offset),
+            break_offset: Some(exit),
         };
-        let ForCandidate {
-            guard,
-            loop_offset,
-            condition_offset,
-        } = *candidate;
-        if guard >= stop {
-            return Ok(None);
+        for offset in [loop_offset, condition, exit] {
+            self.suppress(offset);
         }
-        if first != goto && self.scene.for_blockers[goto] != self.scene.for_blockers[first] {
-            return Ok(None);
-        }
-        let offsets = [
-            &self.instance.suppressed,
-            &self.instance.placed,
-            &self.instance.for_headers,
-        ];
-        let counts = offsets.map(|group| group.borrow().order.len());
-        let carrier = self.instance.string_pool_carrier.get();
-        let result = async {
-            let offset = self.scene.events[goto].offset;
-            let exit = self.scene.events[guard]
-                .target
-                .ok_or_else(|| Failure("for target missing".into()))?;
-            let Some((out_index, body, inline)) = self
-                .guarded_body(
-                    executor.clone(),
-                    guard,
-                    exit,
-                    loop_offset,
-                    context,
-                    self.scene.events[start].line,
-                )
-                .await?
-            else {
-                return Ok(None);
-            };
-            let line = self.scene.events[goto].line;
-            let mut head_event = goto;
-            let mut prefix = vec![];
-            let mut inline_prefix = vec![];
-            let mut init = vec![];
-            if first != goto {
-                let mut header = None;
-                let mut nl = self.scene.next_nl[start];
-                while nl + 1 < goto {
-                    if self.scene.events[nl + 1].op == Opcode::Nl
-                        && self.scene.events[nl].line == line
-                        && self.scene.events[nl + 1].line == line
-                        && (nl == start
-                            || self.scene.events[nl - 1].op != Opcode::Nl
-                            || self.scene.events[nl - 1].line != line)
-                    {
-                        header = Some(nl);
-                    }
-                    nl = self.scene.next_nl[nl + 1];
+        self.instance
+            .for_headers
+            .borrow_mut()
+            .insert(events[start].offset);
+        let first = self.scene.skip_selection(start + 1, end);
+        let init = self
+            .block(executor.clone(), first, events[jump].offset, loop_context)
+            .await?;
+        let update = self
+            .block(executor.clone(), jump + 1, condition, loop_context)
+            .await?;
+        let mut target = events[start].line;
+        let mut header = vec![];
+        let mut head = Vec::new();
+        let condition = source_concat(&[
+            &source_token!(", ").chars,
+            &self.expression(guard, true).chars,
+            &source_token!(", ").chars,
+        ]);
+        for (prefix, lines) in [(source("for("), init), (condition, update)] {
+            head.extend_from_slice(&prefix.chars);
+            let mut parts = vec![];
+            for line in lines {
+                let mut text = trim_source(&line.text);
+                if let Some(label) = label_definition(&text)
+                    && !label.label.z
+                    && self
+                        .scene
+                        .label_offsets
+                        .get(label.label.id as usize)
+                        .is_some_and(|offset| self.instance.suppressed.borrow().contains(offset))
+                {
+                    text = definition_tail(&text, label);
                 }
-                let split = if let Some(header) = header {
-                    let Some((lines, texts, _)) =
-                        self.split_region(first, self.scene.events[header].offset, context, line)?
-                    else {
-                        return Ok(None);
-                    };
-                    prefix = lines;
-                    inline_prefix = texts;
-                    head_event = header;
-                    self.split_region(header + 1, offset, context, line)?
-                } else {
-                    self.split_region(first, offset, context, line)?
-                };
-                let Some((lines, texts, inline_start)) = split else {
-                    return Ok(None);
-                };
-                prefix.extend(lines);
-                init = texts;
-                if header.is_none() {
-                    if init.len() > 1 {
-                        inline_prefix = init[..init.len() - 1].to_vec();
-                        init = init[init.len() - 1..].to_vec();
-                    }
-                    if let Some(index) = inline_start {
-                        head_event = index;
-                    }
+                if text.chars.is_empty() {
+                    continue;
                 }
+                if line.target.is_some() && line.target != target {
+                    head.extend_from_slice(&source_join(&parts, "\t").chars);
+                    if head.last() == Some(&32) {
+                        head.pop();
+                    }
+                    header.push(SourceLine::new(
+                        Arc::new(Text::new(std::mem::take(&mut head))),
+                        target,
+                    ));
+                    parts.clear();
+                    target = line.target;
+                }
+                parts.push(text);
             }
-            let loop_index = goto + 1;
-            let loop_lines = if self.scene.events[loop_index].offset >= condition_offset {
-                vec![]
-            } else {
-                self.suppress(loop_offset);
-                let Some(lines) = self
-                    .inline_block(executor.clone(), loop_index, condition_offset, context)
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                lines
-            };
-            for offset in [loop_offset, condition_offset, exit] {
-                self.suppress(offset);
-            }
-            let mut head = source_concat(&[
-                &source_token!("for(").chars,
-                &source_join(&init, "\t").chars,
-                &source_token!(", ").chars,
-                &self.expression(guard, context, true).chars,
-                &source_token!(", ").chars,
-                &source_join(&loop_lines, "\t").chars,
-                &[41],
-            ]);
-            if !inline_prefix.is_empty() {
-                inline_prefix.push(head);
-                head = source_join(&inline_prefix, "\t");
-            }
-            let multiline = inline.is_none();
-            let mut out = wrap_source_block(head, body, inline);
-            if multiline {
-                out.splice(
-                    out.len() - 1..,
-                    self.with_event(out_index - 1, vec![SourceLine::new(source("}"), None)])?,
-                );
-            }
-            if head_event != start {
-                prefix = self.with_event(start, prefix)?;
-            }
-            prefix.extend(self.with_event(head_event, out)?);
-            let (out, next) = self.append_trampolines(prefix, out_index, end, context)?;
-            self.instance
-                .for_headers
-                .borrow_mut()
-                .insert(self.scene.events[head_event].offset);
-            Ok(Some((out, next)))
+            head.extend_from_slice(&source_join(&parts, "\t").chars);
         }
-        .await;
-        if !matches!(result, Ok(Some(_))) {
-            for (group, count) in offsets.into_iter().zip(counts) {
-                group.borrow_mut().rewind(count);
-            }
-            self.instance.string_pool_carrier.set(carrier);
+        head.push(41);
+        let (out_index, body, inline) = self
+            .guarded_body(executor.clone(), guard, exit, loop_offset, target)
+            .await?
+            .ok_or_else(|| Failure("for loop tail missing".into()))?;
+        let multiline = inline.is_none();
+        let mut out = wrap_source_block(Arc::new(Text::new(head)), body, inline);
+        if multiline {
+            out.splice(
+                out.len() - 1..,
+                self.with_event(out_index - 1, vec![SourceLine::new(source("}"), None)])?,
+            );
         }
-        result
+        out[0].target = target;
+        header.extend(out);
+        let (out, next) = self.append_trampolines(header, out_index, end, context)?;
+        Ok((self.with_event(start, out)?, next))
     }
 
     async fn match_switch<'s>(
@@ -8973,7 +8615,7 @@ impl<'a> SourceParser<'a> {
                 if guard <= head + 1 || self.scene.events[guard - 1].op != Opcode::Operate2 {
                     return Ok(None);
                 }
-                let expr = self.expression(guard - 1, context, false);
+                let expr = self.expression(guard - 1, false);
                 let Some((left, right)) =
                     self.rt
                         .memo
@@ -9007,7 +8649,7 @@ impl<'a> SourceParser<'a> {
                     .as_ref()
                     .is_none_or(|value: &SourceText| value.chars.is_empty())
                 {
-                    condition = Some(self.expression(head, context, false));
+                    condition = Some(self.expression(head, false));
                 }
                 if self
                     .scene
@@ -9176,7 +8818,7 @@ impl<'a> SourceParser<'a> {
             });
         }
         blocks.sort_by_key(|case| (case.sort_line.unwrap_or(1 << 30), case.order));
-        let expr = native_expression_source(self.rt, &condition, context.render.compound, true);
+        let expr = native_expression_source(self.rt, &condition, false, true);
         let mut out = vec![SourceLine::new(
             source_concat(&[
                 &source_token!("switch(").chars,
@@ -9187,7 +8829,7 @@ impl<'a> SourceParser<'a> {
         )];
         for case in blocks {
             let head = if let Some(value) = &case.value {
-                let expr = native_expression_source(self.rt, value, context.render.compound, false);
+                let expr = native_expression_source(self.rt, value, false, false);
                 source_concat(&[&source_token!("    case(").chars, &expr.chars, &[41]])
             } else {
                 source_token!("    default")
@@ -9246,30 +8888,13 @@ impl<'a> SourceParser<'a> {
             self.scene.next_nl[first].min(stop)
         };
         let position = self.scene.skip_selection(first, end);
-        let goto = self
-            .scene
-            .next_goto
-            .get(position)
-            .copied()
-            .unwrap_or(self.scene.events.len());
-        let possible_for = goto < stop
-            && self
-                .instance
-                .candidates
-                .get(&goto)
-                .is_some_and(|candidate| candidate.guard < stop);
+        if let Some(candidate) = self.instance.for_loops.get(&start) {
+            return executor
+                .call(self.parse_for(executor.clone(), start, end, context, candidate))
+                .await;
+        }
         if next == first {
-            if self.scene.events.get(start).map(|event| event.line)
-                == self.scene.events.get(first).map(|event| event.line)
-                && possible_for
-                && let Some(value) = executor
-                    .call(self.match_for(executor.clone(), start, end, context))
-                    .await?
-            {
-                return Ok(value);
-            }
-            let (_, lines, next) = self.simple(start, end, context, false)?;
-            return Ok((lines, next));
+            return self.simple(start, next, context);
         }
         if self
             .scene
@@ -9278,13 +8903,6 @@ impl<'a> SourceParser<'a> {
             .is_some_and(|event| event.op == Opcode::Goto)
             && let Some(value) = executor
                 .call(self.match_command(executor.clone(), start, end, context))
-                .await?
-        {
-            return Ok(value);
-        }
-        if possible_for
-            && let Some(value) = executor
-                .call(self.match_for(executor.clone(), start, end, context))
                 .await?
         {
             return Ok(value);
@@ -9350,8 +8968,7 @@ impl<'a> SourceParser<'a> {
         {
             return Ok(value);
         }
-        let (_, lines, next) = self.simple(start, end, context, false)?;
-        Ok((lines, next))
+        self.simple(start, next, context)
     }
 
     fn append_trampolines(
@@ -9429,7 +9046,7 @@ impl<'a> SourceParser<'a> {
             let same = same && self.scene.active_labels(self.instance, tail)?.is_empty();
             clauses.push(IfClause {
                 tail: Some(tail),
-                condition: Some(self.expression(guard, context, true)),
+                condition: Some(self.expression(guard, true)),
                 body,
                 inline,
                 line: self.scene.events[current].line,

@@ -74,7 +74,7 @@ def _decode_gameexe_payload(payload, exe_el=b""):
     if exe_el:
         payload = payload.copy()
         xor_cycle_inplace(payload, exe_el)
-    raw = lzss_unpack(bytes(payload))
+    raw = lzss_unpack(bytes(payload), require_complete=bool(exe_el))
     text = raw.decode("utf-16le")
     ok, normalized = IniFileAnalizer().analize(text, check_assignments=bool(exe_el))
     text_with_lf = text.replace("\r\n", "\n").replace("\r", "\n")
