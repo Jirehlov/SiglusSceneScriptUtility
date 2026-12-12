@@ -202,7 +202,7 @@ impl IaData {
         }
     }
 
-    pub fn record_replacement_usage(&mut self, names: &[String]) {
+    pub fn record_replacement_usage(&mut self, names: &HashSet<String>) {
         for name in names {
             self.record_named_usage(name);
         }
@@ -276,14 +276,18 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
                             .into_iter()
                             .map(|point| {
                                 point.and_then(|point| {
-                                    self.input_source_map.get(point.index).copied().flatten()
+                                    self.input_source_map
+                                        .get(point.index as usize)
+                                        .copied()
+                                        .flatten()
                                 })
                             })
                             .collect();
                     }
                     if self.input_source_map.is_empty() {
+                        let source_id = u32::try_from(self.source_id).map_err(|_| ())?;
                         for point in source_map.iter_mut().flatten() {
-                            point.source_id = self.source_id;
+                            point.source_id = source_id;
                         }
                     }
                     self.source_map = source_map.into();
@@ -653,9 +657,9 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
                 if mapped {
                     return NameSpan {
                         source_id: first.source_id as isize,
-                        line: first.line,
-                        start_char: min_column,
-                        end_char: max_column + 1,
+                        line: first.line as usize,
+                        start_char: min_column as usize,
+                        end_char: max_column as usize + 1,
                     };
                 }
             }
@@ -1190,7 +1194,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
                 &mut iad.form_table,
                 &self.parent_form,
                 name.clone(),
-                form,
+                &form,
                 create_elm_code(iad.codes.elm.owner_user_prop, 0, id),
             );
             if self.sidecar {
@@ -1262,7 +1266,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
                     kind: super::form_table::ElementKind::Command,
                     code: create_elm_code(iad.codes.elm.owner_user_cmd, 0, id),
                     name: name.clone(),
-                    form,
+                    form: iad.form_table.form_code_of(&form),
                     arg_lists: vec![(0, ArgList { arg_list: arg_info })],
                     named_args: None,
                     origin: "inc".to_string(),
@@ -1299,7 +1303,7 @@ pub fn add_user_property_to_form_table(
     form_table: &mut FormTable,
     parent_form: &str,
     name: String,
-    form: String,
+    form: &str,
     code: i32,
 ) {
     form_table.add(
@@ -1308,7 +1312,7 @@ pub fn add_user_property_to_form_table(
             kind: super::form_table::ElementKind::Property,
             code,
             name,
-            form,
+            form: form_table.form_code_of(form),
             arg_lists: Vec::new(),
             named_args: None,
             origin: "inc".to_string(),

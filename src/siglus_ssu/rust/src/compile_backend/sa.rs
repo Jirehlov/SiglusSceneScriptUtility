@@ -1,7 +1,7 @@
 use super::Executor;
 use super::ast::{
-    Argument, ArgumentList, AstNode, AstPayload, ElementNameAtom, ElementPart, FormSpec, GotoKind,
-    IfBranch, NameAtom, Parameter, SwitchCase,
+    Argument, ArgumentList, AstNode, AstPayload, CommandHeader, ElementNameAtom, ElementPart,
+    FormSpec, GotoKind, IfBranch, NameAtom, Parameter, SwitchCase,
 };
 use super::codes::RuntimeCodes;
 use super::form_table::{ArgInfo, ArgList, ElementInfo, ElementKind, create_elm_code};
@@ -236,6 +236,24 @@ impl<'lex, 'src> SyntaxAnalyzer<'lex, 'src> {
         .then_some((index + 1, atom))
     }
 
+    fn standalone_literal(
+        &self,
+        index: usize,
+        minimum_precedence: i32,
+    ) -> Option<(usize, AstNode<'src>)> {
+        let (next, atom) = self.parse_literal(index)?;
+        if self
+            .binary_operator(next)
+            .is_some_and(|(_, _, precedence)| precedence > minimum_precedence)
+        {
+            return None;
+        }
+        Some((
+            next,
+            AstNode::from_atom(atom.clone(), AstPayload::Literal { atom }),
+        ))
+    }
+
     fn unary_operator(&self, index: usize) -> Option<(usize, i32)> {
         let atom_type = self.atom_type(index);
         [
@@ -346,14 +364,10 @@ macro_rules! parse_step {
     ($state:ident, $executor:ident, parse_expression(index = $index:expr, minimum_precedence = $minimum:expr $(,)?)) => {{
         let index = $index;
         let minimum_precedence = $minimum;
-        if let Some((session, atom)) = $state.syntax.parse_literal(index)
-            && $state.syntax.binary_operator(session)
-                .is_none_or(|(_, _, precedence)| precedence <= minimum_precedence)
-        {
+        if let Some(value) = $state.syntax.standalone_literal(index, minimum_precedence) {
             $state.syntax.start_expression(index);
-            let node = AstNode::from_atom(atom.clone(), AstPayload::Literal { atom });
             $state.syntax.finish_expression(index, true);
-            Ok(Some((session, node)))
+            Ok(Some(value))
         } else {
             let (result, session) = $executor.call(
                 $state.parse_tracked_expression($executor.clone(), index, minimum_precedence)
@@ -903,7 +917,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                         kind: ElementKind::Command,
                         code: create_elm_code(self.iad.codes.elm.owner_user_cmd, 0, id),
                         name: name.to_owned(),
-                        form: form.name.clone(),
+                        form: self.iad.form_table.form_code_of(&form.name),
                         arg_lists,
                         named_args: None,
                         origin: "user".to_string(),
@@ -916,12 +930,14 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                 self.syntax.node(
                     index,
                     AstPayload::DefCommand {
-                        name,
-                        name_atom: NameAtom {
-                            id: name_atom.id,
-                            line: name_atom.line,
-                        },
-                        form,
+                        header: Box::new(CommandHeader {
+                            name,
+                            name_atom: NameAtom {
+                                id: name_atom.id,
+                                line: name_atom.line,
+                            },
+                            form,
+                        }),
                         command_id,
                         parameters,
                         body,
@@ -1494,18 +1510,22 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
         let result = {
             let (mut pos, mut expression) = if self.syntax.unary_operator(index).is_some() {
                 let mut operators = Vec::new();
-                let mut nested_indices = Vec::new();
                 let mut pos = index;
                 while let Some((next, operator)) = self.syntax.unary_operator(pos) {
                     operators.push((operator, self.syntax.atom(pos).line));
-                    nested_indices.push(next);
                     self.syntax.start_expression(next);
                     pos = next;
                 }
                 let unary_precedence = self.syntax.codes.unary_precedence;
-                let result = parse_step!(@queued self, executor, parse_expression_inner(index = pos, minimum_precedence = unary_precedence));
+                let result = if let Some(value) =
+                    self.syntax.standalone_literal(pos, unary_precedence)
+                {
+                    Ok(Some(value))
+                } else {
+                    parse_step!(@queued self, executor, parse_expression_inner(index = pos, minimum_precedence = unary_precedence))
+                };
                 let successful = matches!(&result, Ok(Some(_)));
-                for nested in nested_indices.into_iter().rev() {
+                for nested in (index + 1..=pos).rev() {
                     self.syntax.finish_expression(nested, successful);
                 }
                 let Some((after_value, value)) = parse_try!(self, result) else {
@@ -1605,16 +1625,13 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                     self,
                 );
             }
-            if let Some(value) = parse_try!(
-                self,
-                parse_step!(self, executor, parse_expression_list(index = index))
-            ) {
-                return (Ok(Some(value)), self);
+            let kind = self.syntax.atom_type(index);
+            let tokens = &self.syntax.codes.la;
+            if kind == tokens.open_bracket {
+                return self.parse_expression_list(executor, index).await;
             }
-            if let Some(value) =
-                parse_try!(self, parse_step!(self, executor, parse_goto(index = index)))
-            {
-                return (Ok(Some(value)), self);
+            if [tokens.goto, tokens.gosub, tokens.gosubstr].contains(&kind) {
+                return self.parse_goto(executor, index).await;
             }
             if let Some((next, atom)) = self.syntax.parse_literal(index) {
                 return (
@@ -1701,11 +1718,15 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             ) else {
                 return (Ok(None), self);
             };
-            let mut elements = vec![first];
-            while self.syntax.atom_type_is_any(
-                pos,
-                &[self.syntax.codes.la.open_bracket, self.syntax.codes.la.dot],
-            ) {
+            let continuation = [self.syntax.codes.la.open_bracket, self.syntax.codes.la.dot];
+            let mut elements =
+                Vec::with_capacity(if self.syntax.atom_type_is_any(pos, &continuation) {
+                    3
+                } else {
+                    1
+                });
+            elements.push(first);
+            while self.syntax.atom_type_is_any(pos, &continuation) {
                 let Some((next, element)) = parse_try!(
                     self,
                     parse_step!(self, executor, parse_element(index = pos, top = false))
@@ -1792,10 +1813,14 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                 return (Ok(None), self);
             };
             let name = self.syntax.unknown_name(&name_atom);
-            let (next, args) = parse_try!(
-                self,
-                parse_step!(self, executor, parse_argument_list(index = pos))
-            );
+            let (next, args) = if self.syntax.atom_type(pos) == self.syntax.codes.la.open_paren {
+                parse_try!(
+                    self,
+                    parse_step!(self, executor, parse_argument_list(index = pos))
+                )
+            } else {
+                (pos, ArgumentList::default())
+            };
             Ok(Some((
                 next,
                 ElementPart {
@@ -1842,6 +1867,20 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                     return (self.syntax.fail("TNMSERR_SA_EXP_ILLEGAL", pos), self);
                 };
                 named_count += usize::from(argument.name.is_some());
+                if args.is_empty()
+                    && self.syntax.atom_type(next) == self.syntax.codes.la.close_paren
+                {
+                    return (
+                        Ok((
+                            next + 1,
+                            ArgumentList {
+                                args: vec![argument],
+                                named_count,
+                            },
+                        )),
+                        self,
+                    );
+                }
                 args.push(argument);
                 pos = next;
                 if let Some((next, _close)) =

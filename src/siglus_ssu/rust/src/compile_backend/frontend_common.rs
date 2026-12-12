@@ -51,11 +51,11 @@ impl Default for TextCommentOptions {
 
 #[derive(Clone, Copy)]
 pub struct SourcePoint {
-    pub line: usize,
-    pub column: usize,
-    pub index: usize,
-    pub source_id: usize,
-    pub read_origin: usize,
+    pub line: u32,
+    pub column: u32,
+    pub index: u32,
+    pub source_id: u32,
+    pub read_origin: u32,
 }
 
 pub struct TextCommentResult {
@@ -98,7 +98,15 @@ pub fn scan_text_comments(
     let mut line = 1usize;
     let mut column = 0usize;
     let mut block_line = 1usize;
-    let mut source_map = options.with_map.then(Vec::new);
+    if options.with_map && text.len() >= u32::MAX as usize {
+        return Err(TextCommentError {
+            line,
+            message: "Source map too large.",
+        });
+    }
+    let mut source_map = options
+        .with_map
+        .then(|| Vec::with_capacity(text.chars().count()));
     let mut i = 0usize;
     while let Some(mut ch) = chars.next() {
         if ch == '\r' && options.normalize_line_endings {
@@ -234,9 +242,9 @@ pub fn scan_text_comments(
         }
         if let Some(source_map) = source_map.as_mut() {
             source_map.push(Some(SourcePoint {
-                line: source_line,
-                column: source_column,
-                index: i,
+                line: source_line as u32,
+                column: source_column as u32,
+                index: i as u32,
                 source_id: 0,
                 read_origin: 0,
             }));

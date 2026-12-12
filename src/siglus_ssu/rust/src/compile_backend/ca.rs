@@ -5,7 +5,7 @@ use super::frontend_common::{
 use super::ia::IaData;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, PartialEq)]
@@ -203,6 +203,7 @@ pub struct File2Result {
     pub inc_source_map: Vec<Option<SourcePoint>>,
 }
 
+#[derive(Clone)]
 pub struct ReplaceUse {
     pub name: String,
     pub line: usize,
@@ -218,19 +219,29 @@ pub struct SceneExpansion {
     pub replace_uses: Vec<ReplaceUse>,
 }
 
+struct MacroSlot {
+    byte: usize,
+    point: usize,
+    index: usize,
+}
+
+struct MacroTemplate {
+    body: MappedText,
+    uses: std::ops::Range<usize>,
+}
+
 struct ExpansionText {
     text: Vec<char>,
     map: Option<Vec<Option<SourcePoint>>>,
     output: String,
     output_map: Option<Vec<Option<SourcePoint>>>,
+    slots: Vec<MacroSlot>,
 }
 impl ExpansionText {
     fn new(input: &str, source_map: Option<&[Option<SourcePoint>]>) -> Self {
-        let text = input
-            .chars()
-            .chain(std::iter::once('\0'))
-            .rev()
-            .collect::<Vec<_>>();
+        let mut text = Vec::with_capacity(input.chars().count() + 1);
+        text.push('\0');
+        text.extend(input.chars().rev());
         let map = source_map.map(|points| {
             let source_len = points.len().min(text.len());
             let mut values = Vec::with_capacity(text.len());
@@ -242,7 +253,8 @@ impl ExpansionText {
             text,
             map,
             output: String::with_capacity(input.len()),
-            output_map: source_map.map(|_| Vec::new()),
+            output_map: source_map.map(|points| Vec::with_capacity(points.len())),
+            slots: Vec::new(),
         }
     }
     fn len(&self) -> usize {
@@ -269,56 +281,75 @@ impl ExpansionText {
                 .collect()
         })
     }
-    fn replace<const SKIP_AFTER: bool>(
-        &mut self,
-        end: usize,
-        after: &str,
-        points: Option<Vec<Option<SourcePoint>>>,
-    ) -> usize {
-        let remaining = self.len() - end;
-        self.text.truncate(remaining);
-        self.text.extend(after.chars().rev());
+    fn emit(&mut self, end: usize, after: &str, points: Option<&[Option<SourcePoint>]>) {
+        self.text.truncate(self.len() - end);
+        self.output.push_str(after);
         if let Some(map) = &mut self.map {
             map.truncate(map.len() - end);
-            map.extend(points.unwrap().into_iter().rev());
-        }
-        if SKIP_AFTER {
-            self.len() - remaining
-        } else {
-            0
-        }
-    }
-    fn advance(&mut self, count: usize) {
-        let remaining = self.text.len() - count;
-        self.output.extend(self.text[remaining..].iter().rev());
-        self.text.truncate(remaining);
-        if let Some(map) = &mut self.map {
-            let remaining = map.len() - count;
             self.output_map
                 .as_mut()
                 .unwrap()
-                .extend(map[remaining..].iter().rev().copied());
-            map.truncate(remaining);
+                .extend_from_slice(points.unwrap());
+        }
+    }
+    fn emit_expanded(&mut self, end: usize, value: &MappedText) {
+        let offset = self.output.len();
+        let point = self.output_map.as_ref().map_or(0, Vec::len);
+        self.slots.extend(value.slots.iter().map(|slot| MacroSlot {
+            byte: offset + slot.byte,
+            point: point + slot.point,
+            index: slot.index,
+        }));
+        self.emit(end, &value.text, value.map.as_deref());
+    }
+    fn emit_template(&mut self, end: usize, body: &MappedText, values: &[MappedText]) {
+        self.text.truncate(self.len() - end);
+        let mut start = 0;
+        for slot in &body.slots {
+            self.output.push_str(&body.text[start..slot.byte]);
+            self.output.push_str(&values[slot.index].text);
+            start = slot.byte;
+        }
+        self.output.push_str(&body.text[start..]);
+        if let Some(map) = &mut self.map {
+            map.truncate(map.len() - end);
+            let output = self.output_map.as_mut().unwrap();
+            let points = body.map.as_ref().unwrap();
+            let mut start = 0;
+            for slot in &body.slots {
+                output.extend_from_slice(&points[start..slot.point]);
+                output.extend_from_slice(values[slot.index].map.as_ref().unwrap());
+                start = slot.point;
+            }
+            output.extend_from_slice(&points[start..]);
+        }
+    }
+    fn advance(&mut self) {
+        self.output.push(self.text.pop().unwrap());
+        if let Some(map) = &mut self.map {
+            self.output_map.as_mut().unwrap().push(map.pop().unwrap());
         }
     }
 }
 
 struct MappedText {
     text: String,
+    slots: Vec<MacroSlot>,
     map: Option<Vec<Option<SourcePoint>>>,
 }
 
 #[derive(Clone, Copy)]
 struct ParameterValues<'a> {
     names: &'a NameTree<usize>,
-    values: &'a [MappedText],
+    values: Option<&'a [MappedText]>,
 }
 
 pub struct CharacterAnalyzer<const TRACK_USAGE: bool = true> {
     pub error_line: usize,
     pub error_str: String,
     pub current_line: usize,
-    pub used_replacements: Vec<String>,
+    pub used_replacements: HashSet<String>,
+    macro_templates: HashMap<String, MacroTemplate>,
     pub sidecar: bool,
     pub read_flag_origins: Option<Vec<(usize, usize, usize)>>,
     macro_depth: usize,
@@ -331,7 +362,8 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
             error_line: 0,
             error_str: String::new(),
             current_line: 1,
-            used_replacements: Vec::new(),
+            used_replacements: HashSet::new(),
+            macro_templates: HashMap::new(),
             sidecar,
             read_flag_origins: None,
             macro_depth: 0,
@@ -411,7 +443,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
 
     pub fn analyze_file_2_with_stats<const COLLECT_STATS: bool>(
         &mut self,
-        input: &File1Result,
+        input: File1Result,
         ia_data: &IaData,
     ) -> Result<File2Result, ()> {
         let text = input.text.as_str();
@@ -421,10 +453,10 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         {
             self.current_line = 1 + text.bytes().filter(|byte| *byte == b'\n').count();
             return Ok(File2Result {
-                scene_text: input.text.clone(),
+                scene_text: input.text,
                 inc_text: String::new(),
                 stats: PreprocessStats::default(),
-                scene_source_map: input.source_map.clone(),
+                scene_source_map: input.source_map,
                 inc_source_map: Vec::new(),
             });
         }
@@ -529,7 +561,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                     }
                     let matched = ia_data.has_declared_name(&word);
                     if TRACK_USAGE {
-                        self.used_replacements.push(word);
+                        self.used_replacements.insert(word);
                     }
                     ifs[depth] = if matched { 1 } else { 2 };
                     i = next;
@@ -550,7 +582,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                     }
                     let matched = ia_data.has_declared_name(&word);
                     if TRACK_USAGE {
-                        self.used_replacements.push(word);
+                        self.used_replacements.insert(word);
                     }
                     ifs[depth] = next_elseif_ifdef_state(ifs[depth], matched);
                     i = next;
@@ -663,16 +695,13 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         })
     }
 
-    fn expand_macro(
+    fn parse_macro_arguments(
         &mut self,
         text: &ExpansionText,
         mut pos: usize,
         macro_def: &Replacement,
-        default_tree: &ReplaceTree,
-        parameters: Option<ParameterValues<'_>>,
-        read_origin: usize,
-    ) -> Result<(usize, MappedText), ()> {
-        let mut actual = Vec::new();
+    ) -> Result<(usize, Vec<MappedText>), ()> {
+        let mut actual = Vec::with_capacity(macro_def.args.defaults.len());
         if text.get(pos) == Some(&'(') {
             pos += 1;
             let mut start = pos;
@@ -732,6 +761,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                         actual.push(MappedText {
                             text: text.slice(start, pos),
                             map: text.map_range(start, pos),
+                            slots: Vec::new(),
                         });
                         pos += 1;
                         start = pos;
@@ -748,6 +778,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                             actual.push(MappedText {
                                 text: text.slice(start, pos),
                                 map: text.map_range(start, pos),
+                                slots: Vec::new(),
                             });
                             pos += 1;
                         }
@@ -770,26 +801,20 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         if macro_def.args.defaults.len() < actual.len() {
             return self.error(self.current_line, "Too many macro arguments.");
         }
-        let expanded = self.expand_macro_body(
-            macro_def,
-            &actual,
-            default_tree,
-            parameters,
-            text.map.is_some(),
-            read_origin,
-        )?;
-        Ok((pos, expanded))
+        Ok((pos, actual))
     }
 
-    fn expand_macro_body(
+    fn expand_macro(
         &mut self,
+        text: &mut ExpansionText,
+        pos: usize,
         macro_def: &Replacement,
-        actual: &[MappedText],
         default_tree: &ReplaceTree,
         parameters: Option<ParameterValues<'_>>,
-        mapped: bool,
-        read_origin: usize,
-    ) -> Result<MappedText, ()> {
+        read_origin: u32,
+    ) -> Result<(), ()> {
+        let (end, actual) = self.parse_macro_arguments(text, pos, macro_def)?;
+        let mapped = text.map.is_some();
         let mut values = Vec::with_capacity(macro_def.args.defaults.len());
         for (index, default_value) in macro_def.args.defaults.iter().enumerate() {
             let source = actual
@@ -832,6 +857,14 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                 Some("argument"),
             )?);
         }
+        let cacheable = self.macro_depth == 1
+            && self.read_flag_origins.is_none()
+            && values.iter().all(|value| !value.text.is_empty());
+        if cacheable && let Some(template) = self.macro_templates.get(&macro_def.name) {
+            text.emit_template(end, &template.body, &values);
+            self.replace_uses.extend_from_within(template.uses.clone());
+            return Ok(());
+        }
         let mut body_points;
         let points = if mapped {
             macro_def
@@ -851,16 +884,31 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         } else {
             points
         };
-        self.expand_text(
+        let uses_start = self.replace_uses.len();
+        let body = self.expand_text(
             &macro_def.after,
             default_tree,
             (!values.is_empty()).then_some(ParameterValues {
                 names: &macro_def.args.names,
-                values: &values,
+                values: (!cacheable).then_some(&values),
             }),
             points,
             Some("body"),
-        )
+        )?;
+        if cacheable {
+            text.emit_template(end, &body, &values);
+            let uses = uses_start..self.replace_uses.len();
+            if self.replace_uses[uses.clone()]
+                .iter()
+                .all(|item| item.source_id >= 0)
+            {
+                self.macro_templates
+                    .insert(macro_def.name.clone(), MacroTemplate { body, uses });
+            }
+        } else {
+            text.emit_expanded(end, &body);
+        }
+        Ok(())
     }
 
     fn expand_text(
@@ -878,26 +926,34 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
             if ch == '\0' {
                 break;
             }
-            let consumed = if context.is_none() && ch == '\n' {
+            if context.is_none() && ch == '\n' {
                 self.current_line += 1;
-                1
+                text.advance();
             } else {
                 let replacement = default_tree.search(&text.text, ch);
                 let parameter = parameters.and_then(|parameters| {
                     let (&index, len) = parameters.names.search(&text.text, ch)?;
-                    Some((&parameters.values[index], len))
+                    Some((parameters.values, index, len))
                 });
-                if let Some((value, len)) = parameter
+                if let Some((values, index, len)) = parameter
                     && replacement.is_none_or(|(_, other_len)| len >= other_len)
                 {
-                    text.replace::<true>(len, &value.text, value.map.clone())
+                    if let Some(values) = values {
+                        text.emit_expanded(len, &values[index]);
+                    } else {
+                        text.slots.push(MacroSlot {
+                            byte: text.output.len(),
+                            point: text.output_map.as_ref().map_or(0, Vec::len),
+                            index,
+                        });
+                        text.emit(len, "", Some(&[]));
+                    }
                 } else if let Some((replacement, len)) = replacement {
-                    self.replace_one(&mut text, default_tree, replacement, len, parameters)?
+                    self.replace_one(&mut text, default_tree, replacement, len, parameters)?;
                 } else {
-                    1
+                    text.advance();
                 }
-            };
-            text.advance(consumed);
+            }
             let rest = text.len();
             if rest >= rest_min {
                 loop_count += 1;
@@ -919,6 +975,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         Ok(MappedText {
             text: text.output,
             map: text.output_map,
+            slots: text.slots,
         })
     }
 
@@ -929,9 +986,9 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         replacement: &Replacement,
         name_len: usize,
         parameters: Option<ParameterValues<'_>>,
-    ) -> Result<usize, ()> {
-        if TRACK_USAGE {
-            self.used_replacements.push(replacement.name.clone());
+    ) -> Result<(), ()> {
+        if TRACK_USAGE && !self.used_replacements.contains(&replacement.name) {
+            self.used_replacements.insert(replacement.name.clone());
         }
         let mut read_origin = 0;
         if let (Some(map), Some(declaration)) = (
@@ -944,15 +1001,15 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
             let mut points = map[map.len() - name_len..].iter().rev().flatten();
             let first = points.next();
             let mut mapped = first.is_some();
-            let mut start_char = first.map_or(0, |point| point.column);
-            let mut end_char = first.map_or(name_len, |point| point.column + 1);
+            let mut start_char = first.map_or(0, |point| point.column as usize);
+            let mut end_char = first.map_or(name_len, |point| point.column as usize + 1);
             let mut first_read_origin = first.map_or(0, |point| point.read_origin);
             if let Some(first) = first {
                 for point in points {
                     mapped =
                         mapped && point.line == first.line && point.source_id == first.source_id;
-                    start_char = start_char.min(point.column);
-                    end_char = end_char.max(point.column + 1);
+                    start_char = start_char.min(point.column as usize);
+                    end_char = end_char.max(point.column as usize + 1);
                     if first_read_origin == 0 {
                         first_read_origin = point.read_origin;
                     }
@@ -960,7 +1017,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
             }
             self.replace_uses.push(ReplaceUse {
                 name: replacement.name.clone(),
-                line: first.map_or(self.current_line, |point| point.line),
+                line: first.map_or(self.current_line, |point| point.line as usize),
                 start_char,
                 end_char,
                 source_id: first
@@ -973,8 +1030,8 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                 if read_origin == 0
                     && let Some(first) = first.filter(|point| mapped && point.source_id == 0)
                 {
-                    origins.push((first.line, start_char, end_char));
-                    read_origin = origins.len();
+                    origins.push((first.line as usize, start_char, end_char));
+                    read_origin = u32::try_from(origins.len()).map_err(|_| ())?;
                 }
             }
         }
@@ -996,9 +1053,14 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                     }
                 }
                 if replacement.kind == ReplaceKind::Replace {
-                    Ok(text.replace::<true>(name_len, &replacement.after, map))
+                    text.emit(name_len, &replacement.after, map.as_deref());
                 } else {
-                    Ok(text.replace::<false>(name_len, &replacement.after, map))
+                    text.text.truncate(text.len() - name_len);
+                    text.text.extend(replacement.after.chars().rev());
+                    if let Some(points) = &mut text.map {
+                        points.truncate(points.len() - name_len);
+                        points.extend(map.unwrap().into_iter().rev());
+                    }
                 }
             }
             ReplaceKind::Macro => {
@@ -1015,14 +1077,15 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                     read_origin,
                 );
                 self.macro_depth -= 1;
-                let (end, expanded) = expanded?;
-                Ok(text.replace::<true>(end, &expanded.text, expanded.map))
+                expanded?;
             }
         }
+        Ok(())
     }
 
     pub fn analyze_line(&mut self, input: &str, replace_tree: &ReplaceTree) -> Result<String, ()> {
         self.current_line = 1;
+        self.macro_templates.clear();
         if replace_tree.root.children.is_none() && replace_tree.root.value.is_none() {
             let input = input.split('\0').next().unwrap_or_default();
             self.current_line += input.bytes().filter(|byte| *byte == b'\n').count();
@@ -1038,6 +1101,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         input_source_map: &[Option<SourcePoint>],
         replace_tree: &ReplaceTree,
     ) -> Result<SceneExpansion, ()> {
+        self.macro_templates.clear();
         self.replace_uses.clear();
         self.current_line = 1;
         let expanded = self.expand_text(input, replace_tree, None, Some(input_source_map), None)?;

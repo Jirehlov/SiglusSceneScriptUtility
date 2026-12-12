@@ -231,28 +231,39 @@ def _remove_cached_lzss(tmp_dir, scenes):
             (bs_dir / f"{Path(scene).stem}.lzss").unlink()
 
 
-def _scene_cache_hashes(tmp_dir, scenes, workers, *, skip_unreadable=False):
+def _read_scene_cache(
+    tmp_dir, scenes, workers, *, skip_unreadable=False, keep_data=False
+):
     bs_dir = Path(tmp_dir) / "bs"
 
     def read_scene(scene):
         stem = Path(scene).stem
+        dat = bs_dir / f"{stem}.dat"
+        lzss = bs_dir / f"{stem}.lzss"
         try:
-            return [
-                content_digest_file(bs_dir / f"{stem}.dat"),
-                content_digest_file(bs_dir / f"{stem}.lzss"),
-            ]
+            if keep_data:
+                pair = read_bytes(dat), read_bytes(lzss)
+                return [content_digest(data) for data in pair], pair
+            return [content_digest_file(dat), content_digest_file(lzss)], None
         except OSError:
             if not skip_unreadable:
                 raise
-            return None
+            return None, None
 
     workers = min(workers, len(scenes))
     if workers < 2:
         return {scene: read_scene(scene) for scene in scenes}
     from concurrent.futures import ThreadPoolExecutor
+    from itertools import batched, chain
 
+    def read_batch(batch):
+        return [(scene, read_scene(scene)) for scene in batch]
+
+    size = min(8, len(scenes) // workers)
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        return dict(zip(scenes, executor.map(read_scene, scenes), strict=True))
+        return dict(
+            chain.from_iterable(executor.map(read_batch, batched(scenes, size)))
+        )
 
 
 def _source_chunk_cache_key():
@@ -305,10 +316,10 @@ def _write_digest_cache(tmp_dir, payload, compiled_scenes, workers, ctx):
 
     root = Path(tmp_dir)
     if "artifacts" in payload:
-        hashes = _scene_cache_hashes(root, compiled_scenes, workers)
+        entries = _read_scene_cache(root, compiled_scenes, workers)
         payload["artifacts"].update(
-            (ascii_lower(os.path.basename(scene)), pair)
-            for scene, pair in hashes.items()
+            (ascii_lower(os.path.basename(scene)), hashes)
+            for scene, (hashes, _) in entries.items()
         )
     with open_atomic_output(
         root / _SOURCE_DIGEST_NAME, "w", encoding="utf-8", newline="\r\n"
@@ -354,6 +365,7 @@ def _compile_cache_state(
     allow_invalid,
     workers,
     serial,
+    cached_scenes,
 ):
     import json
 
@@ -403,16 +415,24 @@ def _compile_cache_state(
             candidates.append(scene)
         elif serial:
             break
-    hashes = _scene_cache_hashes(root, candidates, workers, skip_unreadable=True)
+    entries = _read_scene_cache(
+        root,
+        candidates,
+        workers,
+        skip_unreadable=True,
+        keep_data=cached_scenes is not None,
+    )
     compile_list = []
     for scene, name in names.items():
-        current = hashes.get(scene)
+        current, pair = entries.get(scene, (None, None))
         if (
             current is not None
             and current == expected.get(name)
             and not (serial and compile_list)
         ):
             verified[name] = current
+            if cached_scenes is not None:
+                cached_scenes[name] = pair
         else:
             compile_list.append(scene)
     cached_seeds = old.get("shuffle_seeds")
@@ -906,7 +926,7 @@ def _native_compile_config(
     output_dir,
     scene_pck,
     tmp_dir,
-    ss,
+    cached_scenes,
     compile_list,
     full_compile_stats,
     force_serial_compile,
@@ -914,15 +934,6 @@ def _native_compile_config(
 ):
     if not args.tmp_dir and not args.debug:
         tmp_dir = ""
-    compiled = set(compile_list)
-    dat_paths = {}
-    lzss_paths = {}
-    for path in ss:
-        if path not in compiled:
-            stem = Path(path).stem
-            key = ascii_lower(stem)
-            dat_paths[key] = os.path.join(tmp_dir, "bs", stem + ".dat")
-            lzss_paths[key] = os.path.join(tmp_dir, "bs", stem + ".lzss")
     scene_display_names = {}
     for scn_name in ctx.get("scn_list") or []:
         scene_display_names[os.path.basename(str(scn_name))] = format_scene_name(
@@ -936,8 +947,7 @@ def _native_compile_config(
         "constants": _native_compile_constants_config(),
         "cache": {
             "compile_scene_names": [os.path.basename(p) for p in compile_list],
-            "dat_paths": dat_paths,
-            "lzss_paths": lzss_paths,
+            "scenes": cached_scenes,
             "compiled_scene_files": len(compile_list),
             "full_compile_stats": full_compile_stats,
             "save_shuffle_seeds": bool(args.tmp_dir and force_serial_compile),
@@ -1391,6 +1401,10 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
                 tmp = mkdtemp(prefix=time.strftime("tmp_%Y%m%d_%H%M%S_"), dir=out)
             outputs = StagedOutputs(out, output_names)
             resources.callback(outputs.close)
+        use_native = (
+            not test_shuffle and is_native_available() and not _runtime._LEGACY_COMPILE
+        )
+        cached_scenes = {} if use_native else None
         compile_list = ss
         pending_digests = None
         shuffle_seeds = None
@@ -1411,12 +1425,12 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
                 allow_invalid=a.allow_invalid,
                 workers=cache_workers,
                 serial=force_serial_compile,
+                cached_scenes=cached_scenes,
             )
             shuffle_seeds = pending_digests.get("shuffle_seeds")
             if shuffle_seeds is not None and compile_list:
-                cached_scenes = ss[: len(ss) - len(compile_list)]
                 initial_seed = _resume_cached_shuffle(
-                    tmp, cached_scenes, initial_seed, shuffle_seeds
+                    tmp, ss[: len(ss) - len(compile_list)], initial_seed, shuffle_seeds
                 )
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"{prog}: error: {exc}\n")
@@ -1491,7 +1505,7 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
         and bool(ss)
     )
     native_rc = None
-    if not test_shuffle and is_native_available() and not _runtime._LEGACY_COMPILE:
+    if use_native:
         try:
             if a.tmp_dir:
                 _remove_cached_lzss(tmp, compile_list)
@@ -1502,13 +1516,14 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
                 output_dir=ctx["out_path"],
                 scene_pck=scene_pck,
                 tmp_dir=tmp,
-                ss=ss,
+                cached_scenes=cached_scenes,
                 compile_list=compile_list,
                 full_compile_stats=full_compile_stats,
                 force_serial_compile=force_serial_compile,
                 initial_seed=initial_seed,
             )
             native_rc = _try_native_compile(native_config, ctx, shuffle_seeds)
+            cached_scenes.clear()
             if native_rc == 0 and outputs is not None:
                 if pending_digests is not None:
                     _write_digest_cache(

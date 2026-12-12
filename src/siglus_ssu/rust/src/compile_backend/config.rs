@@ -1,5 +1,6 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyAny, PyDict};
 use std::collections::HashMap;
 
@@ -176,8 +177,7 @@ pub struct CompileContext {
 #[pyo3(from_item_all)]
 pub struct CompileCache {
     pub compile_scene_names: Vec<String>,
-    pub dat_paths: HashMap<String, String>,
-    pub lzss_paths: HashMap<String, String>,
+    pub scenes: HashMap<String, (PyBackedBytes, PyBackedBytes)>,
     pub compiled_scene_files: usize,
     pub full_compile_stats: bool,
     pub save_shuffle_seeds: bool,

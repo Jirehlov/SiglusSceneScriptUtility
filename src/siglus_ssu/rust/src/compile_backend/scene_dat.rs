@@ -137,6 +137,7 @@ pub fn build_scn_dat(
     layout: &ScnHeaderLayout<'_>,
     input: &SceneDatInput,
     string_xor_multiplier: u16,
+    check: bool,
     string_units: impl FnOnce(usize),
 ) -> Result<Vec<u8>, String> {
     let mut header: HashMap<&'static str, i32> = HashMap::new();
@@ -144,11 +145,34 @@ pub fn build_scn_dat(
         "header_size",
         checked_i32("header_size", layout.header_size)?,
     );
-    let mut out = vec![0u8; layout.header_size];
-
+    let fixed_tail_bytes = input.scn_bytes.len()
+        + 4 * (input.label_list.len()
+            + input.z_label_list.len()
+            + input.scn_cmd_list.len()
+            + input.namae_list.len()
+            + input.read_flag_list.len())
+        + 8 * (input.cmd_label_list.len()
+            + input.scn_prop_list.len()
+            + input.scn_prop_name_list.len()
+            + input.scn_cmd_name_list.len()
+            + input.call_prop_name_list.len());
     let strings = &input.str_list;
     let n = strings.len();
     let order = &input.str_sort_index;
+    let fixed_bytes = layout.header_size + n * 8 + fixed_tail_bytes;
+    let max_units = strings
+        .iter()
+        .chain(&input.scn_prop_name_list)
+        .chain(&input.scn_cmd_name_list)
+        .chain(&input.call_prop_name_list)
+        .map(String::len)
+        .sum::<usize>();
+    let max_bytes = fixed_bytes.saturating_add(max_units.saturating_mul(2));
+    if check && max_bytes <= i32::MAX as usize {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(max_bytes.min(i32::MAX as usize));
+    out.resize(layout.header_size, 0);
     let index_ofs = out.len();
     section(
         &mut header,
@@ -174,19 +198,6 @@ pub fn build_scn_dat(
     }
 
     string_units((out.len() - string_data_ofs) / 2);
-
-    let fixed_tail_bytes = input.scn_bytes.len()
-        + 4 * (input.label_list.len()
-            + input.z_label_list.len()
-            + input.scn_cmd_list.len()
-            + input.namae_list.len()
-            + input.read_flag_list.len())
-        + 8 * (input.cmd_label_list.len()
-            + input.scn_prop_list.len()
-            + input.scn_prop_name_list.len()
-            + input.scn_cmd_name_list.len()
-            + input.call_prop_name_list.len());
-    out.reserve(fixed_tail_bytes);
 
     section(
         &mut header,
@@ -317,5 +328,5 @@ pub fn build_scn_dat(
         let len = bytes.len();
         bytes.copy_from_slice(&value[..len]);
     }
-    Ok(out)
+    Ok(if check { Vec::new() } else { out })
 }

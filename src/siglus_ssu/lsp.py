@@ -187,6 +187,7 @@ class AnalysisResult:
     z_label_definitions: dict[str, DefinitionRecord] = field(default_factory=dict)
     document_symbols: list[DefinitionRecord] = field(default_factory=list)
     occurrences: list[SymbolOccurrence] | None = None
+    native_link: LinkScanResult | None = None
     string_semantics: list[StringSemanticRange] | None = None
     replace_uses: list[dict[str, Any]] = field(default_factory=list)
     directive_tokens: list[dict[str, Any]] = field(default_factory=list)
@@ -1436,6 +1437,7 @@ def _link_scan_result(result: AnalysisResult) -> LinkScanResult:
 
 
 def _build_native_lsp_project(project: ProjectContext) -> Any:
+    from . import const as C
     from .native_ops import (
         _native_compile_constants_config,
         is_native_available,
@@ -1448,6 +1450,7 @@ def _build_native_lsp_project(project: ProjectContext) -> Any:
         return native_accel.lsp_build_project(
             {
                 "constants": _native_compile_constants_config(),
+                "mwnd": C.FM_MWND,
                 "inc_docs": [
                     {"path": path, "text": _analysis_source_text(text)}
                     for path, text in project.source_files.values()
@@ -1498,12 +1501,9 @@ def _native_scan_document_result(
     return result if isinstance(result, dict) else None
 
 
-def _native_link_scan_result(
-    native_project: Any,
-    path: str,
-    text: str,
+def _native_link_data(
+    result: dict[str, Any] | None, path: str
 ) -> LinkScanResult | None:
-    result = _native_scan_document_result(native_project, path, text, False)
     if result is None:
         return None
     commands_raw = result.get("commands")
@@ -1558,6 +1558,9 @@ def _native_scene_analysis_result(
     result = _native_scan_document_result(native_project, path, text, True, read_flags)
     if result is None:
         return None
+    link = _native_link_data(result, path)
+    if link is None:
+        return None
     symbols_raw = result.get("document_symbols")
     read_flag_ranges = result.get("read_flag_ranges")
     if not isinstance(symbols_raw, list) or (
@@ -1565,10 +1568,12 @@ def _native_scene_analysis_result(
     ):
         return None
     try:
-        return AnalysisResult(
+        analysis = AnalysisResult(
             path=path,
             text=text,
             project=project,
+            native_link=link,
+            unmapped_bindings=link[3],
             document_symbols=[
                 _native_definition_record(item, path)
                 for item in symbols_raw
@@ -1576,6 +1581,27 @@ def _native_scene_analysis_result(
             ],
             read_flag_ranges=read_flag_ranges,
         )
+        for record in analysis.document_symbols:
+            if record.kind == "label":
+                analysis.label_definitions[ascii_lower(record.name)] = record
+            elif record.kind == "z_label":
+                analysis.z_label_definitions[ascii_lower(record.name)] = record
+            else:
+                _append_definition(analysis.local_definitions, record)
+        tokens = {}
+        strings = set()
+        for word, line, start, end, kind in result["tokens"]:
+            if kind in ("string", "dialogue", "speakerName"):
+                strings.add((line, start, end, kind))
+            else:
+                tokens.setdefault(line, []).append(
+                    SourceToken(word, line, start, end, kind)
+                )
+        analysis._source_tokens_by_line = tokens
+        analysis.string_semantics = [
+            StringSemanticRange(*item) for item in sorted(strings)
+        ]
+        return analysis
     except Exception:
         return None
 
@@ -1851,7 +1877,9 @@ def occurrences_for_result(result: AnalysisResult) -> list[SymbolOccurrence]:
     if result.occurrences is not None:
         return result.occurrences
     lower_path = result.path.lower()
-    if lower_path.endswith((".ss", ".inc")):
+    if result.native_link is not None:
+        result.occurrences = list(result.native_link[2].occurrences())
+    elif lower_path.endswith((".ss", ".inc")):
         result.occurrences = _collect_occurrences(result)
     else:
         result.occurrences = []
@@ -2051,8 +2079,12 @@ def semantic_tokens_for_result(
         )
         order += 1
 
+    identity = _path_identity(result.path)
     for occurrence in occurrences_for_result(result):
-        if _path_identity(occurrence.path) != _path_identity(result.path):
+        if (
+            occurrence.path != result.path
+            and _path_identity(occurrence.path) != identity
+        ):
             continue
         modifiers = (
             SEMANTIC_TOKEN_MODIFIER_BITS["declaration"] if occurrence.definition else 0
@@ -4183,14 +4215,11 @@ class SSLanguageServer:
                 document_diagnostics[name] = [
                     _source_diagnostic_to_cache(item) for item in analysis.diagnostics
                 ]
-                base = self.analyze_base(
-                    doc, project_entry=self.project_cache[directory]
-                )
-                if not base.diagnostics:
+                if not analysis.diagnostics:
                     identity = _path_identity(doc.path)
                     cursor_symbols[name] = [
                         (item.line, item.start_char, item.end_char, item.symbol_id)
-                        for item in occurrences_for_result(base)
+                        for item in occurrences_for_result(analysis)
                         if item.path == doc.path
                         or _path_identity(item.path) == identity
                     ]
@@ -4204,7 +4233,7 @@ class SSLanguageServer:
                             else []
                         )
                         if not records:
-                            records = list(_definition_records(base, symbol))
+                            records = list(_definition_records(analysis, symbol))
                         if records:
                             definitions[symbol] = [
                                 _definition_record_to_cache(record)
@@ -4364,10 +4393,16 @@ class SSLanguageServer:
         return paths
 
     def reuse_link_index(self, link, previous, project, signature):
+        def without_blank_lines(text):
+            last = len(text.rstrip(" \t\n"))
+            end = text.find("\n", last)
+            return text if end < 0 else text[:end]
+
         if previous.iad is None or project.iad is None:
             return
         if previous.source_files.keys() != project.source_files.keys() or any(
-            previous_path != path or previous_text.rstrip("\n") != text.rstrip("\n")
+            previous_path != path
+            or without_blank_lines(previous_text) != without_blank_lines(text)
             for (previous_path, previous_text), (path, text) in zip(
                 previous.source_files.values(),
                 project.source_files.values(),
@@ -4430,6 +4465,13 @@ class SSLanguageServer:
         if doc.base_analysis is not None and doc.base_analysis_signature == signature:
             self.report_work_done_progress("Using cached current-file analysis.", 55)
             return doc.base_analysis
+        native = self.native_scene_analysis(doc, project_entry=project_entry)
+        if native is not None:
+            text = ascii_lower(doc.text)
+            if "#ifdef" not in text and "#inc_start" not in text:
+                doc.base_analysis = native
+                doc.base_analysis_signature = signature
+                return native
         self.report_work_done_progress("Analyzing current file...", 50)
         doc.base_analysis = _silent_stdout_call(
             analyze_document,
@@ -4504,10 +4546,9 @@ class SSLanguageServer:
         project_entry: ProjectCacheEntry,
         doc: DocumentState,
     ) -> LinkScanResult:
-        return _native_link_scan_result(
-            native_project,
+        return _native_link_data(
+            _native_scan_document_result(native_project, doc.path, doc.text, False),
             doc.path,
-            doc.text,
         ) or _link_scan_result(
             _silent_stdout_call(
                 analyze_document,
@@ -4568,7 +4609,10 @@ class SSLanguageServer:
                         max_workers=min(16, _scan_worker_count() * 2)
                     )
                 native_results = parallel_completed_map(
-                    lambda job: _native_link_scan_result(native_project, *job),
+                    lambda job: _native_link_data(
+                        _native_scan_document_result(native_project, *job, False),
+                        job[0],
+                    ),
                     ((doc.path, doc.text) for _, doc in scan_order),
                     max_workers=min(16, worker_count * 2),
                     on_result=lambda _job, result: (
@@ -4724,14 +4768,28 @@ class SSLanguageServer:
                     self.report_scan_progress(progress)
                     continue
                 scan_docs.append((path, doc))
+            scan_results = {}
+            pending = []
             for path, doc in scan_docs:
                 entry.file_signatures[path] = self.document_source_signature(doc)
                 entry.file_digests[path] = _source_digest(doc.text)
-            scan_results = self.scan_documents(
-                project_entry,
-                native_project,
-                scan_docs,
-                progress,
+                if (
+                    doc.native_analysis is not None
+                    and doc.native_analysis.native_link is not None
+                    and doc.native_analysis_signature
+                    == (doc.path, project_entry.signature, entry.file_signatures[path])
+                ):
+                    scan_results[path] = doc.native_analysis.native_link
+                    self.report_scan_progress(progress)
+                else:
+                    pending.append((path, doc))
+            scan_results.update(
+                self.scan_documents(
+                    project_entry,
+                    native_project,
+                    pending,
+                    progress,
+                )
             )
             for path, _ in scan_docs:
                 self.raise_if_request_cancelled()
@@ -6274,7 +6332,7 @@ class SSLanguageServer:
             return
         doc, _ = request
         self.report_work_done_progress("Analyzing current file for highlighting...", 10)
-        result = self.analyze_symbols(doc)
+        result = self.native_scene_analysis(doc) or self.analyze_symbols(doc)
         self.report_work_done_progress("Collecting semantic ranges...", 75)
         doc_occurrences = occurrences_for_result(result)
         macro_definitions = {

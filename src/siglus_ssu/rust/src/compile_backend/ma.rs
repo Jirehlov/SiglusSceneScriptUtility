@@ -110,13 +110,6 @@ impl<'a> SemanticAnalyzer<'a> {
         Err(())
     }
 
-    fn form_code(&self, name: &str) -> i32 {
-        self.ia_data
-            .form_table
-            .form_code_of(name)
-            .unwrap_or(self.codes.forms.void.code)
-    }
-
     fn value_form(&self, form: i32) -> i32 {
         if form == self.codes.forms.intref.code {
             self.codes.forms.int.code
@@ -467,7 +460,7 @@ impl<'a> SemanticAnalyzer<'a> {
             ElementKind::Command => self.codes.element_type.command,
         };
         element.parent_form = parent_form;
-        element.form = self.form_code(&info.form);
+        element.form = info.form.unwrap_or(self.codes.forms.void.code);
         if let Some(atom) = element.name_atom.as_ref() {
             self.record_binding(atom.id, parent, &info);
         }
@@ -518,7 +511,7 @@ impl<'a> SemanticAnalyzer<'a> {
             ElementKind::Command => self.codes.element_type.command,
         };
         element.parent_form = parent_form;
-        element.form = self.form_code(&info.form);
+        element.form = info.form.unwrap_or(self.codes.forms.void.code);
         Ok((element.form, element.element_type))
     }
 
@@ -594,7 +587,7 @@ impl<'a> SemanticAnalyzer<'a> {
                         ElementKind::Command => analyzer.codes.element_type.command,
                     };
                     element.parent_form = parent_form;
-                    element.form = analyzer.form_code(&info.form);
+                    element.form = info.form.unwrap_or(analyzer.codes.forms.void.code);
                     if let Some(atom) = element.name_atom.as_ref() {
                         analyzer.record_binding(atom.id, parent, &info);
                     }
@@ -952,7 +945,7 @@ impl<'a, 'data: 'a> SemanticSession<'a, 'data> {
                     kind: ElementKind::Property,
                     code,
                     name: name.clone(),
-                    form: form.name.clone(),
+                    form: self.analyzer.ia_data.form_table.form_code_of(&form.name),
                     arg_lists: Vec::new(),
                     named_args: None,
                     origin: self.analyzer.codes.forms.call.name.clone(),
@@ -1062,8 +1055,7 @@ impl<'a, 'data: 'a> SemanticSession<'a, 'data> {
                     self.analyzer.codes.forms.void.code
                 }
                 AstPayload::DefCommand {
-                    name,
-                    name_atom,
+                    header,
                     command_id,
                     parameters,
                     body,
@@ -1076,7 +1068,10 @@ impl<'a, 'data: 'a> SemanticSession<'a, 'data> {
                         } else {
                             SourceBindingKind::LocalCommand
                         };
-                        bindings.insert(name_atom.id, (kind, (*name).to_owned(), true, false));
+                        bindings.insert(
+                            header.name_atom.id,
+                            (kind, header.name.to_owned(), true, false),
+                        );
                     }
                     for parameter in parameters {
                         semantic_try!(

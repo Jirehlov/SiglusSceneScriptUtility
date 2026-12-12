@@ -52,6 +52,7 @@ struct SourceToken<'a> {
 #[pyclass]
 pub struct NativeLspProject {
     base_ia: IaData,
+    mwnd: Option<i32>,
     source_files: Vec<(PyBackedStr, Vec<String>)>,
 }
 
@@ -103,6 +104,9 @@ pub fn lsp_build_project(
         py,
         NativeLspProject {
             base_ia,
+            mwnd: constants
+                .form_id_of(&extract_item::<String>(&dict, "mwnd")?)
+                .ok(),
             source_files,
         },
     )
@@ -274,12 +278,13 @@ fn collect_definitions_node<'a>(
                 document_symbols.push(record);
             }
             AstPayload::DefCommand {
-                name,
-                name_atom,
-                form,
-                parameters,
-                ..
+                header, parameters, ..
             } => {
+                let super::ast::CommandHeader {
+                    name,
+                    name_atom,
+                    form,
+                } = header.as_ref();
                 let signature = format!("{}{} -> {}", name, format_arg_list(parameters), form.name);
                 let record = LspDefinition {
                     name: (*name).to_owned(),
@@ -620,6 +625,52 @@ fn scene_commands<'a, 's>(
     out
 }
 
+fn string_kinds(root: &AstNode<'_>, project: &NativeLspProject, count: usize) -> Vec<&'static str> {
+    let codes = &project.base_ia.codes;
+    let mut kinds = vec!["string"; count];
+    let mut pending = vec![(root, None)];
+    while let Some((node, inherited)) = pending.pop() {
+        match &node.payload {
+            AstPayload::Text { string_index } => kinds[*string_index] = "dialogue",
+            AstPayload::Name { string_index } => kinds[*string_index] = "speakerName",
+            AstPayload::Literal { atom } => {
+                if atom.atom_type == codes.la.val_str
+                    && let Some(kind) = inherited
+                {
+                    kinds[atom.opt as usize] = kind;
+                }
+            }
+            AstPayload::ElementExpression { elements, .. } => {
+                for element in elements {
+                    let kind = inherited.or_else(|| {
+                        if element.element_type != codes.element_type.command
+                            || (element.element_code >> 24) == codes.elm.owner_user_cmd
+                            || (element.parent_form != codes.forms.global.code
+                                && Some(element.parent_form) != project.mwnd)
+                        {
+                            return None;
+                        }
+                        match element.name? {
+                            "print" => Some("dialogue"),
+                            "set_namae" => Some("speakerName"),
+                            _ => None,
+                        }
+                    });
+                    pending.extend(element.args.args.iter().map(|arg| (&arg.value, kind)));
+                    if let Some(index) = &element.array_index {
+                        pending.push((index, inherited));
+                    }
+                }
+            }
+            _ => node
+                .payload
+                .visit_children(|child| pending.push((child, inherited))),
+        }
+    }
+    kinds
+}
+
+type DocumentToken = (String, usize, usize, usize, &'static str);
 type ReadFlagSpans = Vec<Vec<(usize, usize, usize)>>;
 
 struct ScannedScene<'a> {
@@ -627,6 +678,7 @@ struct ScannedScene<'a> {
     occurrences: Vec<LspOccurrence<'a>>,
     unmapped_bindings: Vec<String>,
     read_flag_ranges: Option<ReadFlagSpans>,
+    tokens: Vec<DocumentToken>,
 }
 
 fn scan_document<'a>(
@@ -645,7 +697,7 @@ fn scan_document<'a>(
             return None;
         }
     };
-    let file2 = match ca.analyze_file_2_with_stats::<false>(&file1, &ia_data) {
+    let file2 = match ca.analyze_file_2_with_stats::<false>(file1, &ia_data) {
         Ok(value) => value,
         Err(()) => {
             return None;
@@ -678,17 +730,21 @@ fn scan_document<'a>(
             return None;
         }
     };
+    drop((file2.scene_text, file2.scene_source_map));
+    let mut token_texts = Vec::new();
     let mut lex = match lex_scene_text::<true>(
         &scene.text,
         &ia_data.codes.la,
         Some(&scene.source_map),
         ca.read_flag_origins.as_deref(),
+        run_bs.then_some(&mut token_texts),
     ) {
         Ok(value) => value,
         Err(_) => {
             return None;
         }
     };
+    drop((scene.text, scene.source_map, ca));
     let codes = ia_data.codes.clone();
     let mut syntax = SyntaxAnalyzer::new(&lex, &lex.unknown_list, &codes);
     let root = match syntax.analyze(&mut ia_data) {
@@ -770,20 +826,42 @@ fn scan_document<'a>(
             record.symbol_id = label_symbol_id(path_identity, &record.name);
         }
     }
-    let (occurrences, unmapped_bindings) = if run_bs {
-        (Vec::new(), Vec::new())
-    } else {
-        collect_occurrences(CollectOccurrencesInput {
-            project,
-            lex: &lex,
-            source_files: &source_files,
-            path_identity,
-            bindings: &bindings,
-            replace_uses: &scene.replace_uses,
-            inc_replace_uses: &scene_sidecar.replace_uses,
-            document_symbols: &document_symbols,
-        })
-    };
+    let mut tokens = Vec::new();
+    if run_bs {
+        let kinds = string_kinds(&root, project, lex.str_list.len());
+        for (index, text) in token_texts {
+            let atom = &lex.atom_list[index];
+            let Some(token) = token_span_from_atom(&lex, atom, &text) else {
+                continue;
+            };
+            if !token_matches_text(source_lines.get(token.line).copied(), &token) {
+                continue;
+            }
+            let kind = if atom.atom_type == codes.la.val_str {
+                kinds[atom.opt as usize]
+            } else if atom.atom_type == codes.la.label || atom.atom_type == codes.la.z_label {
+                "label"
+            } else if atom.atom_type != codes.la.unknown {
+                "keyword"
+            } else if codes.form_names.binary_search(&text).is_ok() {
+                "type"
+            } else {
+                "ident"
+            };
+            let span = &lex.atom_span_list[index];
+            tokens.push((text, span.line - 1, span.start_char, span.end_char, kind));
+        }
+    }
+    let (occurrences, unmapped_bindings) = collect_occurrences(CollectOccurrencesInput {
+        project,
+        lex: &lex,
+        source_files: &source_files,
+        path_identity,
+        bindings: &bindings,
+        replace_uses: &scene.replace_uses,
+        inc_replace_uses: &scene_sidecar.replace_uses,
+        document_symbols: &document_symbols,
+    });
     let read_flag_ranges = read_flag_atoms.map(|atoms| {
         let spans = lex.read_flag_span_list.as_ref().unwrap();
         atoms
@@ -796,6 +874,7 @@ fn scan_document<'a>(
         occurrences,
         unmapped_bindings,
         read_flag_ranges,
+        tokens,
     })
 }
 
@@ -862,26 +941,27 @@ pub fn lsp_scan_document(
         return Ok(None);
     };
     let out = PyDict::new(py);
-    let records = PyList::empty(py);
     if run_bs {
+        let records = PyList::empty(py);
         for record in &scene.document_symbols {
             records.append(record_to_py(py, record)?)?;
         }
         out.set_item("document_symbols", records)?;
+        out.set_item("tokens", scene.tokens)?;
         if let Some(read_flag_ranges) = scene.read_flag_ranges {
             out.set_item("read_flag_ranges", read_flag_ranges)?;
         }
-    } else {
-        let scene_scope = &project.base_ia.codes.forms.scene.name;
-        for record in scene_commands(&scene.document_symbols, scene_scope) {
-            records.append(record_to_py(py, record)?)?;
-        }
-        out.set_item("commands", records)?;
-        let (groups, positions) = py
-            .detach(|| pack_occurrences(&scene.occurrences))
-            .ok_or_else(|| PyOverflowError::new_err("LSP occurrence positions out of range"))?;
-        out.set_item("occurrences", (groups, PyBytes::new(py, &positions)))?;
-        out.set_item("unmapped_bindings", scene.unmapped_bindings)?;
     }
+    let records = PyList::empty(py);
+    let scene_scope = &project.base_ia.codes.forms.scene.name;
+    for record in scene_commands(&scene.document_symbols, scene_scope) {
+        records.append(record_to_py(py, record)?)?;
+    }
+    out.set_item("commands", records)?;
+    let (groups, positions) = py
+        .detach(|| pack_occurrences(&scene.occurrences))
+        .ok_or_else(|| PyOverflowError::new_err("LSP occurrence positions out of range"))?;
+    out.set_item("occurrences", (groups, PyBytes::new(py, &positions)))?;
+    out.set_item("unmapped_bindings", scene.unmapped_bindings)?;
     Ok(Some(out.unbind()))
 }

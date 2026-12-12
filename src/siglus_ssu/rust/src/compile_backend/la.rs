@@ -185,9 +185,9 @@ fn token_span(
             }
             if mapped {
                 return AtomSpan {
-                    line: first.line,
-                    start_char: min_column,
-                    end_char: max_column + 1,
+                    line: first.line as usize,
+                    start_char: min_column as usize,
+                    end_char: max_column as usize + 1,
                     source_id: first.source_id as isize,
                 };
             }
@@ -214,9 +214,13 @@ fn read_flag_spans(
         .flatten()
         .filter_map(|point| {
             let (line, left, right) = if point.read_origin != 0 {
-                *origins.get(point.read_origin - 1)?
+                *origins.get(point.read_origin as usize - 1)?
             } else if point.source_id == 0 {
-                (point.line, point.column, point.column + 1)
+                (
+                    point.line as usize,
+                    point.column as usize,
+                    point.column as usize + 1,
+                )
             } else {
                 return None;
             };
@@ -243,8 +247,10 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
     codes: &LexCodes,
     source_map: Option<&[Option<SourcePoint>]>,
     read_origins: Option<&[(usize, usize, usize)]>,
+    mut token_texts: Option<&mut Vec<(usize, String)>>,
 ) -> Result<LexResult, LexError> {
-    let mut chars: Vec<char> = text.chars().collect();
+    let mut chars = Vec::with_capacity(text.chars().count() + 256);
+    chars.extend(text.chars());
     let original_len = chars.len();
     let starts = if WITH_SPANS {
         line_starts(&chars)
@@ -253,14 +259,15 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
     };
     chars.extend(std::iter::repeat_n('\0', 256));
     let mut cur_line = 1usize;
-    let mut atom_list = Vec::new();
+    let capacity = (original_len / 4).min(1 << 17);
+    let mut atom_list = Vec::with_capacity(capacity);
     let mut str_list = Vec::new();
     let mut label_list = Vec::new();
     let mut label_map: HashMap<String, i32> = HashMap::new();
     let mut unknown_list = Vec::new();
     let mut unknown_names = HashMap::new();
     let mut word = String::new();
-    let mut atom_span_list = Vec::new();
+    let mut atom_span_list = Vec::with_capacity(if WITH_SPANS { capacity } else { 0 });
     let mut read_flag_span_list = read_origins.map(|_| Vec::new());
     let mut i = 0usize;
 
@@ -449,7 +456,16 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
             subopt,
         });
         if WITH_SPANS {
-            atom_span_list.push(token_span(&starts, source_map, token_start, i, cur_line));
+            let span = token_span(&starts, source_map, token_start, i, cur_line);
+            if let Some(texts) = &mut token_texts
+                && span.source_id == 0
+                && (atom_type == codes.val_str
+                    || ch.is_ascii_lowercase()
+                    || matches!(ch, '_' | '$' | '@' | '#'))
+            {
+                texts.push((atom_list.len() - 1, chars[token_start..i].iter().collect()));
+            }
+            atom_span_list.push(span);
         }
         if let Some(spans) = read_flag_span_list.as_mut() {
             spans.push(read_flag_spans(

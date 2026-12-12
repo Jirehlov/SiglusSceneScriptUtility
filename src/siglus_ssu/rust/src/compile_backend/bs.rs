@@ -42,16 +42,12 @@ struct SwitchPlan<'a, 'src> {
 
 enum CompileStep<'a, 'src> {
     Node(&'a AstNode<'src>),
-    Statement(&'a AstNode<'src>),
     Statements(std::slice::Iter<'a, AstNode<'src>>),
     Expression(&'a AstNode<'src>, bool),
     ElementExpression(&'a AstNode<'src>, bool),
-    Elements(&'a AstNode<'src>, usize),
     Element(&'a ElementPart<'src>, &'a AstNode<'src>),
-    ElementProperty(&'a ElementPart<'src>),
     ElementEnd(&'a AstNode<'src>, bool),
     ElementCommand(&'a ElementPart<'src>, &'a AstNode<'src>),
-    Arguments(&'a ArgumentList<'src>, bool),
     Property(&'a FormSpec<'src>, i32),
     DeclareProperty(i32, i32),
     Parameters(std::slice::Iter<'a, super::ast::Parameter<'src>>),
@@ -69,9 +65,9 @@ enum CompileStep<'a, 'src> {
     ForUpdate(&'a AstNode<'src>, i32, i32, i32),
     ForCondition(&'a AstNode<'src>, i32, i32, i32),
     LoopEnd(i32, i32),
-    SwitchTest(SwitchPlan<'a, 'src>),
-    SwitchCompared(SwitchPlan<'a, 'src>),
-    SwitchBodies(SwitchPlan<'a, 'src>),
+    SwitchTest(Box<SwitchPlan<'a, 'src>>),
+    SwitchCompared(Box<SwitchPlan<'a, 'src>>),
+    SwitchBodies(Box<SwitchPlan<'a, 'src>>),
     Unary(&'a [(i32, usize)], i32),
     Binary(i32, i32, i32),
 }
@@ -148,17 +144,16 @@ impl<'a> BytecodeBuilder<'a> {
             match step {
                 CompileStep::Statements(mut statements) => {
                     if let Some(node) = statements.next() {
-                        pending.push(CompileStep::Statements(statements));
-                        pending.push(CompileStep::Statement(node));
+                        if !statements.as_slice().is_empty() {
+                            pending.push(CompileStep::Statements(statements));
+                        }
+                        self.write_line(node.line);
+                        if node.include_selection {
+                            self.push_u8(self.codes.cd.sel_block_start);
+                            pending.push(CompileStep::Byte(self.codes.cd.sel_block_end));
+                        }
+                        pending.push(CompileStep::Node(node));
                     }
-                }
-                CompileStep::Statement(node) => {
-                    self.write_line(node.line);
-                    if node.include_selection {
-                        self.push_u8(self.codes.cd.sel_block_start);
-                        pending.push(CompileStep::Byte(self.codes.cd.sel_block_end));
-                    }
-                    pending.push(CompileStep::Node(node));
                 }
                 CompileStep::Byte(code) => self.push_u8(code),
                 CompileStep::Pop(form) => {
@@ -235,7 +230,9 @@ impl<'a> BytecodeBuilder<'a> {
                         });
                     } else {
                         pending.push(CompileStep::GosubEnd(kind, target, args, keep_value));
-                        pending.push(CompileStep::Arguments(args, true));
+                        for argument in args.args.iter().rev() {
+                            pending.push(CompileStep::Expression(&argument.value, true));
+                        }
                     }
                 }
                 CompileStep::GosubEnd(kind, target, args, keep_value) => {
@@ -313,7 +310,7 @@ impl<'a> BytecodeBuilder<'a> {
                     self.set_label(out);
                     self.loop_labels.pop();
                 }
-                CompileStep::SwitchTest(plan) => {
+                CompileStep::SwitchTest(mut plan) => {
                     if let Some(case) = plan.cases.get(plan.index) {
                         self.push_u8(self.codes.cd.copy);
                         self.push_form(plan.form);
@@ -324,7 +321,8 @@ impl<'a> BytecodeBuilder<'a> {
                         self.push_form(plan.form);
                         self.push_u8(self.codes.cd.goto);
                         self.push_i32(plan.default_label.unwrap_or(plan.out_label));
-                        pending.push(CompileStep::SwitchBodies(SwitchPlan { index: 0, ..plan }));
+                        plan.index = 0;
+                        pending.push(CompileStep::SwitchBodies(plan));
                     }
                 }
                 CompileStep::SwitchCompared(mut plan) => {
@@ -396,15 +394,6 @@ impl<'a> BytecodeBuilder<'a> {
                     self.push_form(self.dereference(*equal_form));
                     self.push_i32(*assignment_list_id);
                 }
-                CompileStep::Arguments(arguments, need_value) => {
-                    for argument in arguments.args.iter().rev() {
-                        let form = argument.value.temp_form;
-                        pending.push(CompileStep::Expression(
-                            &argument.value,
-                            need_value || form == self.codes.forms.list.code || self.is_value(form),
-                        ));
-                    }
-                }
                 CompileStep::ElementExpression(node, need_value) => {
                     let AstPayload::ElementExpression {
                         elements,
@@ -432,23 +421,14 @@ impl<'a> BytecodeBuilder<'a> {
                         self.push_i32(self.codes.elm.global_cur_call);
                     }
                     pending.push(CompileStep::ElementEnd(node, need_value));
-                    pending.push(CompileStep::Elements(node, 0));
-                }
-                CompileStep::Elements(node, index) => {
-                    let AstPayload::ElementExpression { elements, .. } = &node.payload else {
-                        unreachable!()
-                    };
-                    if let Some(element) = elements.get(index) {
-                        pending.push(CompileStep::Elements(node, index + 1));
-                        pending.push(CompileStep::ElementProperty(element));
+                    for element in elements.iter().rev() {
+                        if Self::element_owner(element.element_code)
+                            == self.codes.elm.owner_call_prop
+                            && !self.is_value(element.form)
+                        {
+                            pending.push(CompileStep::Byte(self.codes.cd.property));
+                        }
                         pending.push(CompileStep::Element(element, node));
-                    }
-                }
-                CompileStep::ElementProperty(element) => {
-                    if Self::element_owner(element.element_code) == self.codes.elm.owner_call_prop
-                        && !self.is_value(element.form)
-                    {
-                        self.push_u8(self.codes.cd.property);
                     }
                 }
                 CompileStep::ElementEnd(node, need_value) => {
@@ -499,7 +479,13 @@ impl<'a> BytecodeBuilder<'a> {
                     if element.name.is_some() {
                         if element.element_type == self.codes.element_type.command {
                             pending.push(CompileStep::ElementCommand(element, node));
-                            pending.push(CompileStep::Arguments(&element.args, false));
+                            for argument in element.args.args.iter().rev() {
+                                let form = argument.value.temp_form;
+                                pending.push(CompileStep::Expression(
+                                    &argument.value,
+                                    form == self.codes.forms.list.code || self.is_value(form),
+                                ));
+                            }
                         }
                     } else if let Some(index) = &element.array_index {
                         pending.push(CompileStep::Expression(index, true));
@@ -743,7 +729,7 @@ impl<'a> BytecodeBuilder<'a> {
                         let out_label = self.add_label();
                         let labels = (0..cases.len()).map(|_| self.add_label()).collect();
                         let default_label = default_body.as_ref().map(|_| self.add_label());
-                        pending.push(CompileStep::SwitchTest(SwitchPlan {
+                        pending.push(CompileStep::SwitchTest(Box::new(SwitchPlan {
                             form: self.dereference(condition.form),
                             cases,
                             default_body: default_body.as_deref(),
@@ -751,7 +737,7 @@ impl<'a> BytecodeBuilder<'a> {
                             default_label,
                             out_label,
                             index: 0,
-                        }));
+                        })));
                         pending.push(CompileStep::Expression(condition, true));
                     }
                     AstPayload::Assign { left, .. } => {

@@ -70,6 +70,12 @@ pub struct SwitchCase<'src> {
     pub body: Vec<AstNode<'src>>,
 }
 
+pub struct CommandHeader<'src> {
+    pub name: &'src str,
+    pub name_atom: NameAtom,
+    pub form: FormSpec<'src>,
+}
+
 pub enum AstPayload<'src> {
     Root(Vec<AstNode<'src>>),
     Label {
@@ -86,9 +92,7 @@ pub enum AstPayload<'src> {
         property_id: i32,
     },
     DefCommand {
-        name: &'src str,
-        name_atom: NameAtom,
-        form: FormSpec<'src>,
+        header: Box<CommandHeader<'src>>,
         command_id: i32,
         parameters: Vec<Parameter<'src>>,
         body: Vec<AstNode<'src>>,
@@ -219,12 +223,12 @@ macro_rules! visit_children {
                 }
             }
             AstPayload::DefCommand {
-                form,
+                header,
                 parameters,
                 body,
                 ..
             } => {
-                if let Some(child) = &$($mutable)? form.index {
+                if let Some(child) = &$($mutable)? header.form.index {
                     $visit(child);
                 }
                 for parameter in parameters {

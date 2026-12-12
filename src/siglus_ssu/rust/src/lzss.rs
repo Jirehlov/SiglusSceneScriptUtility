@@ -43,9 +43,6 @@ impl LzssTree {
     #[inline(never)]
     fn connect(&mut self, target: usize) -> Option<usize> {
         let node = self.nodes[target];
-        if node.parent == UNUSED_NODE as u32 {
-            return None;
-        }
         let parent = node.parent as usize;
         if node.big == UNUSED_NODE as u16 {
             let next = node.sml as usize;
@@ -174,14 +171,21 @@ impl<'a> LzssTreeFind<'a> {
     fn proc<const TRACK_MATCH: bool>(&mut self) -> (usize, usize) {
         self.src_index += 1;
         let window_top = self.src_index % WINDOW_SIZE;
-        let promoted = self.tree.connect(window_top);
-        if !self.prefix_roots.is_empty() {
-            let old_root = &mut self.prefix_roots[(self.first_keys[window_top] >> 48) as usize];
-            if *old_root == window_top as u16 {
-                *old_root = UNUSED_NODE as u16;
-            }
+        if self.tree.nodes[window_top].parent != UNUSED_NODE as u32 {
+            let promoted = self.tree.connect(window_top);
+            let prefix = (self.first_keys[window_top] >> 48) as usize;
+            let mut replacement = UNUSED_NODE;
             if let Some(slot) = promoted {
-                self.prefix_roots[(self.first_keys[slot] >> 48) as usize] = UNUSED_NODE as u16;
+                let next_prefix = (self.first_keys[slot] >> 48) as usize;
+                if next_prefix == prefix {
+                    replacement = slot;
+                } else {
+                    self.prefix_roots[next_prefix] = UNUSED_NODE as u16;
+                }
+            }
+            let root = &mut self.prefix_roots[prefix];
+            if *root == window_top as u16 {
+                *root = replacement as u16;
             }
         }
 
@@ -189,9 +193,6 @@ impl<'a> LzssTreeFind<'a> {
         let mut match_size = 0;
         let mut match_target = window_top;
 
-        if self.src_index >= self.src.len() {
-            return (0, window_top);
-        }
         let source = &self.src[self.src_index..];
         let count = LOOK_AHEAD.min(source.len());
         let source = &source[..count];
@@ -313,7 +314,8 @@ pub fn pack(src: &[u8], suppress_empty_tail_group: bool) -> Result<Vec<u8>, Stri
 
     let mut tree_find = LzssTreeFind::new(src);
 
-    let mut pack_buf = vec![0u8; 8];
+    let mut pack_buf = Vec::with_capacity((src.len() / 3).clamp(8, 1 << 20));
+    pack_buf.resize(8, 0);
     let mut pack_data = [0u8; 1 + 2 * 8];
     pack_data[0] = 1;
     pack_data[1] = src[0];
@@ -322,17 +324,16 @@ pub fn pack(src: &[u8], suppress_empty_tail_group: bool) -> Result<Vec<u8>, Stri
     let mut replace_cnt = 1usize;
 
     loop {
-        for _ in 1..replace_cnt {
-            tree_find.proc::<false>();
-        }
-        let (match_size, match_target) = tree_find.proc::<true>();
-
-        if tree_find.src_index >= tree_find.src.len() {
-            if pack_data_count > 1 || (pack_data_count == 1 && !suppress_empty_tail_group) {
+        if replace_cnt >= src.len() - tree_find.src_index {
+            if pack_data_count > 1 || !suppress_empty_tail_group {
                 pack_buf.extend_from_slice(&pack_data[..pack_data_count]);
             }
             break;
         }
+        for _ in 1..replace_cnt {
+            tree_find.proc::<false>();
+        }
+        let (match_size, match_target) = tree_find.proc::<true>();
 
         if match_size <= BREAK_EVEN {
             replace_cnt = 1;
@@ -379,7 +380,7 @@ pub fn unpack(src: &[u8], require_complete: bool) -> Result<Vec<u8>, String> {
         return Ok(Vec::new());
     }
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(org.min(src.len().saturating_mul(4)).min(1 << 20));
     let mut si = 8;
 
     while out.len() < org {

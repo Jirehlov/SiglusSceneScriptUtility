@@ -2879,6 +2879,11 @@ struct Instruction {
     line: Option<i64>,
     form: Option<i64>,
     value: Option<i64>,
+    operands: Option<Box<Operands>>,
+}
+
+#[derive(Default)]
+struct Operands {
     right_form: Option<i64>,
     operator: Option<i64>,
     arg_id: i64,
@@ -2891,6 +2896,15 @@ struct Instruction {
     element_code: Option<i64>,
     read_flag: Option<i64>,
 }
+impl std::ops::Deref for Instruction {
+    type Target = Operands;
+
+    fn deref(&self) -> &Operands {
+        static EMPTY: std::sync::LazyLock<Operands> = std::sync::LazyLock::new(Operands::default);
+        self.operands.as_deref().unwrap_or_else(|| &EMPTY)
+    }
+}
+
 impl Instruction {
     fn new(op: Opcode, offset: i64, line: Option<i64>) -> Self {
         Self {
@@ -2899,20 +2913,15 @@ impl Instruction {
             line,
             form: None,
             value: None,
-            right_form: None,
-            operator: None,
-            arg_id: 0,
-            args: vec![],
-            named: vec![],
-            ret: 0,
-            label: None,
-            target: None,
-            name: None,
-            element_code: None,
-            read_flag: None,
+            operands: None,
         }
     }
+
+    fn operands_mut(&mut self) -> &mut Operands {
+        self.operands.get_or_insert_with(Box::default)
+    }
 }
+
 #[derive(Default)]
 struct Annotation {
     expr: Option<ExpressionText>,
@@ -4044,7 +4053,7 @@ impl Bytecode<'_> {
                 event.form = Some(self.integer()?);
                 let id = self.integer()?;
                 event.value = Some(id);
-                event.name = Some(
+                event.operands_mut().name = Some(
                     usize::try_from(id)
                         .ok()
                         .and_then(|id| call_names.get(id))
@@ -4053,40 +4062,41 @@ impl Bytecode<'_> {
                 );
             }
             Opcode::Goto | Opcode::GotoTrue | Opcode::GotoFalse => {
-                event.label = Some(self.integer()?)
+                event.operands_mut().label = Some(self.integer()?)
             }
             Opcode::Gosub | Opcode::GosubStr => {
-                event.label = Some(self.integer()?);
-                event.args = self.arguments(tables.list)?;
+                event.operands_mut().label = Some(self.integer()?);
+                event.operands_mut().args = self.arguments(tables.list)?;
             }
-            Opcode::Return => event.args = self.arguments(tables.list)?,
+            Opcode::Return => event.operands_mut().args = self.arguments(tables.list)?,
             Opcode::Assign => {
                 event.form = Some(self.integer()?);
-                event.right_form = Some(self.integer()?);
-                event.arg_id = self.integer()?;
+                event.operands_mut().right_form = Some(self.integer()?);
+                event.operands_mut().arg_id = self.integer()?;
             }
             Opcode::Operate1 => {
                 event.form = Some(self.integer()?);
-                event.operator = Some(i64::from(self.byte()?));
+                event.operands_mut().operator = Some(i64::from(self.byte()?));
             }
             Opcode::Operate2 => {
                 event.form = Some(self.integer()?);
-                event.right_form = Some(self.integer()?);
-                event.operator = Some(i64::from(self.byte()?));
+                event.operands_mut().right_form = Some(self.integer()?);
+                event.operands_mut().operator = Some(i64::from(self.byte()?));
             }
-            Opcode::Text => event.read_flag = Some(self.integer()?),
+            Opcode::Text => event.operands_mut().read_flag = Some(self.integer()?),
             Opcode::Command => {
-                event.arg_id = self.integer()?;
-                event.args = self.arguments(tables.list)?;
+                let operands = event.operands_mut();
+                operands.arg_id = self.integer()?;
+                operands.args = self.arguments(tables.list)?;
                 let count = usize::try_from(self.integer()?).ok()?;
                 if count > (self.bytes.len() - self.position) / 4 {
                     return None;
                 }
-                event.named = Vec::with_capacity(count);
+                operands.named = Vec::with_capacity(count);
                 for _ in 0..count {
-                    event.named.push(self.integer()?);
+                    operands.named.push(self.integer()?);
                 }
-                event.ret = self.integer()?;
+                operands.ret = self.integer()?;
             }
             _ => (),
         }
@@ -4742,8 +4752,16 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
     let mut complete = false;
     let mut instruction_starts = vec![false; scn.len()];
     let mut jumps = std::collections::HashSet::new();
-    let mut scene_annotations = Annotations::default();
-    let mut scene_events = vec![];
+    let event_capacity = if decompile && !hints_only {
+        (scn.len() / 8).min(1 << 17)
+    } else {
+        0
+    };
+    let mut scene_annotations = Annotations {
+        indices: Vec::with_capacity(if annotate { event_capacity } else { 0 }),
+        entries: Vec::new(),
+    };
+    let mut scene_events = Vec::with_capacity(event_capacity);
     let mut trace = vec![];
     let mut previous_string = None;
     let mut koe_offsets = Vec::new();
@@ -4798,7 +4816,7 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
         }
         if let Some(label) = event.label {
             jumps.insert(label);
-            event.target = usize::try_from(label)
+            event.operands_mut().target = usize::try_from(label)
                 .ok()
                 .and_then(|index| labels.get(index))
                 .copied();
@@ -4821,7 +4839,7 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
                 .last()
                 .filter(|item| item.form == Some(rt.native_tables.string))
                 .and_then(|item| item.value);
-            event.name = event
+            event.operands_mut().name = event
                 .value
                 .and_then(|id| usize::try_from(id).ok().and_then(|id| strings.get(id)))
                 .cloned();
@@ -4832,7 +4850,8 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
             None
         };
         if let Some(command) = &command {
-            event.element_code = command.resolved.as_ref().and_then(|path| path.code);
+            event.operands_mut().element_code =
+                command.resolved.as_ref().and_then(|path| path.code);
             if command
                 .info
                 .as_ref()
@@ -4847,7 +4866,7 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
                     }
                     break;
                 }
-                event.read_flag = flag;
+                event.operands_mut().read_flag = flag;
             }
         }
         if literal_dialogues {
@@ -5089,7 +5108,7 @@ impl SceneLabel {
     }
 }
 const DECOMPILE_EVENT_CACHE_BYTES: usize =
-    std::mem::size_of::<Instruction>() + 8 * std::mem::size_of::<usize>();
+    size_of::<Instruction>() + size_of::<Operands>() + size_of::<[usize; 8]>();
 
 struct SceneReplay {
     bytes: Arc<Vec<u8>>,
@@ -5315,21 +5334,23 @@ impl DecompileScene {
             let mut event = reader
                 .instruction(&self.tables, &replay.call_names, &mut line)
                 .ok_or_else(invalid)?;
-            event.target = event
-                .label
-                .and_then(|id| usize::try_from(id).ok())
-                .and_then(|id| self.label_offsets.get(id).copied());
+            if let Some(label) = event.label {
+                event.operands_mut().target = usize::try_from(label)
+                    .ok()
+                    .and_then(|id| self.label_offsets.get(id).copied());
+            }
             match event.op {
                 Opcode::Command => {
                     let &(code, has_read_flag) = commands.next().ok_or_else(invalid)?;
-                    event.element_code = code;
+                    event.operands_mut().element_code = code;
                     if has_read_flag {
-                        event.read_flag = Some(reader.integer().ok_or_else(invalid)?);
+                        event.operands_mut().read_flag =
+                            Some(reader.integer().ok_or_else(invalid)?);
                     }
                 }
                 Opcode::Text | Opcode::Name => {
                     event.value = *text_values.next().ok_or_else(invalid)?;
-                    event.name = event
+                    event.operands_mut().name = event
                         .value
                         .and_then(|id| usize::try_from(id).ok())
                         .and_then(|id| self.strings.get(id))
@@ -7225,7 +7246,7 @@ struct PayloadTrace {
 }
 impl PayloadEvent {
     fn from_instruction(
-        event: Instruction,
+        mut event: Instruction,
         size: Option<i64>,
         strings: &[SourceText],
         tables: &NativeTables,
@@ -7254,15 +7275,20 @@ impl PayloadEvent {
                 form: event.form.unwrap_or(0),
                 id: event.value.unwrap_or(0),
                 size,
-                name: event.name.unwrap_or_else(empty_source),
+                name: event
+                    .operands_mut()
+                    .name
+                    .take()
+                    .unwrap_or_else(empty_source),
             },
             Opcode::Goto | Opcode::GotoTrue | Opcode::GotoFalse => {
                 PayloadData::Jump(event.label.unwrap_or(0))
             }
-            Opcode::Gosub | Opcode::GosubStr => {
-                PayloadData::Gosub(event.label.unwrap_or(0), event.args)
-            }
-            Opcode::Return => PayloadData::Return(event.args),
+            Opcode::Gosub | Opcode::GosubStr => PayloadData::Gosub(
+                event.label.unwrap_or(0),
+                std::mem::take(&mut event.operands_mut().args),
+            ),
+            Opcode::Return => PayloadData::Return(std::mem::take(&mut event.operands_mut().args)),
             Opcode::Assign => PayloadData::Assign(
                 event.form.unwrap_or(0),
                 event.right_form.unwrap_or(0),
@@ -7279,9 +7305,9 @@ impl PayloadEvent {
             Opcode::Text => PayloadData::Text(event.read_flag, text),
             Opcode::Name => PayloadData::Name(text),
             Opcode::Command => PayloadData::Command {
-                arguments: event.args,
+                arguments: std::mem::take(&mut event.operands_mut().args),
                 arg_id: event.arg_id,
-                named: event.named,
+                named: std::mem::take(&mut event.operands_mut().named),
                 ret: event.ret,
                 element: event.element_code,
                 read_flag: event.read_flag,

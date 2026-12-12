@@ -140,7 +140,6 @@ struct SceneData {
     bytes: SceneBytes,
     command_labels: Vec<(i32, i32)>,
     read_flag_count: usize,
-    compiled: bool,
 }
 
 #[derive(Clone, Default)]
@@ -1232,7 +1231,7 @@ fn prepare_scene<const FULL_STATS: bool>(
         .analyze_file_1(source)
         .map_err(|_| scene_error("UNK_ERROR", display_name, ca.error_line))?;
     let file2 = ca
-        .analyze_file_2_with_stats::<FULL_STATS>(&file1, &ia_data)
+        .analyze_file_2_with_stats::<FULL_STATS>(file1, &ia_data)
         .map_err(|_| scene_error("UNK_ERROR", display_name, ca.error_line))?;
     if FULL_STATS {
         ia_data.record_replacement_usage(&ca.used_replacements);
@@ -1273,14 +1272,16 @@ fn prepare_scene<const FULL_STATS: bool>(
     if FULL_STATS {
         ia_data.record_replacement_usage(&ca.used_replacements);
     }
+    drop((ca, file2.scene_text));
     if let Some(log) = log.as_mut() {
         log_stage(log, "LA", display_name)?;
     }
     let stage_start = Instant::now();
-    let lex_result = lex_scene_text::<false>(&scene_text, &ia_data.codes.la, None, None);
+    let lex_result = lex_scene_text::<false>(&scene_text, &ia_data.codes.la, None, None, None);
     if let Some(times) = stage_times.as_mut() {
         record_stage_time(times, "LA", stage_start);
     }
+    drop(scene_text);
     let mut lex = lex_result.map_err(|error| scene_error("UNK_ERROR", display_name, error.line))?;
     let source_label_count = lex.label_list.len();
     if let Some(log) = log.as_mut() {
@@ -1414,6 +1415,7 @@ fn finalize_scene<const FULL_STATS: bool>(
         &layout,
         &prepared.scene,
         config.constants.scene_string_xor_multiplier,
+        check,
         |utf16_units| {
             if FULL_STATS {
                 prepared
@@ -1437,10 +1439,9 @@ fn finalize_scene<const FULL_STATS: bool>(
     Ok(FinalizedScene {
         data: SceneData {
             stem: prepared.stem,
-            bytes: SceneBytes::Dat(if check { Vec::new() } else { dat }),
+            bytes: SceneBytes::Dat(dat),
             command_labels: prepared.scene.cmd_label_list,
             read_flag_count: prepared.scene.read_flag_list.len(),
-            compiled: true,
         },
         source_stats: prepared.source_stats,
         scene_macro_counts: prepared.scene_macro_counts,
@@ -1792,29 +1793,28 @@ fn compile_project_inner<const FULL_STATS: bool>(
             scene
         } else {
             let stem = scene_stem(task.name);
-            let key = stem.to_ascii_lowercase();
-            let dat_path = config
-                .cache
-                .dat_paths
-                .get(&key)
-                .map(Path::new)
-                .ok_or_else(|| {
-                    format!(
-                        "scene dat not found: {}",
-                        bs_dir.join(format!("{stem}.dat")).display()
-                    )
-                })?;
-            let dat = fs::read(dat_path).map_err(|error| format_path_error(dat_path, error))?;
+            let (dat, packed) = config.cache.scenes.get(&task.key).ok_or_else(|| {
+                format!(
+                    "scene dat not found: {}",
+                    bs_dir.join(format!("{stem}.dat")).display()
+                )
+            })?;
             if dat.len() < config.constants.scn_header_size {
-                return Err(format!("{}: bad dat header", dat_path.display()));
+                return Err(format!(
+                    "{}: bad dat header",
+                    bs_dir.join(format!("{stem}.dat")).display()
+                ));
             }
-            let command_labels = parse_command_labels(config, &dat);
+            let command_labels = parse_command_labels(config, dat);
             SceneData {
                 stem,
-                bytes: SceneBytes::Dat(dat),
+                bytes: SceneBytes::Packed {
+                    data: packed.to_vec(),
+                    dat_size: dat.len(),
+                    scn_size: scn_header_value(config, dat, "scn_size").max(0) as usize,
+                },
                 command_labels,
                 read_flag_count: 0,
-                compiled: false,
             }
         };
         scene_records.push(record);
@@ -1888,18 +1888,6 @@ fn compile_project_inner<const FULL_STATS: bool>(
             let SceneBytes::Dat(dat) = &record.bytes else {
                 continue;
             };
-            if !record.compiled
-                && let Some(cached_path) = config
-                    .cache
-                    .lzss_paths
-                    .get(&record.stem.to_ascii_lowercase())
-            {
-                let cached_path = Path::new(cached_path);
-                let lz =
-                    fs::read(cached_path).map_err(|error| format_path_error(cached_path, error))?;
-                lzss_results.insert(record.stem.clone(), lz);
-                continue;
-            }
             let path =
                 (!config.tmp_dir.is_empty()).then(|| bs_dir.join(format!("{}.lzss", record.stem)));
             lzss_tasks.push((record.stem.clone(), dat.as_slice(), path));

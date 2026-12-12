@@ -90,8 +90,6 @@ impl<'a> Executor<'a> {
         F: Future + 'a,
         F::Output: Unpin + 'a,
     {
-        let mut future = Box::pin(future);
-        let start = self.pending.borrow().len();
         let depth = CALL_DEPTH.with(Cell::get);
         if depth < 8 {
             struct Depth(usize);
@@ -102,21 +100,13 @@ impl<'a> Executor<'a> {
             }
             CALL_DEPTH.with(|value| value.set(depth + 1));
             let _depth = Depth(depth);
-            if let Poll::Ready(output) = future
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-            {
-                return StepResult::Ready(Some(output));
-            }
+            return StepResult::Ready(Some(self.clone().run(future)));
         }
         let output = Rc::new(std::cell::RefCell::new(None));
-        self.pending.borrow_mut().insert(
-            start,
-            Box::new(FutureJob {
-                future,
-                output: output.clone(),
-            }),
-        );
+        self.pending.borrow_mut().push(Box::new(FutureJob {
+            future: Box::pin(future),
+            output: output.clone(),
+        }));
         StepResult::Pending(output)
     }
 
@@ -131,18 +121,22 @@ impl<'a> Executor<'a> {
                 self.0.borrow_mut().clear();
             }
         }
-        let _pending = Pending(self.pending.clone());
-        let mut result = self.call(future);
-        let mut tasks: Vec<Box<dyn Job + 'a>> = Vec::new();
+        let mut result = std::pin::pin!(future);
         let mut context = Context::from_waker(Waker::noop());
+        if let Poll::Ready(output) = result.as_mut().poll(&mut context) {
+            return output;
+        }
+        let _pending = Pending(self.pending.clone());
+        let mut tasks: Vec<Box<dyn Job + 'a>> = Vec::new();
         loop {
-            if let Poll::Ready(output) = Pin::new(&mut result).poll(&mut context) {
-                return output;
-            }
             tasks.append(&mut self.pending.borrow_mut());
             let mut task = tasks.pop().expect("analysis task");
             if task.poll(&mut context).is_pending() {
                 tasks.push(task);
+            } else if tasks.is_empty()
+                && let Poll::Ready(output) = result.as_mut().poll(&mut context)
+            {
+                return output;
             }
         }
     }
@@ -180,7 +174,7 @@ impl SourceFrontend {
                 return vec![reference];
             }
         }
-        let Ok(lex) = la::lex_scene_text::<true>(text, &self.codes.la, None, None) else {
+        let Ok(lex) = la::lex_scene_text::<true>(text, &self.codes.la, None, None, None) else {
             return Vec::new();
         };
         let chars: Vec<char> = text.chars().collect();
@@ -268,7 +262,7 @@ impl SourceFrontend {
         text: &str,
     ) -> Result<DecompileStringPool, String> {
         let strings = analyze_scene(declarations, text, |scene| scene.strings)?;
-        let source = la::lex_scene_text::<true>(text, &self.codes.la, None, None)
+        let source = la::lex_scene_text::<true>(text, &self.codes.la, None, None, None)
             .map_err(|error| format!("lexer line {}", error.line))?;
         let mut in_command = false;
         let mut bracket = None;
@@ -314,7 +308,7 @@ impl AnalyzedScene<'_, '_> {
         .map_err(|error| format!("{} at line {}", error.code, error.line))?
         .scene;
         scene.str_sort_index = (0..scene.str_list.len()).collect();
-        scene_dat::build_scn_dat(layout, &scene, string_xor_multiplier, |_| {})
+        scene_dat::build_scn_dat(layout, &scene, string_xor_multiplier, false, |_| {})
     }
 }
 
@@ -328,7 +322,7 @@ fn analyze_scene<T>(
     let mut ca = ca::CharacterAnalyzer::<false>::new_with_usage_tracking(false);
     let first = ca.analyze_file_1(text).map_err(|_| ca.error_str.clone())?;
     let second = ca
-        .analyze_file_2_with_stats::<false>(&first, &data)
+        .analyze_file_2_with_stats::<false>(first, &data)
         .map_err(|_| ca.error_str.clone())?;
     if !second.inc_text.is_empty() {
         let mut analyzer =
@@ -344,7 +338,7 @@ fn analyze_scene<T>(
     let expanded = ca
         .analyze_line(&second.scene_text, &data.replace_tree)
         .map_err(|_| ca.error_str.clone())?;
-    let mut lex = la::lex_scene_text::<false>(&expanded, &codes.la, None, None)
+    let mut lex = la::lex_scene_text::<false>(&expanded, &codes.la, None, None, None)
         .map_err(|error| format!("lexer line {}", error.line))?;
     let mut syntax = sa::SyntaxAnalyzer::new(&lex, &lex.unknown_list, codes);
     let root = syntax
