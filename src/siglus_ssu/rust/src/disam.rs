@@ -1,9 +1,7 @@
 use crate::compile_backend::IaData;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{
-    PyAny, PyBool, PyBytes, PyDict, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple,
-};
+use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyFrozenSet, PyInt, PyList, PyString, PyTuple};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -232,6 +230,7 @@ fn values(value: &V) -> Result<Vec<V>, Failure> {
 
 struct SourceCharacterClasses {
     whitespace: Vec<u32>,
+    ascii_whitespace: [bool; 128],
     word_ranges: Vec<(u32, u32)>,
 }
 static SOURCE_CHARACTERS: OnceLock<SourceCharacterClasses> = OnceLock::new();
@@ -413,12 +412,12 @@ struct ReadCommand {
 }
 
 fn is_space(code: u32) -> bool {
-    SOURCE_CHARACTERS
-        .get()
-        .unwrap()
-        .whitespace
-        .binary_search(&code)
-        .is_ok()
+    let classes = SOURCE_CHARACTERS.get().unwrap();
+    if code < 128 {
+        classes.ascii_whitespace[code as usize]
+    } else {
+        classes.whitespace.binary_search(&code).is_ok()
+    }
 }
 
 #[pyclass(frozen, module = "siglus_ssu.native_accel")]
@@ -461,7 +460,7 @@ impl NativeValue {
                             + text.chars.capacity() * std::mem::size_of::<u32>()
                     })
                     .sum::<usize>();
-                let mut retained = replay.bytes.capacity()
+                let retained = replay.bytes.capacity()
                     + replay.commands.capacity() * std::mem::size_of::<(Option<i64>, bool)>()
                     + replay.text_values.capacity() * std::mem::size_of::<Option<i64>>()
                     + (scene.label_offsets.len() + scene.z_labels.len())
@@ -473,12 +472,6 @@ impl NativeValue {
                 }
                 let mut cached = scene.with_events(Vec::new(), false);
                 cached.replay = Some(replay.clone());
-                let annotation_bytes = scene.annotations.retained_bytes();
-                if annotation_bytes <= maximum - retained {
-                    cached.annotations = scene.annotations.clone();
-                    cached.annotation_commands = scene.annotation_commands.clone();
-                    retained += annotation_bytes;
-                }
                 return Some((
                     Self {
                         inner: NativeObject::Scene(Arc::new(cached)).value(),
@@ -489,8 +482,7 @@ impl NativeValue {
             if scene.next_nl.is_empty() {
                 return None;
             }
-            let base = scene.annotations.retained_bytes()
-                + scene.events.len() * DECOMPILE_EVENT_CACHE_BYTES
+            let base = scene.events.len() * DECOMPILE_EVENT_CACHE_BYTES
                 + scene.next_different_line_offsets.len() * std::mem::size_of::<i64>();
             if base > maximum {
                 return None;
@@ -613,15 +605,6 @@ fn from_py(value: &Bound<'_, PyAny>) -> PyResult<V> {
                 .collect::<PyResult<_>>()?,
         ));
     }
-    if let Ok(value) = value.cast::<PySet>() {
-        let mut output = OrderedMap::new();
-        for value in value.iter() {
-            output
-                .insert(from_py(&value)?, V::None)
-                .map_err(|error| PyValueError::new_err(error.0))?;
-        }
-        return Ok(V::Set(Arc::new(output)));
-    }
     if let Ok(value) = value.cast::<PyFrozenSet>() {
         let mut output = OrderedMap::new();
         for value in value.iter() {
@@ -633,11 +616,6 @@ fn from_py(value: &Bound<'_, PyAny>) -> PyResult<V> {
     }
     if let Ok(value) = value.extract::<PyRef<'_, NativeValue>>() {
         return Ok(value.inner.clone());
-    }
-    if let Ok(dictionary) = value.getattr("__dict__")
-        && let Ok(V::Dict(map)) = from_py(&dictionary)
-    {
-        return Ok(V::Dict(map));
     }
     Err(PyValueError::new_err("unsupported disassembly value"))
 }
@@ -1225,23 +1203,25 @@ pub(crate) mod decompiler {
         let (lines, restored) = native_restore_empty_lines(rt, instance, body)?;
         body = lines;
         keep.extend(restored);
-        for pass in [
-            LateLinePass::NormalizeClusters,
-            LateLinePass::InlineAfterZ,
-            LateLinePass::DropRedundantZ,
-            LateLinePass::ExplicitLToZ,
-            LateLinePass::ExistingHeads,
-            LateLinePass::CollapseTrampolines,
-        ] {
-            body = native_late_line_pass(rt, instance, pass, body)?;
-        }
-        let (lines, restored) = split_standalone_labels(rt, body, &standalone, false)?;
-        body = lines;
-        keep.extend(restored);
-        for pass in [LateLinePass::MoveReferenced, LateLinePass::DropAfterZ] {
-            body = native_late_line_pass(rt, instance, pass, body)?;
-        }
         keep.extend(preserved_scene_labels(instance)?);
+        if !keep.is_empty() || !standalone.is_empty() || needs_label_rewrites(&body) {
+            for pass in [
+                LateLinePass::NormalizeClusters,
+                LateLinePass::InlineAfterZ,
+                LateLinePass::DropRedundantZ,
+                LateLinePass::ExplicitLToZ,
+                LateLinePass::ExistingHeads,
+                LateLinePass::CollapseTrampolines,
+            ] {
+                body = native_late_line_pass(rt, instance, pass, body)?;
+            }
+            let (lines, restored) = split_standalone_labels(rt, body, &standalone, false)?;
+            body = lines;
+            keep.extend(restored);
+            for pass in [LateLinePass::MoveReferenced, LateLinePass::DropAfterZ] {
+                body = native_late_line_pass(rt, instance, pass, body)?;
+            }
+        }
         body = native_line_postprocess(rt, instance, LinePass::FilterLabels(&keep), body)?;
         body = native_line_postprocess(rt, instance, LinePass::TerminalLabel(eof), body)?;
         for pass in [LinePass::MergeTargets, LinePass::EmptyPlaceholders] {
@@ -1838,11 +1818,9 @@ pub fn disam_config(config: Bound<'_, PyDict>) -> PyResult<DisamConfig> {
             .get_item("constants")?
             .ok_or_else(|| PyValueError::new_err("missing disassembly constants"))?,
     )?;
-    let tables = from_py(
-        &config
-            .get_item("tables")?
-            .ok_or_else(|| PyValueError::new_err("missing expression tables"))?,
-    )?;
+    let tables = config
+        .get_item("tables")?
+        .ok_or_else(|| PyValueError::new_err("missing expression tables"))?;
     let compiler = config
         .get_item("compiler")?
         .ok_or_else(|| PyValueError::new_err("missing compiler constants"))?;
@@ -1858,6 +1836,9 @@ pub fn disam_config(config: Bound<'_, PyDict>) -> PyResult<DisamConfig> {
         whitespace.sort_unstable();
         word_ranges.sort_unstable();
         SourceCharacterClasses {
+            ascii_whitespace: std::array::from_fn(|i| {
+                whitespace.binary_search(&(i as u32)).is_ok()
+            }),
             whitespace,
             word_ranges,
         }
@@ -2160,45 +2141,49 @@ struct Element {
 }
 impl Element {
     fn parse(
-        value: &V,
+        value: &Bound<'_, PyAny>,
         forms: &HashMap<SourceText, i64>,
         variadic: &[SourceText],
-        reference_names: &std::collections::HashSet<(SourceText, SourceText, SourceText)>,
-    ) -> Result<Self, Failure> {
-        let parent = record_text(value, "parent")?;
-        let name = record_text(value, "name")?;
-        let mut arguments = HashMap::new();
-        let mapping = record_get(value, "arg_map")?;
-        if !matches!(mapping, V::None) {
-            for (id, entry) in &mapping.map()?.entries {
-                let args = record_get(entry, "arg_list")?;
-                let mut specs = Vec::new();
-                if !matches!(args, V::None) {
-                    for arg in values(&args)? {
-                        let form = record_text(&arg, "form")?;
-                        let arg_name = record_text(&arg, "name")?;
-                        specs.push(ArgumentSpec {
-                            form: forms.get(&form).copied(),
-                            variadic: variadic.contains(&form),
-                            id: record_int(&arg, "id").unwrap_or(0),
-                            int_reference: reference_names.contains(&(
-                                parent.clone(),
-                                name.clone(),
-                                arg_name.clone(),
-                            )),
-                            name: arg_name,
-                        });
-                    }
-                }
-                arguments.insert(id.int()?, specs);
+        reference_names: &HashSet<(SourceText, SourceText, SourceText)>,
+    ) -> PyResult<Self> {
+        let parent = source(value.get_item("parent")?.cast::<PyString>()?.to_str()?);
+        let name = source(value.get_item("name")?.cast::<PyString>()?.to_str()?);
+        let mapping = value.get_item("arg_map")?.cast_into::<PyDict>()?;
+        let mut arguments = HashMap::with_capacity(mapping.len());
+        for (id, entry) in mapping.iter() {
+            let args = entry.get_item("arg_list")?.cast_into::<PyList>()?;
+            let mut specs = Vec::with_capacity(args.len());
+            for arg in args.iter() {
+                let form = source(arg.get_item("form")?.cast::<PyString>()?.to_str()?);
+                let arg = arg.cast::<PyDict>()?;
+                let arg_name = match arg.get_item("name")? {
+                    Some(text) => source(text.cast::<PyString>()?.to_str()?),
+                    None => empty_source(),
+                };
+                specs.push(ArgumentSpec {
+                    form: forms.get(&form).copied(),
+                    variadic: variadic.contains(&form),
+                    id: arg
+                        .get_item("id")?
+                        .map(|id| id.extract())
+                        .transpose()?
+                        .unwrap_or(0),
+                    int_reference: reference_names.contains(&(
+                        parent.clone(),
+                        name.clone(),
+                        arg_name.clone(),
+                    )),
+                    name: arg_name,
+                });
             }
+            arguments.insert(id.extract()?, specs);
         }
         Ok(Self {
-            kind: record_get(value, "type")?.int()?,
-            parent_code: record_int(value, "parent_code"),
+            kind: value.get_item("type")?.extract()?,
+            parent_code: value.get_item("parent_code")?.extract()?,
             name,
-            qualified: record_text(value, "q")?,
-            ret: record_int(value, "ret"),
+            qualified: source(value.get_item("q")?.cast::<PyString>()?.to_str()?),
+            ret: value.get_item("ret")?.extract().ok(),
             arguments,
         })
     }
@@ -2260,7 +2245,7 @@ struct NativeTables {
     opcodes: [Opcode; 256],
 }
 impl NativeTables {
-    fn new(constants: &V, tables: &V) -> Result<Self, Failure> {
+    fn new(constants: &V, tables: &Bound<'_, PyAny>) -> Result<Self, Failure> {
         let raw_forms = record_get(constants, "_FORM_CODE")?;
         let forms: HashMap<_, _> = raw_forms
             .map()?
@@ -2282,18 +2267,14 @@ impl NativeTables {
         let int_list = form("FM_INTLIST")?;
         let string_list = form("FM_STRLIST")?;
         let int_ref = form("FM_INTREF")?;
-        let integer_set = |name: &str| -> Result<std::collections::HashSet<i64>, Failure> {
-            values(&record_get(tables, name)?)?
+        let text_map = |name: &str| -> PyResult<HashMap<i64, SourceText>> {
+            tables
+                .getattr(name)?
+                .cast::<PyDict>()?
                 .iter()
-                .map(V::int)
-                .collect()
-        };
-        let text_map = |name: &str| -> Result<HashMap<i64, SourceText>, Failure> {
-            record_get(tables, name)?
-                .map()?
-                .entries
-                .iter()
-                .map(|(key, value)| Ok((key.int()?, source_text(value)?)))
+                .map(|(code, text)| {
+                    Ok((code.extract()?, source(text.cast::<PyString>()?.to_str()?)))
+                })
                 .collect()
         };
         let variadic = [
@@ -2311,23 +2292,29 @@ impl NativeTables {
                 ));
             }
         }
-        let mut elements = HashMap::new();
-        for (key, value) in &record_get(tables, "elements")?.map()?.entries {
-            let pair = values(key)?;
-            let alts = record_get(value, "alts")?;
-            let mut alternatives = native_optional_values(&alts)?;
-            if alternatives.is_empty() {
-                alternatives.push(value.clone());
+        let raw_elements = tables
+            .getattr("elements")?
+            .cast_into::<PyDict>()
+            .map_err(PyErr::from)?;
+        let mut elements = HashMap::with_capacity(raw_elements.len());
+        let parse = |item: &Bound<'_, PyAny>| {
+            Element::parse(item, &forms, &variadic, &reference_names).map(Arc::new)
+        };
+        for (key, value) in raw_elements.iter() {
+            let mut alternatives = Vec::new();
+            if let Some(items) = value
+                .cast::<PyDict>()
+                .map_err(PyErr::from)?
+                .get_item("alts")?
+            {
+                for item in items.try_iter()? {
+                    alternatives.push(parse(&item?)?);
+                }
             }
-            elements.insert(
-                (pair[0].int()?, pair[1].int()?),
-                alternatives
-                    .iter()
-                    .map(|value| {
-                        Element::parse(value, &forms, &variadic, &reference_names).map(Arc::new)
-                    })
-                    .collect::<Result<_, _>>()?,
-            );
+            if alternatives.is_empty() {
+                alternatives.push(parse(&value)?);
+            }
+            elements.insert(key.extract()?, alternatives);
         }
         let mut opcodes = std::array::from_fn(|index| Opcode::Unknown(index as u8));
         for &op in Opcode::KNOWN {
@@ -2338,12 +2325,7 @@ impl NativeTables {
             let entry = values(&entry)?;
             read_flag_commands.insert((entry[0].int()?, entry[1].int()?));
         }
-        let array_returns = record_get(tables, "array_return_forms")?
-            .map()?
-            .entries
-            .iter()
-            .map(|(key, value)| Ok((key.int()?, value.int()?)))
-            .collect::<Result<_, Failure>>()?;
+        let array_returns = tables.getattr("array_return_forms")?.extract()?;
         let form_names = text_map("form_names")?;
         let coded_forms = form_names
             .iter()
@@ -2372,7 +2354,7 @@ impl NativeTables {
             string_list,
             int_ref,
             scalar: [int, string, label],
-            receiver: integer_set("receiver_forms")?,
+            receiver: tables.getattr("receiver_forms")?.extract()?,
             reference_values: [
                 (int_ref, int),
                 (form("FM_STRREF")?, string),
@@ -2383,8 +2365,8 @@ impl NativeTables {
             .collect(),
             unary: text_map("unary_text")?,
             binary: text_map("binary_text")?,
-            unary_int: integer_set("unary_int_ops")?,
-            string_compare: integer_set("string_cmp_ops")?,
+            unary_int: tables.getattr("unary_int_ops")?.extract()?,
+            string_compare: tables.getattr("string_cmp_ops")?.extract()?,
             plus: code("OP_PLUS")?,
             multiply: code("OP_MULTIPLE")?,
             array: code("ELM_ARRAY")?,
@@ -2747,19 +2729,16 @@ impl ItemFormatter {
                 .into();
         }
         if item.form == Some(self.tables.int) || item.form == Some(self.tables.label) {
-            return source(
-                &item
-                    .value
-                    .map(|value| {
-                        if value < 0 {
-                            format!("0x{:08x}", value as u32)
-                        } else {
-                            value.to_string()
-                        }
-                    })
-                    .unwrap_or_else(|| "0".into()),
-            )
-            .into();
+            let value = item.value.unwrap_or(0);
+            if (0..=9).contains(&value) {
+                return BYTE_CHARACTERS
+                    .with(|chars| chars[value as usize + 48].clone())
+                    .into();
+            }
+            if value < 0 {
+                return source(&format!("0x{:08x}", value as u32)).into();
+            }
+            return source(&value.to_string()).into();
         }
         self.tables.format_form(item.form, self.with_code).into()
     }
@@ -2812,34 +2791,64 @@ impl ExpressionText {
         }
         Text::shared(chars)
     }
-    fn join(parts: Vec<Self>) -> Self {
-        if let [part] = parts.as_slice() {
+    const FLAT_LIMIT: usize = 128;
+    fn flat_chars(&self) -> &[u32] {
+        match self {
+            Self::Flat(text) => &text.chars,
+            Self::Joined(_) => unreachable!(),
+        }
+    }
+    fn join(parts: impl AsRef<[Self]> + Into<Vec<Self>>) -> Self {
+        let items = parts.as_ref();
+        if let [part] = items {
             return part.clone();
         }
-        let length = parts.iter().map(Self::len).sum();
-        if length <= 128 {
+        let length = items.iter().map(Self::len).sum();
+        if length <= Self::FLAT_LIMIT {
             let mut chars = Vec::with_capacity(length);
-            for part in parts {
-                chars.extend_from_slice(&part.source().chars);
+            for part in items {
+                chars.extend_from_slice(part.flat_chars());
             }
             Self::Flat(Text::shared(chars))
         } else {
-            Self::Joined(Arc::new(ExpressionParts { parts, length }))
+            Self::Joined(Arc::new(ExpressionParts {
+                parts: parts.into(),
+                length,
+            }))
         }
     }
-    fn delimited(
-        mut parts: Vec<Self>,
-        values: impl IntoIterator<Item = Self>,
-        suffix: &str,
-    ) -> Self {
-        for (index, value) in values.into_iter().enumerate() {
+    fn delimited(name: Option<Self>, open: SourceText, values: &[Self], close: SourceText) -> Self {
+        let length = name.as_ref().map_or(0, Self::len)
+            + open.chars.len()
+            + close.chars.len()
+            + values.len().saturating_sub(1) * 2
+            + values.iter().map(Self::len).sum::<usize>();
+        if length <= Self::FLAT_LIMIT {
+            let mut chars = Vec::with_capacity(length);
+            if let Some(name) = name {
+                chars.extend_from_slice(name.flat_chars());
+            }
+            chars.extend_from_slice(&open.chars);
+            for (index, value) in values.iter().enumerate() {
+                if index != 0 {
+                    chars.extend_from_slice(&[44, 32]);
+                }
+                chars.extend_from_slice(value.flat_chars());
+            }
+            chars.extend_from_slice(&close.chars);
+            return Self::Flat(Text::shared(chars));
+        }
+        let mut parts = Vec::with_capacity(3 + values.len() * 2);
+        parts.extend(name);
+        parts.push(open.into());
+        for (index, value) in values.iter().enumerate() {
             if index != 0 {
                 parts.push(source(", ").into());
             }
-            parts.push(value);
+            parts.push(value.clone());
         }
-        parts.push(source(suffix).into());
-        Self::join(parts)
+        parts.push(close.into());
+        Self::Joined(Arc::new(ExpressionParts { parts, length }))
     }
 }
 
@@ -2879,10 +2888,10 @@ struct Instruction {
     line: Option<i64>,
     form: Option<i64>,
     value: Option<i64>,
-    operands: Option<Box<Operands>>,
+    operands: Option<Arc<Operands>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Operands {
     right_form: Option<i64>,
     operator: Option<i64>,
@@ -2893,7 +2902,6 @@ struct Operands {
     label: Option<i64>,
     target: Option<i64>,
     name: Option<SourceText>,
-    element_code: Option<i64>,
     read_flag: Option<i64>,
 }
 impl std::ops::Deref for Instruction {
@@ -2918,7 +2926,15 @@ impl Instruction {
     }
 
     fn operands_mut(&mut self) -> &mut Operands {
-        self.operands.get_or_insert_with(Box::default)
+        Arc::make_mut(self.operands.get_or_insert_with(Arc::default))
+    }
+
+    fn element_code(&self) -> Option<i64> {
+        if self.op == Opcode::Command {
+            self.value
+        } else {
+            None
+        }
     }
 }
 
@@ -2972,33 +2988,6 @@ impl Annotations {
             &self.entries[entry as usize]
         })
     }
-
-    fn retained_bytes(&self) -> usize {
-        self.indices.capacity() * std::mem::size_of::<u32>()
-            + self.entries.capacity() * std::mem::size_of::<Annotation>()
-            + self
-                .entries
-                .iter()
-                .map(|entry| {
-                    let expression = entry.expr.as_ref().map_or(0, ExpressionText::len);
-                    let arguments = entry
-                        .arguments
-                        .iter()
-                        .map(ExpressionText::len)
-                        .sum::<usize>();
-                    let texts = entry
-                        .condition
-                        .as_ref()
-                        .map_or(0, |value| value.chars.capacity())
-                        + entry
-                            .size_expr
-                            .as_ref()
-                            .map_or(0, |value| value.chars.capacity());
-                    (expression + arguments + texts) * std::mem::size_of::<u32>()
-                        + entry.arguments.capacity() * std::mem::size_of::<ExpressionText>()
-                })
-                .sum::<usize>()
-    }
 }
 
 impl std::ops::Index<usize> for Annotations {
@@ -3027,6 +3016,7 @@ struct ExpressionState {
     cache: HashMap<CommandKey, Option<Rc<ResolvedPath>>>,
     lookup: CommandKey,
     cache_version: u64,
+    command_args: Vec<ExpressionText>,
 }
 impl ExpressionState {
     fn scalar_expression(&self, index: usize, form: i64) -> ExpressionText {
@@ -3388,6 +3378,9 @@ impl ExpressionState {
                 } else {
                     name
                 };
+                if items.len() == 1 && !self.qualified_root && !name.chars.is_empty() {
+                    return Some(name.into());
+                }
                 let skip_root = !self.qualified_root
                     && index == 0
                     && items.len() > 1
@@ -3422,25 +3415,29 @@ impl ExpressionState {
             ExpressionText::join(parts)
         })
     }
-    fn peek_expressions(&self, args: &[Argument]) -> Vec<ExpressionText> {
+    fn peek_expressions(&self, args: &[Argument], values: &mut Vec<ExpressionText>) {
         let mut cursor = StackCursor {
             end: self.stack.len(),
             points: self.points.len(),
         };
-        let mut values = Vec::with_capacity(args.len());
+        values.reserve(args.len());
         for arg in args.iter().rev() {
             values.push(self.expression_cursor(arg, &mut cursor));
         }
         values.reverse();
-        values
     }
 
     fn peek_expression(&self, form: i64) -> ExpressionText {
         if self.tables.scalar.contains(&form) {
             self.scalar_expression(self.stack.len().wrapping_sub(1), form)
         } else {
-            self.peek_expressions(&[Argument { form, sub: vec![] }])
-                .remove(0)
+            self.expression_cursor(
+                &Argument { form, sub: vec![] },
+                &mut StackCursor {
+                    end: self.stack.len(),
+                    points: self.points.len(),
+                },
+            )
         }
     }
 
@@ -3543,9 +3540,10 @@ impl ExpressionState {
                     let mut parts = values.split_off(values.len() - arg.sub.len());
                     parts.reverse();
                     values.push(ExpressionText::delimited(
-                        vec![source("[").into()],
-                        parts,
-                        "]",
+                        None,
+                        source("["),
+                        &parts,
+                        source("]"),
                     ));
                 } else {
                     pending.push((arg, true));
@@ -3621,14 +3619,28 @@ impl ExpressionState {
         values.pop().unwrap()
     }
 
+    #[inline]
     fn step(
+        &mut self,
+        event: &Instruction,
+        command: Option<&CommandPlan>,
+    ) -> Result<Annotation, Failure> {
+        match event.op {
+            Opcode::Push => self.push(event.form, event.value, Some(false), None),
+            Opcode::ElmPoint => self.points.push(self.stack.len()),
+            Opcode::Nl => (),
+            Opcode::Text | Opcode::Name => self.pop(),
+            _ => return self.step_expression(event, command),
+        }
+        Ok(Annotation::default())
+    }
+    fn step_expression(
         &mut self,
         event: &Instruction,
         command: Option<&CommandPlan>,
     ) -> Result<Annotation, Failure> {
         let mut out = Annotation::default();
         match event.op {
-            Opcode::Push => self.push(event.form, event.value, Some(false), None),
             Opcode::Pop => {
                 if event
                     .form
@@ -3692,7 +3704,6 @@ impl ExpressionState {
                     self.points.push(next);
                 }
             }
-            Opcode::ElmPoint => self.points.push(self.stack.len()),
             Opcode::Arg => {
                 let args = self.resolver.scope.borrow().declarations.clone();
                 for arg in args.iter().rev() {
@@ -3726,7 +3737,7 @@ impl ExpressionState {
             }
             Opcode::Gosub | Opcode::GosubStr | Opcode::Return => {
                 if self.render {
-                    out.arguments = self.peek_expressions(&event.args);
+                    self.peek_expressions(&event.args, &mut out.arguments);
                 }
                 if event.op == Opcode::Return {
                     out.expr = out.arguments.first().cloned();
@@ -3741,9 +3752,10 @@ impl ExpressionState {
                         source(&format!("{keyword} L{label}")).into()
                     } else {
                         ExpressionText::delimited(
-                            vec![source(&format!("{keyword}(")).into()],
-                            out.arguments.iter().cloned(),
-                            &format!(") L{label}"),
+                            None,
+                            source(&format!("{keyword}(")),
+                            &out.arguments,
+                            source(&format!(") L{label}")),
                         )
                     });
                 }
@@ -3780,11 +3792,7 @@ impl ExpressionState {
                         &mut cursor,
                     );
                     let left = self.element_expression_cursor(&mut cursor);
-                    out.expr = Some(ExpressionText::join(vec![
-                        left,
-                        source(" = ").into(),
-                        right,
-                    ]));
+                    out.expr = Some(ExpressionText::join([left, source(" = ").into(), right]));
                 }
                 if let Some(start) = self.points.last().copied() {
                     self.drop_tail(start);
@@ -3805,7 +3813,7 @@ impl ExpressionState {
                 if form == self.tables.int && self.tables.unary_int.contains(&operator) {
                     let expr = rhs.as_ref().and_then(|rhs| {
                         self.tables.unary.get(&operator).map(|op| {
-                            ExpressionText::join(vec![
+                            ExpressionText::join([
                                 source("(").into(),
                                 op.clone().into(),
                                 rhs.clone(),
@@ -3834,20 +3842,28 @@ impl ExpressionState {
                             self.scalar_expression(self.stack.len().wrapping_sub(1), right),
                         ]
                     } else {
-                        let args = self.peek_expressions(&[
-                            Argument {
-                                form: left,
-                                sub: vec![],
-                            },
-                            Argument {
+                        let mut cursor = StackCursor {
+                            end: self.stack.len(),
+                            points: self.points.len(),
+                        };
+                        let right = self.expression_cursor(
+                            &Argument {
                                 form: right,
                                 sub: vec![],
                             },
-                        ]);
-                        [args[0].clone(), args[1].clone()]
+                            &mut cursor,
+                        );
+                        let left = self.expression_cursor(
+                            &Argument {
+                                form: left,
+                                sub: vec![],
+                            },
+                            &mut cursor,
+                        );
+                        [left, right]
                     };
                     self.tables.binary.get(&operator).map(|op| {
-                        ExpressionText::join(vec![
+                        ExpressionText::join([
                             source("(").into(),
                             args[0].clone(),
                             source(" ").into(),
@@ -3887,9 +3903,6 @@ impl ExpressionState {
                     );
                 }
             }
-            Opcode::Text | Opcode::Name => {
-                self.pop();
-            }
             Opcode::Command => {
                 let prepared;
                 let command = if let Some(command) = command {
@@ -3900,7 +3913,8 @@ impl ExpressionState {
                 };
                 let mut expr = None;
                 if self.render {
-                    let mut args = self.peek_expressions(&event.args);
+                    let mut args = std::mem::take(&mut self.command_args);
+                    self.peek_expressions(&event.args, &mut args);
                     let mut info = command.info.clone();
                     let mut name = command
                         .resolved
@@ -3908,7 +3922,7 @@ impl ExpressionState {
                         .and_then(|path| self.render_path(&self.stack[path.start..path.end], path));
                     if self.command_fallback
                         && name.as_ref().is_none_or(|name| name.len() == 0)
-                        && let Some(code) = event.element_code
+                        && let Some(code) = event.element_code()
                         && let Some(fallback) = self
                             .resolver
                             .variants(self.tables.global, code)
@@ -3935,7 +3949,7 @@ impl ExpressionState {
                                     .find(|spec| spec.id == *id)
                                     .filter(|spec| !spec.name.chars.is_empty())
                                 {
-                                    args[start + index] = ExpressionText::join(vec![
+                                    args[start + index] = ExpressionText::join([
                                         spec.name.clone().into(),
                                         source("=").into(),
                                         args[start + index].clone(),
@@ -3944,12 +3958,15 @@ impl ExpressionState {
                             }
                         }
                         expr = Some(ExpressionText::delimited(
-                            vec![name, source("(").into()],
-                            args,
-                            ")",
+                            Some(name),
+                            source("("),
+                            &args,
+                            source(")"),
                         ));
                         out.expr = expr.clone();
                     }
+                    args.clear();
+                    self.command_args = args;
                 }
                 if let Some(start) = command.start {
                     self.collapse(start, Some(event.ret), expr);
@@ -4015,8 +4032,9 @@ fn native_optional_values(value: &V) -> Result<Vec<V>, Failure> {
 struct Bytecode<'a> {
     bytes: &'a [u8],
     position: usize,
+    command_cache: Option<HashMap<&'a [u8], Arc<Operands>>>,
 }
-impl Bytecode<'_> {
+impl<'a> Bytecode<'a> {
     fn byte(&mut self) -> Option<u8> {
         let value = *self.bytes.get(self.position)?;
         self.position += 1;
@@ -4028,6 +4046,7 @@ impl Bytecode<'_> {
         self.position = end;
         Some(i64::from(i32::from_le_bytes(bytes.try_into().ok()?)))
     }
+    #[inline]
     fn instruction(
         &mut self,
         tables: &NativeTables,
@@ -4084,23 +4103,53 @@ impl Bytecode<'_> {
                 event.operands_mut().operator = Some(i64::from(self.byte()?));
             }
             Opcode::Text => event.operands_mut().read_flag = Some(self.integer()?),
-            Opcode::Command => {
-                let operands = event.operands_mut();
-                operands.arg_id = self.integer()?;
-                operands.args = self.arguments(tables.list)?;
-                let count = usize::try_from(self.integer()?).ok()?;
-                if count > (self.bytes.len() - self.position) / 4 {
-                    return None;
-                }
-                operands.named = Vec::with_capacity(count);
-                for _ in 0..count {
-                    operands.named.push(self.integer()?);
-                }
-                operands.ret = self.integer()?;
-            }
+            Opcode::Command => event.operands = Some(self.command(tables.list)?),
             _ => (),
         }
         Some(event)
+    }
+    fn command_key(&self) -> Option<&'a [u8]> {
+        self.command_cache.as_ref()?;
+        let bytes = &self.bytes[self.position..];
+        let count_at = |offset: usize| {
+            let count = u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?);
+            (count <= 16).then_some(count as usize)
+        };
+        let args = count_at(4)?;
+        let named = count_at(8 + args * 4)?;
+        bytes.get(..16 + (args + named) * 4)
+    }
+    fn command(&mut self, list: i64) -> Option<Arc<Operands>> {
+        let start = self.position;
+        let key = self.command_key();
+        if let Some(key) = key
+            && let Some(operands) = self.command_cache.as_ref()?.get(key)
+        {
+            self.position += key.len();
+            return Some(operands.clone());
+        }
+        let arg_id = self.integer()?;
+        let args = self.arguments(list)?;
+        let count = self.argument_count()?;
+        let mut named = Vec::with_capacity(count);
+        for _ in 0..count {
+            named.push(self.integer()?);
+        }
+        let operands = Arc::new(Operands {
+            arg_id,
+            args,
+            named,
+            ret: self.integer()?,
+            ..Operands::default()
+        });
+        if let Some(key) = key
+            && start + key.len() == self.position
+            && let Some(cache) = &mut self.command_cache
+            && cache.len() < 256
+        {
+            cache.insert(key, operands.clone());
+        }
+        Some(operands)
     }
     fn argument_count(&mut self) -> Option<usize> {
         let count = usize::try_from(self.integer()?).ok()?;
@@ -4200,7 +4249,7 @@ fn koe_command(event: &Instruction, command: &CommandPlan, values: Vec<V>) -> R 
             info.map(|info| info.qualified.clone())
                 .filter(|name| !name.chars.is_empty()),
         ),
-        optional_int(event.element_code),
+        optional_int(event.element_code()),
         V::Int(positional),
         V::list(values),
         if named.entries.is_empty() {
@@ -4531,7 +4580,7 @@ fn dump_instruction(
             if let Some(flag) = event.read_flag {
                 write!(out, " read_flag={flag}").unwrap();
             }
-            if let Some(code) = event.element_code {
+            if let Some(code) = event.element_code() {
                 if code < 0 {
                     out.push_str(" ec=-");
                 } else {
@@ -4695,6 +4744,7 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
         && annotation_budget.is_some_and(|budget| scn.len() <= budget / 8);
     let annotate = decompile_style && (annotation_budget.is_none() || render_early);
     let mut replay = (decompile_style
+        && !render_early
         && annotation_budget.is_some_and(|budget| scn.len() <= budget))
     .then(|| SceneReplay {
         bytes: scn.clone(),
@@ -4703,7 +4753,7 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
         call_names: Vec::new(),
         event_count: 0,
     });
-    let hints_only = decompile_style && replay.is_some() && !has_commands && !render_early;
+    let hints_only = replay.is_some() && !has_commands;
     let annotation_commands = if annotate {
         resolver.commands.clone()
     } else {
@@ -4732,6 +4782,7 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
         cache: HashMap::new(),
         lookup: CommandKey::default(),
         cache_version: u64::MAX,
+        command_args: Vec::new(),
     };
     let mut labels_at: HashMap<i64, Vec<SourceText>> = HashMap::new();
     if emit_text {
@@ -4747,19 +4798,20 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
     let mut reader = Bytecode {
         bytes: &scn,
         position: 0,
+        command_cache: decompile.then(HashMap::new),
     };
     let mut current_line = None;
     let mut complete = false;
     let mut instruction_starts = vec![false; scn.len()];
     let mut jumps = std::collections::HashSet::new();
     let event_capacity = if decompile && !hints_only {
-        (scn.len() / 8).min(1 << 17)
+        (scn.len() / 7).min(1 << 17)
     } else {
         0
     };
     let mut scene_annotations = Annotations {
         indices: Vec::with_capacity(if annotate { event_capacity } else { 0 }),
-        entries: Vec::new(),
+        entries: Vec::with_capacity(if annotate { event_capacity / 4 } else { 0 }),
     };
     let mut scene_events = Vec::with_capacity(event_capacity);
     let mut trace = vec![];
@@ -4814,7 +4866,7 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
             }
             break;
         }
-        if let Some(label) = event.label {
+        if let Some(label) = event.operands.as_ref().and_then(|operands| operands.label) {
             jumps.insert(label);
             event.operands_mut().target = usize::try_from(label)
                 .ok()
@@ -4850,13 +4902,12 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
             None
         };
         if let Some(command) = &command {
-            event.operands_mut().element_code =
-                command.resolved.as_ref().and_then(|path| path.code);
+            event.value = command.resolved.as_ref().and_then(|path| path.code);
             if command
                 .info
                 .as_ref()
                 .and_then(|info| info.parent_code)
-                .zip(event.element_code)
+                .zip(event.element_code())
                 .is_some_and(|pair| rt.native_tables.read_flag_commands.contains(&pair))
             {
                 let flag = reader.integer();
@@ -4951,7 +5002,7 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
                     match op {
                         Opcode::Command => replay
                             .commands
-                            .push((event.element_code, event.read_flag.is_some())),
+                            .push((event.element_code(), event.read_flag.is_some())),
                         Opcode::Text | Opcode::Name => replay.text_values.push(event.value),
                         _ => (),
                     }
@@ -4960,11 +5011,10 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
                     scene_annotations.push(annotation);
                 }
                 if !hints_only
-                    || matches!(op, Opcode::Name | Opcode::Return)
-                    || (op == Opcode::Command
-                        && event.element_code.is_some_and(|code| {
-                            i64::from(code as u32 >> 24) == rt.native_tables.command_owner
-                        }))
+                    || op == Opcode::Return
+                    || event.element_code().is_some_and(|code| {
+                        i64::from(code as u32 >> 24) == rt.native_tables.command_owner
+                    })
                 {
                     scene_events.push(event);
                 }
@@ -5032,8 +5082,7 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
             }
             let mut scene = DecompileScene::from_events(DecodedScene {
                 meta,
-                prepare_output: (annotate && replay.is_none())
-                    || render_early
+                prepare_output: annotate
                     || (emit_text
                         && annotation_budget.is_none_or(|budget| {
                             scene_events.len() <= budget / DECOMPILE_EVENT_CACHE_BYTES
@@ -5056,14 +5105,13 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
             if complete && annotation_budget.is_some() {
                 validate_decompile_strings(&scene)?;
                 let analysis = Arc::new(analyze_decompile_scene(&rt.native_tables, &scene)?);
-                if render_early && analysis.local.entries.is_empty() {
+                if render_early {
                     let mut cached = scene.with_events(Vec::new(), false);
                     let hints = DecompileHints {
                         command_count: scene.pack.counts.1,
                         property_count: scene.pack.counts.0,
                         ..DecompileHints::default()
                     };
-                    scene.replay = None;
                     cached.rendered = Some(
                         make_decompiler(rt, Arc::new(scene), Arc::new(hints), analysis.clone())
                             .and_then(|instance| decompiler::decompile_scene(rt, &instance))
@@ -5100,10 +5148,20 @@ struct SceneLabel {
 }
 impl SceneLabel {
     fn token(self) -> SourceText {
-        source(&if self.z {
-            format!("#z{:02}", self.id)
-        } else {
-            format!("#l{}", self.id)
+        if self.z {
+            return source(&format!("#z{:02}", self.id));
+        }
+        let token = || source(&format!("#l{}", self.id));
+        if !(0..4096).contains(&self.id) {
+            return token();
+        }
+        thread_local! { static TOKENS: RefCell<Vec<Option<SourceText>>> = const { RefCell::new(Vec::new()) }; }
+        TOKENS.with_borrow_mut(|tokens| {
+            let index = self.id as usize;
+            if index >= tokens.len() {
+                tokens.resize(index + 1, None);
+            }
+            tokens[index].get_or_insert_with(token).clone()
         })
     }
 }
@@ -5143,14 +5201,14 @@ impl EventLabels {
     fn new(offsets: &[i64], ordinary: &[i64], z_labels: &[i64]) -> Self {
         let mut labels = Self {
             indices: vec![0; offsets.len()],
-            entries: Vec::new(),
+            entries: Vec::with_capacity(ordinary.len().min(offsets.len())),
         };
         for (z, targets) in [(false, ordinary), (true, z_labels)] {
             for (id, offset) in targets.iter().enumerate() {
                 if let Ok(index) = offsets.binary_search(offset) {
                     let slot = &mut labels.indices[index];
                     if *slot == 0 {
-                        labels.entries.push((index, Vec::new()));
+                        labels.entries.push((index, Vec::with_capacity(1)));
                         *slot = labels.entries.len() as u32;
                     }
                     labels.entries[*slot as usize - 1]
@@ -5325,6 +5383,7 @@ impl DecompileScene {
         let mut reader = Bytecode {
             bytes: &replay.bytes,
             position: 0,
+            command_cache: Some(HashMap::new()),
         };
         let mut line = None;
         let mut commands = replay.commands.iter();
@@ -5342,7 +5401,7 @@ impl DecompileScene {
             match event.op {
                 Opcode::Command => {
                     let &(code, has_read_flag) = commands.next().ok_or_else(invalid)?;
-                    event.operands_mut().element_code = code;
+                    event.value = code;
                     if has_read_flag {
                         event.operands_mut().read_flag =
                             Some(reader.integer().ok_or_else(invalid)?);
@@ -5462,12 +5521,7 @@ fn new_decompiler(
 ) -> Result<DecompilerState, Failure> {
     let scene = decompile_trace(&bundle)?;
     let scene = match scene.replay.as_ref() {
-        Some(replay) => {
-            let mut prepared = scene.with_events(scene.restore_events(replay)?, true);
-            prepared.annotations = scene.annotations.clone();
-            prepared.annotation_commands = scene.annotation_commands.clone();
-            Arc::new(prepared)
-        }
+        Some(replay) => Arc::new(scene.with_events(scene.restore_events(replay)?, true)),
         None => scene,
     };
     if scene.analysis.is_none() {
@@ -5547,6 +5601,19 @@ fn make_decompiler(
     }
     let mut initializers = Vec::new();
     for (index, event) in scene.events.iter().enumerate() {
+        if matches!(
+            event.op,
+            Opcode::Goto | Opcode::GotoTrue | Opcode::GotoFalse
+        ) && let Some(target) = event.target
+        {
+            *instance.target_counts.entry(target).or_default() += 1;
+            if event.op != Opcode::Goto {
+                *instance
+                    .conditional_target_counts
+                    .entry(target)
+                    .or_default() += 1;
+            }
+        }
         if event.op == Opcode::Nl {
             let first = scene.skip_selection(index + 1, 1 << 30);
             if scene.events.get(first).is_some_and(|e| e.op == Opcode::Nl)
@@ -5603,21 +5670,6 @@ fn make_decompiler(
         instance
             .for_loops
             .insert(start, ForLoop { jump: index, guard });
-    }
-    for event in scene.events.iter() {
-        if matches!(
-            event.op,
-            Opcode::Goto | Opcode::GotoTrue | Opcode::GotoFalse
-        ) && let Some(target) = event.target
-        {
-            *instance.target_counts.entry(target).or_default() += 1;
-            if event.op != Opcode::Goto {
-                *instance
-                    .conditional_target_counts
-                    .entry(target)
-                    .or_default() += 1;
-            }
-        }
     }
     instance.scene_inc_lines = decompiler::build_scene_inc_lines(rt, &instance)?;
     Ok(instance)
@@ -5688,6 +5740,7 @@ fn native_annotate_scene(
         cache: HashMap::new(),
         lookup: CommandKey::default(),
         cache_version: u64::MAX,
+        command_args: Vec::new(),
     };
     let mut annotations = Annotations {
         indices: Vec::with_capacity(scene.events.len()),
@@ -5927,55 +5980,41 @@ fn native_read_command(
     }))
 }
 
-fn native_label_tokens(labels: &[SceneLabel]) -> Vec<SourceText> {
-    let has_z = labels.iter().any(|label| label.z);
-    labels
-        .iter()
-        .copied()
-        .filter(|label| !has_z || label.z)
-        .map(SceneLabel::token)
-        .collect()
-}
 fn attach_source_labels(
     labels: &[SceneLabel],
     mut lines: Vec<SourceLine>,
     target: Option<i64>,
 ) -> Vec<SourceLine> {
-    let labels = native_label_tokens(labels);
-    if !labels.is_empty() && !lines.is_empty() {
-        if lines[0].target.is_none() && target.is_some() {
-            lines[0].target = target;
-        }
-        if lines[0].target.is_some() && lines[0].target == target {
-            let mut out = labels[..labels.len() - 1]
-                .iter()
-                .cloned()
-                .map(|text| SourceLine::new(text, target))
-                .collect::<Vec<_>>();
-            lines[0].apply_indent();
-            lines[0].text =
-                source_concat(&[&labels.last().unwrap().chars, &[9], &lines[0].text.chars]);
-            out.extend(lines);
-            return out;
-        }
-        let mut out = labels
-            .into_iter()
-            .map(|text| SourceLine::new(text, target))
-            .collect::<Vec<_>>();
-        out.extend(lines);
-        return out;
+    if let Some(first) = lines.first_mut() {
+        first.target = first.target.or(target);
     }
-    if !labels.is_empty() {
-        return labels
-            .into_iter()
-            .enumerate()
-            .map(|(index, text)| SourceLine::new(text, if index == 0 { target } else { None }))
-            .collect();
+    if labels.is_empty() {
+        return lines;
     }
-    if target.is_some() && !lines.is_empty() && lines[0].target.is_none() {
-        lines[0].target = target;
+    let has_z = labels.iter().any(|label| label.z);
+    let mut labels = labels.iter().filter(|label| !has_z || label.z);
+    if let Some(first) = lines.first_mut()
+        && target.is_some()
+        && first.target == target
+    {
+        let last = labels.next_back().unwrap();
+        first.apply_indent();
+        first.text = source_concat(&[&last.token().chars, &[9], &first.text.chars]);
     }
-    lines
+    let mut out = Vec::new();
+    for label in labels {
+        let line = if !lines.is_empty() || out.is_empty() {
+            target
+        } else {
+            None
+        };
+        out.push(SourceLine::new(label.token(), line));
+    }
+    if out.is_empty() {
+        return lines;
+    }
+    out.extend(lines);
+    out
 }
 struct LabelReference {
     start: usize,
@@ -5993,7 +6032,14 @@ fn label_references(
     rt: &Runtime,
     text: &SourceText,
 ) -> Result<Option<Arc<Vec<LabelReference>>>, Failure> {
-    if !text.has_hash || !text_contains(text, &[35, 108]) {
+    if !text.has_hash {
+        return Ok(None);
+    }
+    let mut tail = text.chars.as_slice();
+    while matches!(tail.first(), Some(9 | 32)) {
+        tail = &tail[1..];
+    }
+    if !tail.get(1..).is_some_and(|rest| rest.contains(&35)) || !text_contains(text, &[35, 108]) {
         return Ok(None);
     }
     if let Some(found) = rt.label_cache.borrow().entries.get(text) {
@@ -6284,21 +6330,29 @@ fn native_line_postprocess(
         }
         LinePass::FilterLabels(keep) => {
             let references = line_references(rt, &lines)?;
-            let mut out = vec![];
-            for mut line in lines {
-                if let Some(label) = label_definition(&line.text) {
-                    let token = definition_token(&line.text, label);
-                    if !label.label.z && !references.contains(&token) && !keep.contains(&token) {
-                        if definition_has_tail(&line.text, label) {
-                            line.text = definition_without_label(&line.text, label);
-                            out.push(line);
-                        }
-                        continue;
+            let retained: HashSet<&[u32]> = keep
+                .iter()
+                .chain(&references)
+                .map(|token| token.chars.as_slice())
+                .collect();
+            lines.retain_mut(|line| {
+                if let Some(label) = label_definition(&line.text)
+                    && !label.label.z
+                    && !retained.contains(&line.text.chars[label.indent..label.label_end])
+                {
+                    let Some(start) = label.tail.filter(|start| *start < line.text.chars.len())
+                    else {
+                        return false;
+                    };
+                    if let Some(text) = Arc::get_mut(&mut line.text) {
+                        text.chars.drain(label.indent..start);
+                        text.has_hash = text.chars.contains(&35);
+                    } else {
+                        line.text = definition_without_label(&line.text, label);
                     }
                 }
-                out.push(line);
-            }
-            lines = out;
+                true
+            });
         }
         LinePass::TerminalLabel(eof) => {
             let Some(last) = lines.iter().rposition(|line| line.target.is_some()) else {
@@ -6324,16 +6378,17 @@ fn native_line_postprocess(
             lines.remove(last);
         }
         LinePass::DedupeLabels => {
-            let mut best: HashMap<SourceText, ((bool, bool), usize)> = HashMap::new();
+            let mut best: HashMap<&[u32], ((bool, bool), usize)> =
+                HashMap::with_capacity(lines.len().min(instance.scene.label_offsets.len()));
             let mut dropped = std::collections::HashSet::new();
             for (index, line) in lines.iter().enumerate() {
                 if let Some(label) = label_definition(&line.text).filter(|label| !label.label.z) {
-                    let key = definition_token(&line.text, label);
+                    let key = &line.text.chars[label.indent..label.label_end];
                     let score = (
                         definition_has_tail(&line.text, label),
                         line.target.is_some(),
                     );
-                    if let Some((previous, previous_index)) = best.get(&key) {
+                    if let Some((previous, previous_index)) = best.get(key) {
                         if score > *previous {
                             dropped.insert(*previous_index);
                             best.insert(key, (score, index));
@@ -6355,6 +6410,10 @@ fn native_line_postprocess(
                 .collect();
         }
         LinePass::RestoreLabels => {
+            let references = line_references(rt, &lines)?;
+            if references.is_empty() {
+                return Ok(lines);
+            }
             let scene = &instance.scene;
             let mut definitions = std::collections::HashSet::new();
             for line in &lines {
@@ -6373,7 +6432,6 @@ fn native_line_postprocess(
                     );
                 }
             }
-            let references = line_references(rt, &lines)?;
             let mut pending = references
                 .difference(&definitions)
                 .cloned()
@@ -6430,7 +6488,7 @@ fn native_line_postprocess(
                     next = Some(target);
                 }
             }
-            let mut out: Vec<SourceLine> = vec![];
+            let mut out: Vec<SourceLine> = Vec::with_capacity(lines.len());
             let mut body_normalized = false;
             for (index, line) in lines.into_iter().enumerate() {
                 let stripped = trim_source_chars(&line.text.chars);
@@ -6715,6 +6773,9 @@ fn split_standalone_labels(
     standalone: &HashMap<SourceText, i64>,
     unreferenced: bool,
 ) -> Result<RestoredLines, Failure> {
+    if standalone.is_empty() {
+        return Ok((lines, HashSet::new()));
+    }
     let references = if unreferenced {
         line_references(rt, &lines)?
     } else {
@@ -6752,6 +6813,33 @@ fn split_standalone_labels(
     Ok((out, keep))
 }
 
+fn needs_label_rewrites(lines: &[SourceLine]) -> bool {
+    let mut z_targets = HashSet::new();
+    for line in lines.iter().filter(|line| line.text.has_hash) {
+        let Some(label) = label_definition(&line.text) else {
+            return true;
+        };
+        if line.text.chars[label.label_end..].contains(&35) {
+            return true;
+        }
+        if label.label.z
+            && !definition_has_tail(&line.text, label)
+            && let Some(target) = line.target
+        {
+            z_targets.insert(target);
+        }
+    }
+    !z_targets.is_empty()
+        && lines.iter().any(|line| {
+            line.text.has_hash
+                && line
+                    .target
+                    .is_some_and(|target| z_targets.contains(&target))
+                && label_definition(&line.text)
+                    .is_some_and(|label| !label.label.z && !definition_has_tail(&line.text, label))
+        })
+}
+
 fn native_late_line_pass(
     rt: &Runtime,
     instance: &DecompilerState,
@@ -6759,6 +6847,18 @@ fn native_late_line_pass(
     mut lines: Vec<SourceLine>,
 ) -> Result<Vec<SourceLine>, Failure> {
     let scene = &instance.scene;
+    if matches!(
+        pass,
+        LateLinePass::NormalizeClusters
+            | LateLinePass::InlineAfterZ
+            | LateLinePass::MoveReferenced
+            | LateLinePass::DropAfterZ
+    ) && !lines.iter().any(|line| {
+        label_definition(&line.text)
+            .is_some_and(|label| label.label.z && !definition_has_tail(&line.text, label))
+    }) {
+        return Ok(lines);
+    }
     match pass {
         LateLinePass::RestoreEof(eof) => {
             let target = eof - 1;
@@ -6847,14 +6947,11 @@ fn native_late_line_pass(
         }
         LateLinePass::DropRedundantZ => {
             let mut inherited = std::collections::HashSet::new();
-            for (index, event) in scene.events.iter().enumerate() {
+            for &(index, ref labels) in &scene.labels.entries {
+                let event = &scene.events[index];
                 let Some(line) = event.line.filter(|line| *line > 0) else {
                     continue;
                 };
-                let labels = &scene.labels[index];
-                if labels.is_empty() {
-                    continue;
-                }
                 for label in labels.iter().filter(|label| {
                     !label.z && scene.z_labels.get(label.id as usize) == Some(&event.offset)
                 }) {
@@ -7005,17 +7102,18 @@ fn native_late_line_pass(
                     }
                 }
             }
+            if z_by_offset.is_empty() {
+                return Ok(lines);
+            }
             let mut aliases = HashMap::new();
             for line in &lines {
-                if let Some(label) = label_definition(&line.text).filter(|label| !label.label.z) {
+                if let Some(label) = label_definition(&line.text).filter(|label| !label.label.z)
+                    && let Ok(id) = usize::try_from(label.label.id)
+                    && let Some(offset) = scene.label_offsets.get(id).filter(|offset| **offset > 0)
+                    && let Some(z) = z_by_offset.get(offset).filter(|labels| labels.len() == 1)
+                {
                     let token = definition_token(&line.text, label);
-                    if !definition_has_tail(&line.text, label) && !references.contains(&token) {
-                        continue;
-                    }
-                    if let Some(offset) =
-                        source_label_offset(scene, &token).filter(|offset| *offset > 0)
-                        && let Some(z) = z_by_offset.get(&offset).filter(|labels| labels.len() == 1)
-                    {
+                    if definition_has_tail(&line.text, label) || references.contains(&token) {
                         aliases.insert(token, z[0].clone());
                     }
                 }
@@ -7055,6 +7153,9 @@ fn native_late_line_pass(
         }
         LateLinePass::ExistingHeads => {
             let references = line_references(rt, &lines)?;
+            if references.is_empty() {
+                return Ok(lines);
+            }
             let mut heads = HashMap::new();
             for line in &lines {
                 let token = label_definition(&line.text)
@@ -7097,7 +7198,10 @@ fn native_late_line_pass(
                     }
                 }
             }
-            let mut out = vec![];
+            if counts.is_empty() {
+                return Ok(lines);
+            }
+            let mut out = Vec::with_capacity(lines.len());
             let mut index = 0;
             while index < lines.len() {
                 let line = &lines[index];
@@ -7251,21 +7355,23 @@ impl PayloadEvent {
         strings: &[SourceText],
         tables: &NativeTables,
     ) -> Self {
-        let text = event
-            .value
-            .and_then(|value| {
-                usize::try_from(value)
-                    .ok()
-                    .and_then(|index| strings.get(index))
-            })
-            .cloned();
+        let text = || {
+            event
+                .value
+                .and_then(|value| {
+                    usize::try_from(value)
+                        .ok()
+                        .and_then(|index| strings.get(index))
+                })
+                .cloned()
+        };
         let data = match event.op {
             Opcode::Nl => PayloadData::Number(event.value.unwrap_or(0)),
             Opcode::Push => PayloadData::Push(
                 event.form.unwrap_or(0),
                 event.value,
                 if event.form == Some(tables.string) {
-                    text
+                    text()
                 } else {
                     None
                 },
@@ -7302,14 +7408,14 @@ impl PayloadEvent {
                 event.right_form.unwrap_or(0),
                 event.operator.unwrap_or(0),
             ),
-            Opcode::Text => PayloadData::Text(event.read_flag, text),
-            Opcode::Name => PayloadData::Name(text),
+            Opcode::Text => PayloadData::Text(event.read_flag, text()),
+            Opcode::Name => PayloadData::Name(text()),
             Opcode::Command => PayloadData::Command {
                 arguments: std::mem::take(&mut event.operands_mut().args),
                 arg_id: event.arg_id,
                 named: std::mem::take(&mut event.operands_mut().named),
                 ret: event.ret,
-                element: event.element_code,
+                element: event.element_code(),
                 read_flag: event.read_flag,
             },
             _ => PayloadData::Empty,
@@ -7459,9 +7565,17 @@ fn native_expression_source(
     condition: bool,
 ) -> SourceText {
     let mut cache = rt.memo.borrow_mut();
-    let expression = cache
-        .source
-        .resolve(expression, 65536, || source_expression(expression));
+    let expression = if expression
+        .chars
+        .iter()
+        .any(|code| matches!(code, 76 | 90 | 92 | 10 | 13))
+    {
+        cache
+            .source
+            .resolve(expression, 65536, || source_expression(expression))
+    } else {
+        expression.clone()
+    };
     let expression = if compound {
         cache
             .compound
@@ -7572,8 +7686,9 @@ fn native_render_line(
             ]));
         }
     }
-    let assign_compound = (start..end).any(|index| scene.events[index].op == Opcode::CopyElm);
-    let mut parts: Vec<SourceText> = vec![];
+    let mut assign_compound = None;
+    let mut last = None;
+    let mut parts = Vec::new();
     let mut saw_command = false;
     for index in start..end {
         let event = &scene.events[index];
@@ -7589,12 +7704,18 @@ fn native_render_line(
                 source_concat(&[&[0x3010], &text.chars, &[0x3011]])
             }
             Opcode::DecProp => decompiler::render_param(rt, instance, index, -1),
-            Opcode::Assign => expression(index, assign_compound, false),
+            Opcode::Assign => expression(
+                index,
+                *assign_compound.get_or_insert_with(|| {
+                    (start..end).any(|index| scene.events[index].op == Opcode::CopyElm)
+                }),
+                false,
+            ),
             Opcode::Return => {
                 let expr = expression(index, false, false);
                 if !expr.chars.is_empty() {
                     source_concat(&[&source_token!("return(").chars, &expr.chars, &[41]])
-                } else if parts.is_empty() {
+                } else if last.is_none() {
                     source_token!("return")
                 } else {
                     continue;
@@ -7646,7 +7767,7 @@ fn native_render_line(
             }
             Opcode::Command => {
                 saw_command = true;
-                if event.element_code == Some(rt.native_tables.message_block)
+                if event.element_code() == Some(rt.native_tables.message_block)
                     || event.ret != rt.native_tables.void
                 {
                     continue;
@@ -7660,15 +7781,18 @@ fn native_render_line(
             }
             _ => continue,
         };
-        if !part.chars.is_empty() && parts.last() != Some(&part) {
-            parts.push(part);
+        if !part.chars.is_empty()
+            && last.as_ref() != Some(&part)
+            && let Some(previous) = last.replace(part)
+        {
+            parts.push(previous);
         }
     }
-    Ok(match parts.len() {
-        0 => empty_source(),
-        1 => parts.pop().unwrap(),
-        _ => source_join(&parts, "\t"),
-    })
+    if parts.is_empty() {
+        return Ok(last.unwrap_or_else(empty_source));
+    }
+    parts.extend(last);
+    Ok(source_join(&parts, "\t"))
 }
 
 struct LabelRows {
@@ -7679,18 +7803,29 @@ struct LabelRows {
     labels: HashMap<SourceText, Vec<usize>>,
 }
 impl LabelRows {
-    fn new(lines: Vec<SourceLine>) -> Self {
+    fn new(
+        lines: Vec<SourceLine>,
+        wanted: &HashSet<i64>,
+        references: &HashSet<SourceText>,
+    ) -> Self {
         let mut targets: HashMap<i64, Vec<usize>> = HashMap::new();
         let mut labels: HashMap<SourceText, Vec<usize>> = HashMap::new();
         let mut definitions = Vec::with_capacity(lines.len());
         let mut tokens = Vec::with_capacity(lines.len());
         for (index, line) in lines.iter().enumerate() {
-            if let Some(target) = line.target {
+            let target = line.target.filter(|target| wanted.contains(target));
+            if let Some(target) = target {
                 targets.entry(target).or_default().push(index);
             }
-            let definition = label_definition(&line.text);
+            let definition = if target.is_some() || !references.is_empty() {
+                label_definition(&line.text)
+            } else {
+                None
+            };
             let token = definition.map(|definition| definition_token(&line.text, definition));
-            if let Some(token) = &token {
+            if let Some(token) = &token
+                && references.contains(token)
+            {
                 labels.entry(token.clone()).or_default().push(index);
             }
             definitions.push(definition);
@@ -7746,11 +7881,28 @@ fn native_restore_empty_lines(
     lines: Vec<SourceLine>,
 ) -> Result<RestoredLines, Failure> {
     let scene = &instance.scene;
+    let candidates = scene
+        .newline_indices()
+        .filter(|&index| {
+            scene.events[index].line.is_some_and(|line| line > 0)
+                && scene.events.get(index + 1).is_some_and(|next| {
+                    next.op == Opcode::Nl
+                        || (next.op == Opcode::Eof && !scene.labels[index].is_empty())
+                })
+        })
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return Ok((lines, HashSet::new()));
+    }
+    let wanted = candidates
+        .iter()
+        .filter_map(|&index| scene.events[index].line)
+        .collect::<HashSet<_>>();
     let references = line_references(rt, &lines)?;
     let statements = lines
         .iter()
         .filter_map(|line| {
-            let target = line.target?;
+            let target = line.target.filter(|target| wanted.contains(target))?;
             let chars = trim_source_chars(&line.text.chars);
             (!chars.is_empty()
                 && label_definition_chars(chars, line.text.has_line_feed)
@@ -7758,7 +7910,7 @@ fn native_restore_empty_lines(
             .then_some(target)
         })
         .collect::<std::collections::HashSet<_>>();
-    let mut rows = LabelRows::new(lines);
+    let mut rows = LabelRows::new(lines, &wanted, &references);
     let mut seen = rows
         .targets
         .keys()
@@ -7766,23 +7918,11 @@ fn native_restore_empty_lines(
         .collect::<std::collections::HashSet<_>>();
     let mut keep = std::collections::HashSet::new();
     let mut gaps: Vec<(i64, Vec<SourceText>)> = vec![];
-    for index in scene.newline_indices() {
+    for index in candidates {
         let event = &scene.events[index];
-        if event.line.unwrap_or(0) <= 0 {
-            continue;
-        }
-        let Some(next) = scene
-            .events
-            .get(index + 1)
-            .filter(|next| matches!(next.op, Opcode::Nl | Opcode::Eof))
-        else {
-            continue;
-        };
+        let next = &scene.events[index + 1];
         let target = event.line.unwrap();
         let labels = &scene.labels[index];
-        if next.op == Opcode::Eof && labels.is_empty() {
-            continue;
-        }
         let mut l_labels = labels
             .iter()
             .filter(|label| !label.z)
@@ -7874,6 +8014,7 @@ fn native_restore_empty_lines(
     if !gaps.is_empty() {
         let mut used = lines
             .iter()
+            .filter(|line| line.text.starts_with("#__cdnl_gap_"))
             .map(|line| line.text.clone())
             .collect::<std::collections::HashSet<_>>();
         let mut sequence = 0usize;
@@ -7912,8 +8053,7 @@ fn analyze_decompile_scene(
         {
             returns.push((event.offset, arg.form));
         }
-        if event.op == Opcode::Command
-            && let Some(code) = event.element_code
+        if let Some(code) = event.element_code()
             && i64::from(code as u32 >> 24) == tables.command_owner
         {
             let id = i64::from(code as u32 & 0xffff);
@@ -8160,6 +8300,10 @@ impl<'a> SourceParser<'a> {
 
     fn with_event(&self, index: usize, lines: Vec<SourceLine>) -> Result<Vec<SourceLine>, Failure> {
         let event = &self.scene.events[index];
+        let labels = &self.scene.labels[index];
+        if !labels.iter().any(|label| label.z) {
+            return Ok(attach_source_labels(labels, lines, event.line));
+        }
         let mut labels = self.scene.active_labels(self.instance, index)?;
         let mut out = vec![];
         if index > 0
@@ -8194,7 +8338,11 @@ impl<'a> SourceParser<'a> {
                 }
             }
         }
-        out.extend(attach_source_labels(&labels, lines, event.line));
+        let lines = attach_source_labels(&labels, lines, event.line);
+        if out.is_empty() {
+            return Ok(lines);
+        }
+        out.extend(lines);
         Ok(out)
     }
     async fn block<'s>(
@@ -8208,11 +8356,44 @@ impl<'a> SourceParser<'a> {
         let mut index = start;
         let mut lines = vec![];
         while index < stop {
-            let (next_lines, next) = if self.scene.events[index].op == Opcode::Nl {
-                self.statement(executor.clone(), index, end, context)
+            let event = &self.scene.events[index];
+            let statement = if event.op == Opcode::Nl {
+                self.structured_statement(executor.clone(), index, end, stop, context)
                     .await?
             } else {
-                self.raw(index, context)?
+                Some(self.raw(index, context)?)
+            };
+            let Some((next_lines, next)) = statement else {
+                let first = index + 1;
+                let next = self
+                    .scene
+                    .next_nl
+                    .get(first)
+                    .copied()
+                    .unwrap_or(stop)
+                    .min(stop);
+                let (first, last) = self.scene.trim(first, next);
+                let mut line = None;
+                if first < last {
+                    let text = native_render_line(
+                        self.rt,
+                        self.instance,
+                        &self.scene,
+                        first,
+                        last,
+                        context,
+                    )?;
+                    if !text.chars.is_empty() {
+                        line = Some(SourceLine::new(text, event.line));
+                    }
+                }
+                if self.scene.labels[index].is_empty() {
+                    lines.extend(line);
+                } else {
+                    lines.extend(self.with_event(index, line.into_iter().collect())?);
+                }
+                index = next;
+                continue;
             };
             if next <= index {
                 break;
@@ -8282,23 +8463,6 @@ impl<'a> SourceParser<'a> {
         ))
     }
 
-    fn simple(
-        &self,
-        start: usize,
-        next: usize,
-        context: ParserContext,
-    ) -> Result<SourceStatement, Failure> {
-        let (first, stop) = self.scene.trim(start + 1, next);
-        let mut lines = vec![];
-        if first < stop {
-            let line =
-                native_render_line(self.rt, self.instance, &self.scene, first, stop, context)?;
-            if !line.chars.is_empty() {
-                lines.push(SourceLine::new(line, None));
-            }
-        }
-        Ok((self.with_event(start, lines)?, next))
-    }
     async fn body<'s>(
         &'s self,
         executor: crate::compile_backend::Executor<'s>,
@@ -8899,29 +9063,25 @@ impl<'a> SourceParser<'a> {
         Ok(Some((self.with_event(start, out)?, next)))
     }
 
-    async fn statement<'s>(
+    async fn structured_statement<'s>(
         &'s self,
         executor: crate::compile_backend::Executor<'s>,
         start: usize,
         end: i64,
+        stop: usize,
         context: ParserContext,
-    ) -> Result<SourceStatement, Failure> {
+    ) -> Result<Option<SourceStatement>, Failure> {
         let first = start + 1;
-        let stop = self.scene.end(end);
-        let next = if first >= stop {
-            first
-        } else {
-            self.scene.next_nl[first].min(stop)
-        };
-        let position = self.scene.skip_selection(first, end);
         if let Some(candidate) = self.instance.for_loops.get(&start) {
             return executor
                 .call(self.parse_for(executor.clone(), start, end, context, candidate))
-                .await;
+                .await
+                .map(Some);
         }
-        if next == first {
-            return self.simple(start, next, context);
+        if first >= stop || self.scene.events[first].op == Opcode::Nl {
+            return Ok(None);
         }
+        let position = self.scene.skip_selection(first, end);
         if self
             .scene
             .events
@@ -8931,7 +9091,7 @@ impl<'a> SourceParser<'a> {
                 .call(self.match_command(executor.clone(), start, end, context))
                 .await?
         {
-            return Ok(value);
+            return Ok(Some(value));
         }
         let conditional = self.scene.scan(position, end, &self.scene.next_false);
         if let Some(guard) = conditional
@@ -8949,7 +9109,7 @@ impl<'a> SourceParser<'a> {
                 .call(self.match_while(executor.clone(), start, end, context))
                 .await?
         {
-            return Ok(value);
+            return Ok(Some(value));
         }
         let mut possible_switch = false;
         for index in position..stop {
@@ -8985,16 +9145,14 @@ impl<'a> SourceParser<'a> {
                 .call(self.match_switch(executor.clone(), start, end, context))
                 .await?
         {
-            return Ok(value);
+            return Ok(Some(value));
         }
-        if conditional.is_some()
-            && let Some(value) = executor
+        if conditional.is_some() {
+            return executor
                 .call(self.match_if(executor.clone(), start, end, context))
-                .await?
-        {
-            return Ok(value);
+                .await;
         }
-        self.simple(start, next, context)
+        Ok(None)
     }
 
     fn append_trampolines(
