@@ -1619,11 +1619,11 @@ def _native_scene_analysis_result(
         return None
 
 
-def _link_scan_worker(job: tuple[str, str]) -> LinkScanResult:
+def _link_scan_worker(job: tuple[str, str], *, run_bs: bool) -> LinkScanResult:
     path, text = job
     return _link_scan_result(
         _silent_stdout_call(
-            analyze_document, path, text, project=_scan_worker_project(), run_bs=False
+            analyze_document, path, text, project=_scan_worker_project(), run_bs=run_bs
         )
     )
 
@@ -1711,8 +1711,13 @@ def _definition_symbol_id(record: DefinitionRecord) -> str:
 def _definition_renamable(record: DefinitionRecord) -> bool:
     return (
         bool(record.name)
-        and record.kind in ("command", "property", "macro", "define", "replace")
-        and record.scope != "scene-local"
+        and (
+            record.kind in ("command", "property")
+            or (
+                record.scope != "scene-local"
+                and record.kind in ("macro", "define", "replace")
+            )
+        )
         and not _definition_symbol_id(record).startswith("element:")
     )
 
@@ -1852,7 +1857,7 @@ def _collect_occurrences(result: AnalysisResult) -> list[SymbolOccurrence]:
         )
     for record in result.document_symbols:
         macro = record.kind in ("macro", "define", "replace")
-        if not macro and not result.path.lower().endswith(".inc"):
+        if record.scope != "scene-local" and not result.path.lower().endswith(".inc"):
             continue
         if record.start_char < 0 or record.end_char <= record.start_char:
             continue
@@ -2691,7 +2696,7 @@ def definition_locations_for_occurrence(
 
 
 TEXT_DOCUMENT_SYNC_FULL = 1
-LSP_INDEX_CACHE_VERSION = 40
+LSP_INDEX_CACHE_VERSION = 41
 DEFAULT_COMPLETION_KIND_VALUE_SET = set(range(1, COMPLETION_KIND_TYPE_PARAMETER + 1))
 
 
@@ -2701,9 +2706,7 @@ class DocumentState:
     path: str
     text: str
     disk_text: str = ""
-    opened: bool = False
     version: int | None = None
-    overlay_active: bool = False
     file_state: tuple[int, ...] | None = None
     base_analysis: AnalysisResult | None = None
     base_analysis_signature: tuple[Any, ...] | None = None
@@ -2713,6 +2716,14 @@ class DocumentState:
     analysis: AnalysisResult | None = None
     analysis_signature: tuple[Any, ...] | None = None
     open_uris: dict[str, tuple[str, int | None]] = field(default_factory=dict)
+
+    @property
+    def opened(self) -> bool:
+        return bool(self.open_uris)
+
+    @property
+    def overlay_active(self) -> bool:
+        return self.opened and (self.file_state is None or self.text != self.disk_text)
 
 
 @dataclass(slots=True)
@@ -3335,7 +3346,8 @@ class ScanProgressState:
 
 
 class SSLanguageServer:
-    _document_notifications = {
+    _sync_notifications = {
+        "workspace/didChangeWatchedFiles": "handle_watched_files",
         "textDocument/didOpen": "handle_did_open",
         "textDocument/didChange": "handle_did_change",
         "textDocument/didSave": "handle_did_save",
@@ -3396,6 +3408,7 @@ class SSLanguageServer:
         self.position_encoding = POSITION_ENCODING_UTF16
         self.completion_kind_value_set = set(DEFAULT_COMPLETION_KIND_VALUE_SET)
         self.pull_diagnostics_enabled = False
+        self.diagnostic_refresh_id = 0
         self.pending_request_ids: set[Any] = set()
         self.pending_request_progress_tokens: dict[Any, Any] = {}
         self.active_request_ids: set[Any] = set()
@@ -3833,7 +3846,7 @@ class SSLanguageServer:
 
         doc = self.documents.get(key)
         if doc is not None and doc.path != path:
-            if not doc.opened and not doc.overlay_active:
+            if not doc.opened:
                 return None
             try:
                 validate_input_paths([doc.path, path], allow_same_file=True)
@@ -3850,7 +3863,6 @@ class SSLanguageServer:
             doc.path = path
             doc.text = text
             doc.version = version
-            doc.overlay_active = text != doc.disk_text
         return doc
 
     def text_for_path(self, path: str) -> str:
@@ -3859,7 +3871,7 @@ class SSLanguageServer:
         doc = self.document_for_path(path)
         if doc is None:
             return _read_text(path)
-        if not doc.opened and not doc.overlay_active:
+        if not doc.opened:
             doc = self.get_or_load_document(
                 doc.uri, location=(doc.path, "file:" + windows_filename_key(doc.path))
             )
@@ -3888,7 +3900,7 @@ class SSLanguageServer:
             location or self.open_document_locations.get(uri) or _document_location(uri)
         )
         doc = self._checked_document(key, path, uri)
-        if doc is not None and (doc.opened or doc.overlay_active):
+        if doc is not None and doc.opened:
             return doc
         state = _file_state(path)
         if state is None:
@@ -3966,27 +3978,12 @@ class SSLanguageServer:
             if canonical
             else self.document_for_path(path)
         )
-        if doc is not None and (doc.overlay_active or doc.opened):
+        if doc is not None and doc.opened:
             return self.document_source_signature(doc)
         state = _file_state(path)
         if state is None:
             return ("missing",)
         return ("file", state)
-
-    def sync_document_from_disk(self, doc: DocumentState) -> tuple[Any, ...]:
-        old_signature = self.document_source_signature(doc)
-        state = _file_state(doc.path)
-        if state is None:
-            doc.file_state = None
-            doc.disk_text = ""
-            doc.text = ""
-        else:
-            text = _read_text(doc.path)
-            doc.file_state = state
-            doc.disk_text = text
-            doc.text = text
-        doc.overlay_active = False
-        return old_signature
 
     def load_persistent_link_diagnostics(
         self,
@@ -4606,9 +4603,10 @@ class SSLanguageServer:
         native_project: Any,
         project_entry: ProjectCacheEntry,
         doc: DocumentState,
+        run_bs: bool,
     ) -> LinkScanResult:
         return _native_link_data(
-            _native_scan_document_result(native_project, doc.path, doc.text, False),
+            _native_scan_document_result(native_project, doc.path, doc.text, run_bs),
             doc.path,
         ) or _link_scan_result(
             _silent_stdout_call(
@@ -4616,7 +4614,7 @@ class SSLanguageServer:
                 doc.path,
                 doc.text,
                 project=project_entry.project,
-                run_bs=False,
+                run_bs=run_bs,
             )
         )
 
@@ -4629,7 +4627,7 @@ class SSLanguageServer:
         states = {}
         for path in paths:
             doc = self.documents.get("file:" + windows_filename_key(path))
-            if doc is not None and (doc.opened or doc.overlay_active):
+            if doc is not None and doc.opened:
                 continue
             state = _file_state(path)
             if state is not None and (doc is None or doc.file_state != state):
@@ -4650,7 +4648,9 @@ class SSLanguageServer:
         native_project: Any,
         docs: list[tuple[str, DocumentState]],
         progress: ScanProgressState | None,
-    ) -> dict[str, Any]:
+        *,
+        run_bs: bool = False,
+    ) -> dict[str, LinkScanResult]:
         if not docs:
             return {}
         worker_count = 1 if self.serial else min(len(docs), _scan_worker_count())
@@ -4671,7 +4671,7 @@ class SSLanguageServer:
                     )
                 native_results = parallel_completed_map(
                     lambda job: _native_link_data(
-                        _native_scan_document_result(native_project, *job, False),
+                        _native_scan_document_result(native_project, *job, run_bs),
                         job[0],
                     ),
                     ((doc.path, doc.text) for _, doc in scan_order),
@@ -4693,7 +4693,9 @@ class SSLanguageServer:
                 for path, doc in docs:
                     if out.get(path) is None:
                         self.raise_if_request_cancelled()
-                        out[path] = self.scan_one_document(None, project_entry, doc)
+                        out[path] = self.scan_one_document(
+                            None, project_entry, doc, run_bs
+                        )
                         self.report_scan_progress(progress)
                 return out
 
@@ -4706,7 +4708,7 @@ class SSLanguageServer:
                 project = replace(project, iad=iad)
             try:
                 results = parallel_completed_map(
-                    _link_scan_worker,
+                    partial(_link_scan_worker, run_bs=run_bs),
                     ((doc.path, doc.text) for _, doc in docs),
                     max_workers=worker_count,
                     initializer=_init_scan_worker,
@@ -4724,7 +4726,9 @@ class SSLanguageServer:
         out = {}
         for path, doc in docs:
             self.raise_if_request_cancelled()
-            out[path] = self.scan_one_document(native_project, project_entry, doc)
+            out[path] = self.scan_one_document(
+                native_project, project_entry, doc, run_bs
+            )
             self.report_scan_progress(progress)
         return out
 
@@ -4918,7 +4922,6 @@ class SSLanguageServer:
         self,
         doc: DocumentState,
         *,
-        refresh_link: bool = True,
         project_entry: ProjectCacheEntry | None = None,
         get_link_entry: Callable[[], DirectoryLinkDiagnosticsEntry] | None = None,
     ) -> AnalysisResult:
@@ -4934,16 +4937,12 @@ class SSLanguageServer:
             or any(item.severity == SEVERITY_ERROR for item in base.diagnostics)
         ):
             return base
-        if not refresh_link:
-            link_entry = self.link_diagnostics_cache.get(directory)
-        elif get_link_entry is not None:
+        if get_link_entry is not None:
             link_entry = get_link_entry()
         else:
             link_entry = self.link_diagnostics_for_directory(
                 directory, project_entry=project_entry
             )
-        if link_entry is None:
-            return base
         signature = (link_entry.project_signature, link_entry.revision)
         if doc.analysis is not None and doc.analysis_signature == signature:
             return doc.analysis
@@ -4951,9 +4950,8 @@ class SSLanguageServer:
         result = (
             replace(base, diagnostics=[*base.diagnostics, *extras]) if extras else base
         )
-        if refresh_link:
-            doc.analysis = result
-            doc.analysis_signature = signature
+        doc.analysis = result
+        doc.analysis_signature = signature
         return result
 
     def lsp_diagnostics_for_result(
@@ -5022,21 +5020,17 @@ class SSLanguageServer:
         self,
         doc: DocumentState,
         *,
-        refresh_link: bool = True,
         project_entry: ProjectCacheEntry | None = None,
         get_link_entry: Callable[[], DirectoryLinkDiagnosticsEntry] | None = None,
     ) -> None:
         if self.pull_diagnostics_enabled or not doc.opened:
             return
         items = (
-            self.restore_document_diagnostics(doc)
-            if refresh_link and project_entry is None
-            else None
+            self.restore_document_diagnostics(doc) if project_entry is None else None
         )
         if items is None:
             result = self.analyze(
                 doc,
-                refresh_link=refresh_link,
                 project_entry=project_entry,
                 get_link_entry=get_link_entry,
             )
@@ -5052,12 +5046,27 @@ class SSLanguageServer:
             }
         )
 
+    def refresh_document(
+        self, doc: DocumentState, previous: tuple[Any, ...] | None
+    ) -> None:
+        if previous == self.document_source_signature(doc):
+            self.publish_diagnostics(doc)
+            return
+        self.clear_document_cache(doc)
+        suffix = ascii_lower(os.path.splitext(doc.path)[1])
+        if suffix in (".inc", ".ss"):
+            self.refresh_directory(
+                os.path.dirname(doc.path), clear_base=suffix == ".inc", changed=doc
+            )
+        else:
+            self.publish_diagnostics(doc)
+
     def refresh_directory(
         self,
         directory: str,
-        skip_uri: str | None = None,
-        clear_base: bool = False,
-        refresh_link: bool = True,
+        *,
+        clear_base: bool,
+        changed: DocumentState | None = None,
     ) -> None:
         from .path_policy import same_read_path, windows_filename_key
 
@@ -5066,16 +5075,26 @@ class SSLanguageServer:
             doc
             for doc in self.opened_documents()
             if same_read_path(os.path.dirname(doc.path), directory)
-            and doc.uri != skip_uri
         ]
-        docs.sort(key=lambda d: (windows_filename_key(os.path.basename(d.path)), d.uri))
+        docs.sort(
+            key=lambda d: (
+                d is not changed,
+                windows_filename_key(os.path.basename(d.path)),
+                d.uri,
+            )
+        )
         for doc in docs:
+            if doc is changed:
+                continue
             if clear_base:
                 self.clear_document_cache(doc)
             else:
                 doc.analysis = None
                 doc.analysis_signature = None
         if self.pull_diagnostics_enabled or not docs:
+            return
+        if len(docs) == 1:
+            self.publish_diagnostics(docs[0])
             return
         project_entry = self.project_for_directory(directory)
         get_link_entry = cache(
@@ -5088,7 +5107,6 @@ class SSLanguageServer:
         for doc in docs:
             self.publish_diagnostics(
                 doc,
-                refresh_link=refresh_link,
                 project_entry=project_entry,
                 get_link_entry=get_link_entry,
             )
@@ -5284,6 +5302,55 @@ class SSLanguageServer:
                 result["capabilities"]["diagnosticProvider"]["workDoneProgress"] = True
         self.respond(msg_id, result=result)
 
+    def handle_watched_files(self, params: dict[str, Any]) -> None:
+        changes = params.get("changes")
+        if not isinstance(changes, list):
+            return
+        directories: dict[str, bool] = {}
+        for change in changes:
+            if not isinstance(change, dict):
+                continue
+            kind = change.get("type")
+            if type(kind) is not int or kind not in (1, 2, 3):
+                continue
+            uri = _valid_document_uri(change.get("uri"))
+            if not uri or ascii_lower(uri[:5]) != "file:":
+                continue
+            try:
+                path, key = _document_location(uri)
+            except (OSError, ValueError):
+                continue
+            suffix = ascii_lower(os.path.splitext(path)[1])
+            if suffix not in (".ss", ".inc"):
+                continue
+            directory = os.path.dirname(path)
+            self.directory_path_cache.pop((directory, suffix), None)
+            doc = self.documents.get(key)
+            if doc is None or not doc.opened:
+                self.documents.pop(key, None)
+                link = self.link_diagnostics_cache.get(directory)
+                if link is not None and path in link.file_signatures:
+                    link.file_signatures[path] = ("changed",)
+                if suffix == ".inc":
+                    self.project_cache.pop(directory, None)
+                    self.native_lsp_project_cache.pop(directory, None)
+            directories[directory] = suffix == ".inc" or directories.get(
+                directory, False
+            )
+        for directory, clear_base in directories.items():
+            self.refresh_directory(directory, clear_base=clear_base)
+        if directories and self.pull_diagnostics_enabled:
+            workspace = _dict_member(self.client_capabilities, "workspace")
+            if _dict_member(workspace, "diagnostics").get("refreshSupport") is True:
+                self.diagnostic_refresh_id += 1
+                self.write_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": f"siglus-diagnostics-{self.diagnostic_refresh_id}",
+                        "method": "workspace/diagnostic/refresh",
+                    }
+                )
+
     def handle_did_open(self, params: dict[str, Any]) -> None:
         item = (params or {}).get("textDocument")
         if not isinstance(item, dict):
@@ -5300,28 +5367,12 @@ class SSLanguageServer:
         doc = self.get_or_load_document(uri, location=location)
         old_signature: tuple[Any, ...] | None = None
         if doc is None:
-            doc = DocumentState(
-                uri=uri,
-                path=path,
-                text=text,
-                disk_text="",
-                opened=True,
-                overlay_active=True,
-                file_state=None,
-            )
+            doc = DocumentState(uri, path, text)
         else:
             old_signature = self.document_source_signature(doc)
             doc.uri = uri
             doc.path = path
-            doc.opened = True
-            if text == doc.disk_text:
-                doc.text = doc.disk_text
-                doc.overlay_active = False
-            else:
-                doc.text = text
-                doc.overlay_active = True
-            if old_signature != self.document_source_signature(doc):
-                self.clear_document_cache(doc)
+            doc.text = doc.disk_text if text == doc.disk_text else text
         version = item.get("version")
         doc.version = (
             version
@@ -5331,18 +5382,7 @@ class SSLanguageServer:
         doc.open_uris[uri] = (doc.text, doc.version)
         self.documents[key] = doc
         self.open_document_locations[uri] = location
-        self.publish_diagnostics(doc)
-        if old_signature != self.document_source_signature(doc):
-            if doc.path.lower().endswith(".inc"):
-                self.refresh_directory(
-                    os.path.dirname(doc.path) or ".",
-                    skip_uri=doc.uri,
-                    clear_base=True,
-                )
-            elif doc.path.lower().endswith(".ss"):
-                self.refresh_directory(
-                    os.path.dirname(doc.path) or ".", skip_uri=doc.uri
-                )
+        self.refresh_document(doc, old_signature)
 
     def handle_did_change(self, params: dict[str, Any]) -> None:
         uri = _text_document_uri_from_params(params)
@@ -5368,30 +5408,9 @@ class SSLanguageServer:
         )
         old_signature = self.document_source_signature(doc)
         text = _normalize_source_text(raw_text)
-        if text == doc.disk_text:
-            doc.text = doc.disk_text
-            doc.overlay_active = False
-        else:
-            doc.text = text
-            doc.overlay_active = True
+        doc.text = doc.disk_text if text == doc.disk_text else text
         doc.open_uris[uri] = (doc.text, doc.version)
-        if old_signature != self.document_source_signature(doc):
-            self.clear_document_cache(doc)
-        self.publish_diagnostics(doc, refresh_link=False)
-        if old_signature != self.document_source_signature(doc):
-            if doc.path.lower().endswith(".inc"):
-                self.refresh_directory(
-                    os.path.dirname(doc.path) or ".",
-                    skip_uri=doc.uri,
-                    clear_base=True,
-                    refresh_link=False,
-                )
-            elif doc.path.lower().endswith(".ss"):
-                self.refresh_directory(
-                    os.path.dirname(doc.path) or ".",
-                    skip_uri=doc.uri,
-                    refresh_link=False,
-                )
+        self.refresh_document(doc, old_signature)
 
     def handle_did_save(self, params: dict[str, Any]) -> None:
         uri = _text_document_uri_from_params(params)
@@ -5407,23 +5426,9 @@ class SSLanguageServer:
                 return
             doc.text = _normalize_source_text(raw_text)
         doc.disk_text = _read_text(doc.path)
-        doc.overlay_active = doc.text != doc.disk_text
         doc.file_state = _file_state(doc.path)
         doc.open_uris[uri] = (doc.text, doc.version)
-        if old_signature != self.document_source_signature(doc):
-            self.clear_document_cache(doc)
-        self.publish_diagnostics(doc)
-        if old_signature != self.document_source_signature(doc):
-            if doc.path.lower().endswith(".inc"):
-                self.refresh_directory(
-                    os.path.dirname(doc.path) or ".",
-                    skip_uri=doc.uri,
-                    clear_base=True,
-                )
-            elif doc.path.lower().endswith(".ss"):
-                self.refresh_directory(
-                    os.path.dirname(doc.path) or ".", skip_uri=doc.uri
-                )
+        self.refresh_document(doc, old_signature)
 
     def handle_did_close(self, params: dict[str, Any]) -> None:
         uri = _text_document_uri_from_params(params)
@@ -5445,35 +5450,22 @@ class SSLanguageServer:
                 }
             )
         old_signature = self.document_source_signature(doc)
+        had_overlay = doc.overlay_active
         del self.open_document_locations[uri]
         del doc.open_uris[uri]
-        doc.opened = bool(doc.open_uris)
         if doc.opened:
             doc.uri, (doc.text, doc.version) = next(reversed(doc.open_uris.items()))
             doc.path, _ = self.open_document_locations[doc.uri]
-            doc.overlay_active = doc.text != doc.disk_text
         else:
             doc.version = None
             if key.startswith("file:"):
                 doc.uri = Path(doc.path).as_uri()
-            if doc.overlay_active or doc.file_state != _file_state(doc.path):
-                old_signature = self.sync_document_from_disk(doc)
-        if old_signature != self.document_source_signature(doc):
-            self.clear_document_cache(doc)
-        if doc.opened:
-            self.publish_diagnostics(doc)
-        if old_signature != self.document_source_signature(doc):
-            if doc.path.lower().endswith(".inc"):
-                self.refresh_directory(
-                    os.path.dirname(doc.path) or ".",
-                    skip_uri=doc.uri if doc.opened else None,
-                    clear_base=True,
-                )
-            elif doc.path.lower().endswith(".ss"):
-                self.refresh_directory(
-                    os.path.dirname(doc.path) or ".",
-                    skip_uri=doc.uri if doc.opened else None,
-                )
+            state = _file_state(doc.path)
+            if had_overlay or doc.file_state != state:
+                doc.file_state = state
+                doc.disk_text = _read_text(doc.path) if state is not None else ""
+                doc.text = doc.disk_text
+        self.refresh_document(doc, old_signature)
 
     def load_document_request(
         self,
@@ -6101,14 +6093,8 @@ class SSLanguageServer:
                     break
         self.raise_if_request_cancelled()
         if any(
-            message.get("method")
-            in (
-                "textDocument/didChange",
-                "textDocument/didOpen",
-                "textDocument/didClose",
-                "textDocument/didSave",
-                "workspace/didChangeWatchedFiles",
-            )
+            isinstance(message.get("method"), str)
+            and message["method"] in self._sync_notifications
             for message in self.deferred_messages
         ):
             error = "Workspace changes are pending; retry rename after synchronization."
@@ -6127,11 +6113,14 @@ class SSLanguageServer:
     ) -> str | None:
         from .BS import copy_ia_data
         from .CA import CharacterAnalizer
+        from .LA import la_analize
 
         project = self.project_for_directory(directory).project
-        paths = _sorted_dir_paths(
-            directory, self.overlays_for_dir(directory), ".inc"
-        ) + self.scene_paths(directory)
+        scenes = self.scene_paths(directory)
+        paths = (
+            _sorted_dir_paths(directory, self.overlays_for_dir(directory), ".inc")
+            + scenes
+        )
         if (
             project.build_error
             or any(entry.file_has_diagnostics.values())
@@ -6164,50 +6153,6 @@ class SSLanguageServer:
         signatures = {path: self.path_source_signature(path) for path in paths}
         if any(signatures[path] != entry.file_signatures[path] for path in paths):
             return "Workspace files changed while preparing rename."
-        guards = list(project.inc_iad2_by_path.items())
-        for path in self.scene_paths(directory):
-            self.raise_if_request_cancelled()
-            data = {}
-            analyzer = CharacterAnalizer(sidecar=True)
-            if not _silent_stdout_call(
-                analyzer.analize_file,
-                _analysis_source_text(originals[path]),
-                copy_ia_data(project.iad),
-                data,
-                expand=False,
-            ):
-                return "A source file could not be analyzed before rename."
-            guards.append((path, data["inc_iad2"]))
-        bound_positions = {_occurrence_position(item) for item in before}
-        names = {ascii_lower(occurrence.name), ascii_lower(new_name)}
-        for path, data in guards:
-            if names.intersection(data.get("condition_names", [])):
-                return "This name participates in conditional compilation; rename cannot safely preserve its branches."
-            for rep in data.get("replacement_bodies", []):
-                self.raise_if_request_cancelled()
-                uses = CharacterAnalizer(sidecar=True).replacement_body_uses(
-                    rep, names, occurrence.kind == "macro"
-                )
-                if uses is None:
-                    return "A replacement body cannot be analyzed safely for rename."
-                for use in uses:
-                    token = _source_token_from_replace_use(use)
-                    if token is None or token.source_id < 0:
-                        return (
-                            "A replacement body has an unmapped reference to this name."
-                        )
-                    position = (
-                        _path_identity(
-                            path
-                            if token.source_id == 0
-                            else project.source_files.get(token.source_id, ("", ""))[0]
-                        ),
-                        token.line,
-                        token.start_char,
-                        token.end_char,
-                    )
-                    if position not in bound_positions:
-                        return "An unused replacement body or default value has an unresolved reference to this name."
         paths_by_identity: dict[str, str] = {}
         for index, path in enumerate(paths):
             if index % 256 == 0:
@@ -6252,34 +6197,108 @@ class SSLanguageServer:
         )
         if project_after.build_error:
             return "The replacement name is rejected by the compiler."
-        if inc_changed:
-            for kind, old_declarations, new_declarations in (
-                (
-                    "property",
-                    project.iad["property_list"],
-                    project_after.iad["property_list"],
-                ),
+
+        def declarations_match(previous, current, scene=None):
+            for kind, old_items, new_items in (
+                ("property", previous["property_list"], current["property_list"]),
                 (
                     "command",
-                    project.iad["commands"].values(),
-                    project_after.iad["commands"].values(),
+                    previous["commands"].values(),
+                    current["commands"].values(),
                 ),
             ):
-                expected_declarations = [
-                    {
-                        **item,
-                        "name": ascii_lower(new_name)
-                        if _binding_symbol_id(occurrence.path, kind, item["name"])
-                        == occurrence.symbol_id
-                        else item["name"],
-                    }
-                    for item in old_declarations
-                ]
-                if expected_declarations != list(new_declarations):
-                    return "The replacement name changes compiled declarations."
+                if len(old_items) != len(new_items):
+                    return False
+                if scene is not None:
+                    kind = "local_" + kind
+                for old, new in zip(old_items, new_items, strict=True):
+                    symbol = _binding_symbol_id(
+                        scene or occurrence.path, kind, old["name"]
+                    )
+                    if symbol == occurrence.symbol_id:
+                        old = {**old, "name": ascii_lower(new_name)}
+                    if old != new:
+                        return False
+            return True
+
+        if inc_changed and not declarations_match(project.iad, project_after.iad):
+            return "The replacement name changes compiled declarations."
+        macros_changed = (
+            inc_changed and project.iad["macro_defs"] != project_after.iad["macro_defs"]
+        )
+        guards = list(project.inc_iad2_by_path.items())
+        for path in scenes:
+            self.raise_if_request_cancelled()
+            expand = macros_changed or path in edits
+            data = {}
+            previous = copy_ia_data(project.iad)
+            if not _silent_stdout_call(
+                CharacterAnalizer(sidecar=True).analize_file,
+                _analysis_source_text(originals[path]),
+                previous,
+                data,
+                expand=expand,
+            ):
+                return "A source file could not be analyzed before rename."
+            guards.append((path, data["inc_iad2"]))
+            if not expand:
+                continue
+            current = copy_ia_data(project_after.iad)
+            renamed = {}
+            if not _silent_stdout_call(
+                CharacterAnalizer().analize_file,
+                _analysis_source_text(texts[path]),
+                current,
+                renamed,
+            ):
+                return "The replacement name causes a compiler error."
+            if not declarations_match(previous, current, path):
+                return "The replacement name changes compiled declarations."
+            if data["scn_text"] != renamed["scn_text"]:
+                original_tokens, error = la_analize({"scn_text": data["scn_text"]})
+                if error:
+                    return "A source file could not be analyzed before rename."
+                renamed_tokens, error = la_analize(renamed)
+                if error:
+                    return "The replacement name causes a compiler error."
+                if (
+                    original_tokens["atom_list"] != renamed_tokens["atom_list"]
+                    or original_tokens["str_list"] != renamed_tokens["str_list"]
+                ):
+                    return "The replacement name changes literals or syntax after macro expansion."
+        bound_positions = {_occurrence_position(item) for item in before}
+        names = {ascii_lower(occurrence.name), ascii_lower(new_name)}
+        for path, data in guards:
+            if names.intersection(data.get("condition_names", [])):
+                return "This name participates in conditional compilation; rename cannot safely preserve its branches."
+            for rep in data.get("replacement_bodies", []):
+                self.raise_if_request_cancelled()
+                uses = CharacterAnalizer(sidecar=True).replacement_body_uses(
+                    rep, names, occurrence.kind == "macro"
+                )
+                if uses is None:
+                    return "A replacement body cannot be analyzed safely for rename."
+                for use in uses:
+                    token = _source_token_from_replace_use(use)
+                    if token is None or token.source_id < 0:
+                        return (
+                            "A replacement body has an unmapped reference to this name."
+                        )
+                    position = (
+                        _path_identity(
+                            path
+                            if token.source_id == 0
+                            else project.source_files.get(token.source_id, ("", ""))[0]
+                        ),
+                        token.line,
+                        token.start_char,
+                        token.end_char,
+                    )
+                    if position not in bound_positions:
+                        return "An unused replacement body or default value has an unresolved reference to this name."
         project_entry = ProjectCacheEntry(entry.project_signature, project_after)
         native_project = _build_native_lsp_project(project_after)
-        scan_paths = paths if inc_changed else list(edits)
+        scan_paths = paths if inc_changed else scenes
         docs = [
             (path, DocumentState(path_to_uri(path), path, texts[path]))
             for path in scan_paths
@@ -6287,9 +6306,11 @@ class SSLanguageServer:
         self.report_work_done_progress(
             "Checking renamed source with the compiler...", 80
         )
-        results = self.scan_documents(project_entry, native_project, docs, None)
+        results = self.scan_documents(
+            project_entry, native_project, docs, None, run_bs=True
+        )
         if any(result[0] for result in results.values()):
-            return "The replacement name causes a compiler error."
+            return "Rename requires the entire workspace to compile with the new name."
         self.raise_if_request_cancelled()
         groups = entry.file_occurrences.copy()
         groups.update({path: result[2] for path, result in results.items()})
@@ -6554,7 +6575,7 @@ class SSLanguageServer:
                 self.shutdown_requested = True
                 self.respond(msg_id, result=None)
             return
-        notification = self._document_notifications.get(method)
+        notification = self._sync_notifications.get(method)
         request = self._request_handlers.get(method)
         if notification is not None or method in (
             "initialized",
@@ -6566,6 +6587,26 @@ class SSLanguageServer:
                 )
                 return
             if method == "initialized":
+                workspace = _dict_member(self.client_capabilities, "workspace")
+                watched = _dict_member(workspace, "didChangeWatchedFiles")
+                if watched.get("dynamicRegistration") is True:
+                    watchers = [
+                        {"globPattern": "**/*.[sS][sS]"},
+                        {"globPattern": "**/*.[iI][nN][cC]"},
+                    ]
+                    registration = {
+                        "id": "siglus-sources",
+                        "method": "workspace/didChangeWatchedFiles",
+                        "registerOptions": {"watchers": watchers},
+                    }
+                    self.write_message(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": "siglus-watch",
+                            "method": "client/registerCapability",
+                            "params": {"registrations": [registration]},
+                        }
+                    )
                 return
             if method == "window/workDoneProgress/cancel":
                 params = raw_params if isinstance(raw_params, dict) else {}

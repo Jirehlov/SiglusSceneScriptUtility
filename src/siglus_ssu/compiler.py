@@ -666,11 +666,11 @@ def _load_project_sources(
 ):
     paths = {}
     if gameexe_ini:
-        paths[gameexe_ini] = None
+        paths[gameexe_ini] = "ini"
     paths.update((name, "inc") for name in inc)
     paths.update((os.path.basename(path), "ss") for path in ss)
     texts = {}
-    digests = {"inc": {}, "ss": {}}
+    digests = {"ini": {}, "inc": {}, "ss": {}}
     source_bytes = {}
     names = list(dict.fromkeys([*paths, *original_files]))
     input_paths = validate_input_paths(os.path.join(base_dir, name) for name in names)
@@ -724,9 +724,8 @@ def _load_project_sources(
         source_bytes[name] = data
         if text is not None:
             texts[name] = text
-            kind = paths[name]
-            if collect_digests and kind is not None:
-                digests[kind][ascii_lower(name)] = content_digest(data)
+            if collect_digests:
+                digests[paths[name]][ascii_lower(name)] = content_digest(data)
     return texts, digests, source_bytes
 
 
@@ -932,8 +931,6 @@ def _native_compile_config(
     force_serial_compile,
     initial_seed,
 ):
-    if not args.tmp_dir and not args.debug:
-        tmp_dir = ""
     source_texts = ctx.get("source_texts") or {}
     if cached_scenes:
         source_texts = {
@@ -1272,7 +1269,10 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
             sys.stderr.write(f"{prog}: error: test_dir not found: {a.test_dir}\n")
             return 1
     files, ini, inc, ss = _scan_dir(inp)
-    if not (a.gei or a.dat_repack):
+    if a.gei:
+        inc = []
+        ss = []
+    elif not a.dat_repack:
         if not ss:
             sys.stderr.write(
                 f"{prog}: error: input_dir must contain at least one .ss file\n"
@@ -1332,7 +1332,6 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
     if not gei_ini:
         gei_ini = auxiliary_names["Gameexe.ini"]
     tmp = os.path.realpath(a.tmp_dir) if a.tmp_dir else ""
-    tmp_auto = not (a.check or a.gei or a.tmp_dir)
     embed_sources = not (a.check or a.gei or a.no_angou or a.no_lzss or a.no_os)
     original_names = (
         [
@@ -1351,8 +1350,8 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
         source_texts, source_digests, source_bytes = _load_project_sources(
             inp,
             gei_ini,
-            [] if a.gei else inc,
-            [] if a.dat_repack or a.gei else ss,
+            inc,
+            [] if a.dat_repack else ss,
             charset,
             original_files,
             allow_invalid=a.allow_invalid,
@@ -1402,7 +1401,7 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
                     directory_lock(os.path.join(tmp, "_compile.lockdir"))
                 )
                 _check_compile_cache(tmp, ss, input_paths, output_paths)
-            elif tmp_auto and a.debug:
+            elif a.debug and output_names:
                 from tempfile import mkdtemp
 
                 tmp = mkdtemp(prefix=time.strftime("tmp_%Y%m%d_%H%M%S_"), dir=out)
@@ -1421,7 +1420,7 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
 
             cache_workers = get_max_workers(a.max_workers)
             force_serial_compile = cache_workers == 1
-        if tmp and (a.tmp_dir or a.debug):
+        if tmp:
             compile_list, pending_digests = _compile_cache_state(
                 tmp_dir=tmp,
                 enc=enc,
@@ -1469,7 +1468,7 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
     source_fingerprints = []
     cached_sources = {}
     if a.tmp_dir and original_sources:
-        digests = source_digests["inc"] | source_digests["ss"]
+        digests = source_digests["ini"] | source_digests["inc"] | source_digests["ss"]
         source_fingerprints = [
             (name, digests.get(ascii_lower(name)) or content_digest(raw))
             for name, raw in original_sources
@@ -1556,8 +1555,9 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
         "source_stats": empty_source_stat_counts(),
     }
     stage = "GEI"
+    tmp_auto = not (a.check or a.gei or tmp)
     try:
-        if tmp_auto and not tmp:
+        if tmp_auto:
             from tempfile import mkdtemp
 
             tmp = mkdtemp(prefix=time.strftime("tmp_%Y%m%d_%H%M%S_"), dir=out)
@@ -1650,11 +1650,9 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
                     raise RuntimeError(errors[0][1])
             else:
                 link_pack(ctx)
-                if pending_digests is not None:
-                    stage = "compile cache"
-                    _write_digest_cache(
-                        tmp, pending_digests, compile_list, cache_workers, ctx
-                    )
+        if pending_digests is not None:
+            stage = "compile cache"
+            _write_digest_cache(tmp, pending_digests, compile_list, cache_workers, ctx)
         if outputs is not None:
             stage = "publish"
             final_output = (
@@ -1675,7 +1673,7 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
         ok = False
     finally:
         _print_summary(ctx, ok=ok)
-        if ok and (not a.debug) and tmp and tmp_auto:
+        if ok and tmp_auto:
             from shutil import rmtree
 
             rmtree(tmp, ignore_errors=True)

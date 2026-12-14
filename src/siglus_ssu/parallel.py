@@ -193,7 +193,7 @@ def parallel_process_map(process_fn, items, *, initializer, initargs):
     return results
 
 
-_COMPILE_WORKER_STATE: tuple[str, dict, bool, bool, bool] | None = None
+_COMPILE_WORKER_STATE: tuple[str, dict, bool, bool, bool, bool] | None = None
 
 
 def _init_compile_worker(

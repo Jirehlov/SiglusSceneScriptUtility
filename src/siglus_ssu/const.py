@@ -29318,4 +29318,4 @@ UNICODE_NON_ASCII_CASE_MAPPED = frozenset(
 with open(__file__, "rb") as _source_file:
     CONST_SHA512 = file_digest(_source_file, "sha512").hexdigest()
 
-set_profile(_runtime._INITIAL_CONST_PROFILE)
+set_profile()

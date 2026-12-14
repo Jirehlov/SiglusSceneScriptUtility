@@ -260,7 +260,7 @@ siglus-ssu -c --test-shuffle [seed0] [--set-shuffle SEED] [--csv <seed_csv>] [--
 | `<input_dir>` | 非 `--gei` / `--dat-repack` 模式下至少需包含 1 个带场景名的 `.ss`，可选放置 `.inc`、`Gameexe.ini`、`暗号.dat`（优先查找 `.siglus-ssu-keys/暗号.dat`）与 `key.txt`。 |
 | `<output_pck\|output_dir>` | 若为已存在目录或路径以 `/`、`\` 结尾，则在其中生成 `Scene.pck`；其他路径按精确输出文件名写出。输出路径不能为空且不可指向输入文件。 |
 | `--check` | 检查所选 `.ss` / `.inc` 源码、全局 `#command` 链接（要求每个已声明的全局命令在目录内**恰有 1 处实现**）以及存在时的 `Gameexe.ini`；仅在内存中生成场景字节码，不写出任何文件或缓存。仅接收 `<input_dir>`；不可与 `--tmp`、`--debug`、`--dat-repack`、`--gei`、`--test-shuffle`、`--csv` 同用。 |
-| `--debug` | 编译完成后保留临时目录（`tmp_YYYYMMDD_HHMMSS_*`），包含 `inc/*.txt`、`ca/*.txt`、`bs/*.dat`、`bs/*.lzss`、`EXE_ANGOU.h`（写入加密 `Gameexe.dat` 时生成）及 `_source_hashes.json`。不可与 `--tmp` 同用。 |
+| `--debug` | 保留临时目录 `tmp_YYYYMMDD_HHMMSS_*`，其中包含 `_source_hashes.json`，写入加密的 `Gameexe.dat` 时还会生成 `EXE_ANGOU.h`。编译场景时也保留 `inc/*.txt`、`ca/*.txt`、`bs/*.dat` 和 `bs/*.lzss`。使用 `--gei` 时只记录所选 INI 的哈希值，未找到 INI 时不创建调试目录。不可与 `--tmp` 同用。 |
 | `--charset ENC` | 强制所有文本输入使用指定编码（Python 文本编码 ASCII 名）；`shift-jis` 等别名统一映射为 Windows CP932。未指定时逐文件自动识别 UTF-8（含 BOM 与 CJK 启发式）、CP932 及带 BOM 的 UTF-16 / UTF-32；BOM、换行与 DOS EOF 规范化见 [7.1 节](#71-源文件编码与预处理流程)。 |
 | `--allow-invalid` | 使用所选或 BOM 检测出的编码解码时将非法字节替换为 `U+FFFD`。在未指定 `--charset` 且无 UTF-16/32 BOM 的自动模式下，**仅当严格 UTF-8 与 CP932 均解码失败时**才回退为带替换的 UTF-8。 |
 | `--no-os` | 不嵌入原始源码（OS）段，不改变场景加密与压缩设置。 |
@@ -461,9 +461,9 @@ siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 #### 支持的 LSP 能力
 
 - **位置编码协商**：`utf-8`、`utf-16`、`utf-32`。
-- **文档与工作区同步**：全量文档同步（`didOpen`/`didChange`/`didSave`/`didClose`，含未保存缓冲区与同目录 `.inc`），以及 `workspace/didChangeWatchedFiles`。
+- **文档与工作区同步**：全量文档同步（`didOpen`/`didChange`/`didSave`/`didClose`，含未保存缓冲区与同目录 `.inc`），以及 `workspace/didChangeWatchedFiles`。客户端支持动态注册时，服务器会请求客户端监视 `.ss` 和 `.inc` 文件。外部变更不会覆盖编辑器中已打开的缓冲区。
 - **推送与拉取诊断**：`textDocument/publishDiagnostics` 与 `textDocument/diagnostic`；基于当前文档所在目录的 `.ss` 与 `.inc` 检查链接状态，在打开/保存/关闭未保存文件或编辑时自动刷新或复用缓存。
-- **自动补全（`.`、`#`、`@`）**、**悬停提示（Hover）**、**跳转定义**、**查找引用**、**`prepareRename` / `rename`**、**文档符号**。
+- **自动补全（`.`、`#`、`@`）**、**悬停提示（Hover）**、**跳转定义**、**查找引用**、**`prepareRename` / `rename`**、**文档符号**。查找引用和重命名涵盖 `#inc_start` 与 `#inc_end` 之间的场景局部 `#property` 和 `#command` 声明。重命名要求同目录的 `.ss` 与 `.inc` 文件（含未保存的缓冲区）全部通过编译和链接检查。如果改名会改变宏展开后的字面量、语法或其他符号的绑定，服务器会拒绝改名。
 - **全量语义高亮（Semantic Tokens）**：支持 `keyword`、`function`、`variable`、`parameter`、`macro`、`type`、`string`、`dialogue`、`element`、`speakerName` 与修饰符 `declaration`、`unused`。
 - **进度与取消**：`workDoneProgress` 与 `$/cancelRequest`。
 
@@ -502,7 +502,7 @@ siglus-ssu -d --c [--type N] [--set-shuffle SEED] --test-shuffle [skip0] <expect
 | 参数 / 选项 | 说明 |
 | :--- | :--- |
 | `--x` | 递归扫描导出 `.dbs` 至 CSV 并保留子目录结构，遇到已存在的 `.csv` 文件自动跳过以免覆盖。 |
-| `--a` | 分析单个 `.dbs` 或比对两个 `.dbs`（按解码字符串值比较，最多检查 `2,000,000` 个单元格、打印前 `20` 处差异并提示上限）。 |
+| `--a` | 分析单个 `.dbs` 或比对两个文件。比对时分别统计每个行调用号以及每组列调用号与数据类型的出现次数，保留重复项。行列头及其顺序一致时，按解码后的字符串值比对单元格，最多检查 `2,000,000` 个，打印前 `20` 处差异并提示上限。 |
 | `--c` | 将 CSV 编译为 `.dbs`；目录模式递归扫描并保留子目录。已存在的输出目录即使名字以 `.dbs` 结尾也按目录接收输出；编译单 CSV 时传入 `.dbs` 结尾路径即可精确指定输出文件名。批量编译会提前拒绝 `name.csv` 与 `name.dbs.csv`（含大小写折叠后同名）的输出路径冲突。 |
 | `--type N` | 设置输出数据库字符串编码类型（`0`–`2147483647`）：`0` 为 CP932，其余非零值（普通创建默认 `1`）为 UTF-16LE。使用 `--test-shuffle` 且未传 `--type` 时默认继承参考 `.dbs` 的类型。 |
 | `--set-shuffle SEED` | 设置用于尾部填充随机字节的 MSVCRand 种子（十进制或十六进制，默认 `1`）。 |
@@ -510,11 +510,12 @@ siglus-ssu -d --c [--type N] [--set-shuffle SEED] --test-shuffle [skip0] <expect
 
 #### CSV 格式规范
 
-导出与编译均采用 **UTF-8 with BOM + CRLF**（兼容 Excel 直接打开）。须保留前两行表头与第一列标识：
+导出采用 **UTF-8 with BOM + CRLF**，便于 Excel 直接打开。编译接受带或不带 BOM 的 UTF-8 文件。请保留两行表头与第一列标识。
 
-- 第 1 行以 `#DATANO` 开头，其后各列为列调用号（call number）；
-- 第 2 行以 `#DATATYPE` 开头，其后各列为数据类型（常用 `S` 表示字符串，`V` 表示 32 位整型值）；
-- 数据行首列为行调用号，其后按表头顺序填写单元格。所有行、列调用号均须在**有符号 32 位整数**范围内。
+- `#DATANO` 表头列出各列的调用号（call number）。
+- `#DATATYPE` 表头指定各列的数据类型，`S` 表示字符串，`V` 表示 32 位整型值。
+- 编译器跳过前导空白后，读取字段开头可带正负号的十进制整数作为调用号。没有数字前缀的行或列会被跳过，可用作注释。数据行从 `#DATATYPE` 之后开始。
+- 数据行首列为行调用号，其后按表头顺序填写单元格。所有行、列调用号均须在**有符号 32 位整数**范围内。编译时，表内偏移量与填充前的总字节数也须在此范围内。
 - 使用标准 CSV 引号转义：字段内双引号双写为 `""`，反斜杠保持字面量不转义，真实换行符与制表符直接写入带引号字段内。格式错误、列数多出、编码无法表示的字符或包含 `U+0000` 的字符串均会使编译失败，并报告记录起始行号与列位置。
 
 #### 示例
@@ -595,7 +596,7 @@ siglus-ssu -m --apply <path_to_dat|path_to_dir> [--angou VALUE]
 - **导出（不带 `--apply`）**：在 `.dat` 同目录写入 `<scene>.dat.csv`（UTF-8-BOM；**若已存在 `.dat.csv` 则完整保留不覆盖**）。
   - 若反汇编不完整或已读标记与场景元数据不一致，工具会读取 `.dat` 同目录的 `.inc` 文件重试。若仍无法正确解析，则跳过该场景的 CSV，处理完其余文件后返回 `1`。
   - 列定义：`index`（从 0 开始的字符串表索引，数字解析使用项目固定 Unicode 范围）、`kind`（`1`=对话、`2`=说话人名、`3`=其他文本）、`original`、`replacement`（初始等于 `original`）。空字符串跳过导出。
-  - 转义规则：使用 `\\`、`\n`、`\r`、`\t` 表示反斜杠、换行、回车与制表符；孤立 UTF-16 代理码位以 `\uD800`–`\uDFFF` 形式转义以便文本与表格编辑器安全编辑。
+  - 转义规则：使用 `\\`、`\n`、`\r`、`\t` 表示反斜杠、换行、回车与制表符；孤立 UTF-16 代理码位以 `\uD800`–`\uDFFF` 形式转义以便文本与表格编辑器安全编辑。回写时，紧邻的高、低代理码位转义会合并为一个 Unicode 字符。
 - **回写（`--apply`）**：保留原 `.dat` 的压缩（LZSS）与加密（简单 XOR / `exe_el`）状态原子更新文件（更新前请务必备份）。CSV 须包含 `index`、`original`、`replacement` 列；任意索引越界/重复或 `original` 与 `.dat` 当前字符串不一致（除非当前字符串已等于 `replacement`）均会保留该 `.dat` 原封不动并返回 `1`。
 
 #### 示例

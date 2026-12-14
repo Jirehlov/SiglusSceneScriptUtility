@@ -397,7 +397,7 @@ struct DecompilerState {
     label_lines: Vec<usize>,
     scene_inc_lines: Vec<SourceText>,
     suppressed: RefCell<HashSet<i64>>,
-    placed: RefCell<HashSet<i64>>,
+    placed: RefCell<HashSet<SceneLabel>>,
     for_headers: RefCell<HashSet<i64>>,
 }
 struct ReadCommand {
@@ -5782,17 +5782,14 @@ impl DecompileScene {
         if labels.is_empty() {
             return Ok(Vec::new());
         }
-        let placed = instance
-            .placed
-            .borrow()
-            .contains(&self.events[index].offset);
+        let placed = instance.placed.borrow();
         Ok(labels
             .iter()
             .copied()
             .filter(|label| {
-                !label.z
-                    || (!placed
-                        && usize::try_from(label.id)
+                !placed.contains(label)
+                    && (!label.z
+                        || usize::try_from(label.id)
                             .ok()
                             .and_then(|index| self.z_labels.get(index))
                             .is_some_and(|offset| *offset != 0))
@@ -6697,7 +6694,13 @@ fn native_line_postprocess(
                 return Ok(lines);
             }
             let scene = &instance.scene;
-            let mut definitions = std::collections::HashSet::new();
+            let mut definitions: HashSet<_> = instance
+                .placed
+                .borrow()
+                .iter()
+                .filter(|label| !label.z)
+                .map(|label| label.token())
+                .collect();
             for line in &lines {
                 if let Some(label) = label_definition(&line.text).filter(|label| !label.label.z) {
                     definitions.insert(definition_token(&line.text, label));
@@ -8606,10 +8609,28 @@ impl<'a> SourceParser<'a> {
         }
     }
 
+    fn trailing_label(&self, start: usize, end: usize, jump: usize) -> Option<SourceLine> {
+        if end <= start || self.scene.events[end - 1].op != Opcode::Nl {
+            return None;
+        }
+        let limit = self.scene.events[jump].jump_label()?;
+        let mut placed = self.instance.placed.borrow_mut();
+        let label = self.scene.labels[end]
+            .iter()
+            .find(|label| !label.z && label.id < limit && !placed.contains(*label))?;
+        placed.insert(*label);
+        Some(SourceLine::new(
+            label.token(),
+            self.scene.events[end - 1].line,
+        ))
+    }
+
     fn with_event(&self, index: usize, lines: Vec<SourceLine>) -> Result<Vec<SourceLine>, Failure> {
         let event = &self.scene.events[index];
         let labels = &self.scene.labels[index];
-        if !labels.iter().any(|label| label.z) {
+        if labels.is_empty()
+            || (self.instance.placed.borrow().is_empty() && !labels.iter().any(|label| label.z))
+        {
             return Ok(attach_source_labels(labels, lines, event.line));
         }
         let mut labels = self.scene.active_labels(self.instance, index)?;
@@ -8974,9 +8995,12 @@ impl<'a> SourceParser<'a> {
         let ForLoop { jump, guard } = *candidate;
         let events = &self.scene.events;
         let loop_offset = events[jump + 1].offset;
-        let condition = events[jump]
-            .target(&self.scene.label_offsets)
+        let condition_index = self
+            .scene
+            .labels
+            .target_index(&events[jump])
             .ok_or_else(|| Failure("for condition missing".into()))?;
+        let condition = events[condition_index].offset;
         let exit = events[guard]
             .target(&self.scene.label_offsets)
             .ok_or_else(|| Failure("loop end missing".into()))?;
@@ -8995,12 +9019,14 @@ impl<'a> SourceParser<'a> {
             .borrow_mut()
             .insert(events[start].offset);
         let first = self.scene.skip_selection(start + 1, end);
-        let init = self
+        let mut init = self
             .block(executor.clone(), first, events[jump].offset, loop_context)
             .await?;
-        let update = self
+        let mut update = self
             .block(executor.clone(), jump + 1, condition, loop_context)
             .await?;
+        init.extend(self.trailing_label(first, jump, jump));
+        update.extend(self.trailing_label(jump + 1, condition_index, jump));
         let mut target = events[start].line;
         let mut header = vec![];
         let mut head = Vec::new();
@@ -9016,6 +9042,9 @@ impl<'a> SourceParser<'a> {
                 let mut text = trim_source(&line.text);
                 if let Some(label) = label_definition(&text)
                     && !label.label.z
+                    && events[jump]
+                        .jump_label()
+                        .is_some_and(|id| label.label.id >= id)
                     && self
                         .scene
                         .label_offsets
@@ -9672,7 +9701,13 @@ impl<'a> SourceParser<'a> {
                     self.scene.events[end_index - 1].line,
                 ));
                 clause.inline = None;
-                self.instance.placed.borrow_mut().insert(end_target);
+                self.instance.placed.borrow_mut().extend(z);
+            } else if let Some(tail) = clauses[0].tail
+                && let Some(label) = self.trailing_label(current, end_index, tail)
+            {
+                let clause = clauses.last_mut().unwrap();
+                clause.body.push(label);
+                clause.inline = None;
             }
         }
         let mut line_values = clauses.iter().filter_map(|clause| clause.line);

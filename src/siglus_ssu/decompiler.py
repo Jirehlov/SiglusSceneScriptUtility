@@ -880,7 +880,7 @@ class _Decompiler:
                 )
         self.scene_inc_lines = self._build_scene_inc_lines()
         self.suppressed_label_offsets = set()
-        self.placed_z_label_offsets = set()
+        self.placed_labels = set()
         self.for_header_offsets = set()
 
     def _prepare_command_analysis(self):
@@ -1267,13 +1267,24 @@ class _Decompiler:
     def _event_labels(self, ev):
         out = []
         for label in ev["labels"]:
-            if label.startswith("Z"):
-                if ev["ofs"] in self.placed_z_label_offsets:
-                    continue
-                if self.z_label_list[int(label[1:])] == 0:
-                    continue
+            if label in self.placed_labels:
+                continue
+            if label.startswith("Z") and self.z_label_list[int(label[1:])] == 0:
+                continue
             out.append(label)
         return out
+
+    def _trailing_label(self, start, end, jump):
+        if end <= start or self.event_ops[end - 1] != "CD_NL":
+            return None
+        limit = self.events[jump]["label_id"]
+        for label in self._event_labels(self.events[end]):
+            if label.startswith("L") and int(label[1:]) < limit:
+                self.placed_labels.add(label)
+                return _line_item(
+                    _label_token(int(label[1:])), self.event_lines[end - 1]
+                )
+        return None
 
     def _goto_target_token(self, target, label_id):
         idx = self.offset_to_index[target]
@@ -2688,7 +2699,12 @@ class _Decompiler:
                     self._with_labels(z_labels, [], self.event_lines[end_idx - 1])
                 )
                 clauses[-1]["inline"] = None
-                self.placed_z_label_offsets.add(end_target)
+                self.placed_labels.update(z_labels)
+            elif label := self._trailing_label(
+                cur_idx, end_idx, clauses[0]["tail_idx"]
+            ):
+                clauses[-1]["body"].append(label)
+                clauses[-1]["inline"] = None
         out = []
         inline_clause_lines = {
             int(clause.get("source_line"))
@@ -2805,6 +2821,12 @@ class _Decompiler:
         first = self._skip_sel_start(start_idx + 1, end_ofs)
         init = yield (self._parse_block, first, self.event_offsets[jump], loop_ctx)
         update = yield (self._parse_block, jump + 1, cond_ofs, loop_ctx)
+        if label := self._trailing_label(first, jump, jump):
+            init.append(label)
+        if label := self._trailing_label(
+            jump + 1, self.offset_to_index[cond_ofs], jump
+        ):
+            update.append(label)
         target = self.event_lines[start_idx]
         header = []
         head = ""
@@ -2818,6 +2840,7 @@ class _Decompiler:
                 if (
                     match
                     and match.group(2).startswith("#l")
+                    and int(match.group(2)[2:]) >= self.events[jump]["label_id"]
                     and self._label_offset(match.group(2))
                     in self.suppressed_label_offsets
                 ):

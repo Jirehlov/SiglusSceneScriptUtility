@@ -260,7 +260,7 @@ siglus-ssu -c --test-shuffle [seed0] [--set-shuffle SEED] [--csv <seed_csv>] [--
 | `<input_dir>` | Outside `--gei` / `--dat-repack`, must contain at least one `.ss` file with a scene name; may optionally contain `.inc`, `Gameexe.ini`, `暗号.dat` (`.siglus-ssu-keys/暗号.dat` checked first), and `key.txt`. |
 | `<output_pck\|output_dir>` | If an existing directory or ending with `/` or `\`, writes `Scene.pck` inside it; otherwise writes the exact output file path. Output must not be empty or overwrite any input file. |
 | `--check` | Validates selected `.ss` / `.inc` sources, global `#command` linking (each declared global command must have **exactly 1 definition** across the directory), and `Gameexe.ini` if present; builds scene bytecode in memory without writing files or caches. Accepts `<input_dir>` only; incompatible with `--tmp`, `--debug`, `--dat-repack`, `--gei`, `--test-shuffle`, `--csv`. |
-| `--debug` | Keeps the temporary working directory (`tmp_YYYYMMDD_HHMMSS_*`) containing `inc/*.txt`, `ca/*.txt`, `bs/*.dat`, `bs/*.lzss`, `EXE_ANGOU.h` (when writing encrypted `Gameexe.dat`), and `_source_hashes.json`. Incompatible with `--tmp`. |
+| `--debug` | Keeps a `tmp_YYYYMMDD_HHMMSS_*` directory with `_source_hashes.json` and, for encrypted `Gameexe.dat`, `EXE_ANGOU.h`. Scene builds also keep `inc/*.txt`, `ca/*.txt`, `bs/*.dat`, and `bs/*.lzss`. With `--gei`, only the selected INI is hashed. A missing INI in this mode leaves no debug directory. Incompatible with `--tmp`. |
 | `--charset ENC` | Force a specific input text encoding (ASCII Python codec name); aliases like `shift-jis` map to Windows CP932. When omitted, detects UTF-8 (with BOM and CJK heuristics), CP932, or UTF-16/UTF-32 with BOM per file; BOM, newline, and DOS EOF normalization follow [Section 7.1](#71-source-files-encoding-and-preprocessing). |
 | `--allow-invalid` | Replace invalid bytes with `U+FFFD` using the selected or BOM-detected encoding. In auto mode without `--charset` or a UTF-16/32 BOM, falls back to UTF-8 replacement decoding **only after both strict UTF-8 and CP932 fail**. |
 | `--no-os` | Omit the embedded original-source (OS) section without altering scene encryption or compression. |
@@ -461,9 +461,9 @@ siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 #### Supported LSP Capabilities
 
 - **Position encoding negotiation**: `utf-8`, `utf-16`, `utf-32`.
-- **Document and workspace sync**: Full text sync (`didOpen`/`didChange`/`didSave`/`didClose`, including unsaved buffers and sibling `.inc` files) and `workspace/didChangeWatchedFiles`.
+- **Document and workspace sync**: Full text sync (`didOpen`/`didChange`/`didSave`/`didClose`, including unsaved buffers and sibling `.inc` files) and `workspace/didChangeWatchedFiles`. When the client supports dynamic registration, the server asks it to watch `.ss` and `.inc` files. External changes leave open editor buffers intact.
 - **Push and pull diagnostics**: `textDocument/publishDiagnostics` and `textDocument/diagnostic`, checking linking across sibling `.ss` and `.inc` files and refreshing or reusing cached workspace diagnostics on open/save/close and unsaved edits.
-- **Completion (`.`, `#`, `@`)**, **Hover**, **Go to Definition**, **Find References**, **`prepareRename` / `rename`**, and **Document Symbols**.
+- **Completion (`.`, `#`, `@`)**, **Hover**, **Go to Definition**, **Find References**, **`prepareRename` / `rename`**, and **Document Symbols**. References and rename include scene-local `#property` and `#command` declarations inside `#inc_start` / `#inc_end`. Rename requires all sibling `.ss` and `.inc` files, including unsaved buffers, to compile and link successfully. The server rejects edits that would change literals or syntax after macro expansion or alter other symbol bindings.
 - **Full Semantic Tokens**: Token types `keyword`, `function`, `variable`, `parameter`, `macro`, `type`, `string`, `dialogue`, `element`, `speakerName`; modifiers `declaration`, `unused`.
 - **Progress and cancellation**: `workDoneProgress` and `$/cancelRequest`.
 
@@ -502,7 +502,7 @@ siglus-ssu -d --c [--type N] [--set-shuffle SEED] --test-shuffle [skip0] <expect
 | Parameter / Option | Description |
 | :--- | :--- |
 | `--x` | Recursively export `.dbs` tables to CSV while preserving subdirectories; skips existing `.csv` files. |
-| `--a` | Inspect one `.dbs` or compare two `.dbs` files (compares decoded string values; scans up to `2,000,000` cells, prints the first `20` diffs, and notes when capped). |
+| `--a` | Inspect one `.dbs` or compare two files. A comparison counts each row call number and each pair of column call number and data type, including duplicates. If the headers match in order, it compares up to `2,000,000` cells using decoded string values, prints the first `20` differences and reports when it reaches a limit. |
 | `--c` | Compile CSV to `.dbs` (directories recurse and preserve hierarchy). Existing directories are treated as directories even if their name ends in `.dbs`; for single-CSV builds, pass a path ending in `.dbs` to name the exact output file. Batch builds reject `name.csv` vs. `name.dbs.csv` output collisions (including after case folding) upfront. |
 | `--type N` | Set output string encoding type (`0`–`2147483647`): `0` = CP932; non-zero (`1` default for normal create) = UTF-16LE. With `--test-shuffle` and omitted `--type`, defaults to the reference `.dbs` type. |
 | `--set-shuffle SEED` | Set MSVCRand seed (decimal or hex, default `1`) for trailing padding bytes. |
@@ -510,11 +510,12 @@ siglus-ssu -d --c [--type N] [--set-shuffle SEED] --test-shuffle [skip0] <expect
 
 #### CSV Format Specification
 
-Both export and compilation use **UTF-8 with BOM + CRLF** (Excel-friendly). Preserve the two header rows and column 1 IDs:
+Exports use **UTF-8 with BOM + CRLF** for Excel. Compilation accepts UTF-8 with or without a BOM. Keep both header rows and the IDs in the first column.
 
-- Row 1 begins with `#DATANO`, followed by column call numbers;
-- Row 2 begins with `#DATATYPE`, followed by column data types (`S` for string, `V` for 32-bit integer);
-- Data rows begin with the row call number, followed by values in header order. All row and column call numbers must fit in **signed 32-bit integers**.
+- The `#DATANO` header lists the column call numbers.
+- The `#DATATYPE` header specifies the column types (`S` for strings, `V` for 32-bit integers).
+- The compiler reads a leading signed decimal integer after optional whitespace as the call number. It skips rows or columns without a numeric prefix, so these can contain comments. Data rows start after `#DATATYPE`.
+- Data rows begin with the row call number, followed by values in header order. All row and column call numbers must fit in **signed 32-bit integers**. When compiling a table, its offsets and total size before padding must also fit in signed 32 bits.
 - Standard CSV quoting applies: double quotes escape as `""`, backslashes remain literal, and literal newlines/tabs go inside quoted cells. Malformed CSV, extra columns, unencodable characters, or strings containing `U+0000` fail compilation with record start line and column coordinates.
 
 #### Examples
@@ -595,7 +596,7 @@ siglus-ssu -m --apply <path_to_dat|path_to_dir> [--angou VALUE]
 - **Export (without `--apply`)**: Writes `<scene>.dat.csv` (UTF-8-BOM) next to each `.dat` (**preserves existing `.dat.csv` files without overwriting**).
   - If disassembly is incomplete or the read flags disagree with the scene metadata, the tool retries with the `.inc` files in the same directory as the `.dat`. If the scene still cannot be decoded consistently, the tool skips its CSV and returns `1` after processing the remaining files.
   - Columns: `index` (0-based string index, parsed using the project's fixed Unicode decimal ranges), `kind` (`1`=dialogue, `2`=speaker name, `3`=other text), `original`, `replacement` (initially copied from `original`). Empty strings are omitted.
-  - Escaping: `\\`, `\n`, `\r`, `\t`, plus `\uD800`–`\uDFFF` for lone UTF-16 surrogates so spreadsheet tools can edit safely.
+  - Escaping: `\\`, `\n`, `\r`, `\t`, plus `\uD800`–`\uDFFF` for lone UTF-16 surrogates so spreadsheet tools can edit safely. On import, an escaped high surrogate immediately followed by an escaped low surrogate represents one Unicode character.
 - **Apply (`--apply`)**: Atomically updates the `.dat` while preserving its LZSS compression and encryption (simple XOR / `exe_el`; back up files beforehand). CSV requires `index`, `original`, and `replacement` columns; out-of-range/duplicate indices or mismatches against current `.dat` `original` text (unless already equal to `replacement`) leave the `.dat` untouched and return `1`.
 
 #### Examples

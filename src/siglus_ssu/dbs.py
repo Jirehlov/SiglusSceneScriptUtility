@@ -2,6 +2,7 @@ import struct
 import sys
 import csv
 import re
+from collections import Counter
 from heapq import nsmallest
 from . import ascii_lower, const as C
 from .native_ops import (
@@ -103,8 +104,6 @@ def parse_dbs(m_type: int, data: bytes):
     col_cnt = int(col_cnt)
     if row_cnt < 0 or col_cnt < 0:
         raise ValueError("dbs negative row/col count")
-    if row_cnt > 500000 or col_cnt > 500000:
-        raise ValueError("dbs row/col count too large")
 
     def _try_scale(scale: int):
         data_size = int(raw_data_size)
@@ -167,6 +166,30 @@ def parse_dbs(m_type: int, data: bytes):
     }
 
 
+def _print_call_diffs(label, before, after):
+    if before == after:
+        return
+    print()
+    print(f"{label} call_no diffs:")
+    delta = Counter(after)
+    delta.subtract(before)
+    changes = nsmallest(
+        C.MAX_LIST_PREVIEW, (item for item, count in delta.items() if count)
+    )
+    if not changes:
+        print("  (same entries, different order)")
+        return
+    print("  occurrence changes (file2 - file1, preview):")
+    for item in changes:
+        if isinstance(item, tuple):
+            number, kind = item
+            print(
+                f"  call_no={number} data_type={chr(kind & 0xFF)!r}: {delta[item]:+d}"
+            )
+        else:
+            print(f"  call_no={item}: {delta[item]:+d}")
+
+
 def compare_dbs(b1: bytes, b2: bytes) -> int:
     try:
         t1, u1 = dbs_unpack(b1)
@@ -177,6 +200,19 @@ def compare_dbs(b1: bytes, b2: bytes) -> int:
     print("dbs structural compare:")
     print(f"  m_type_1={int(t1):d}  unpacked_sha256_1={content_digest(u1)}")
     print(f"  m_type_2={int(t2):d}  unpacked_sha256_2={content_digest(u2)}")
+
+    def print_byte_diff():
+        shared = min(len(u1), len(u2))
+        limit = min(shared, 1024 * 1024)
+        for i in range(limit):
+            if u1[i] != u2[i]:
+                print(f"  first_diff_offset={i:d}")
+                return
+        if limit < shared:
+            print(f"  no byte differences in the first {limit:d} bytes")
+        elif len(u1) != len(u2):
+            print(f"  first_diff_offset={shared:d}")
+
     try:
         s1 = parse_dbs(t1, u1)
         if u1 == u2 and int(t1) == int(t2):
@@ -185,20 +221,8 @@ def compare_dbs(b1: bytes, b2: bytes) -> int:
         s2 = parse_dbs(t2, u2)
     except Exception as e:
         print(f"  parse failed: {e}")
-        lim = min(len(u1), len(u2), 1024 * 1024)
-        first = None
-        for i in range(lim):
-            if u1[i] != u2[i]:
-                first = i
-                break
-        if first is None and len(u1) != len(u2):
-            first = lim
-        if first is not None:
-            print(f"  first_diff_offset={first:d}")
+        print_byte_diff()
         return 1
-
-    def _hd(k):
-        return (k, s1.get(k), s2.get(k))
 
     diffs = []
     for k in (
@@ -211,8 +235,8 @@ def compare_dbs(b1: bytes, b2: bytes) -> int:
         "data_offset",
         "str_offset",
     ):
-        if s1.get(k) != s2.get(k):
-            diffs.append(_hd(k))
+        if s1[k] != s2[k]:
+            diffs.append((k, s1[k], s2[k]))
     if diffs:
         print()
         print("header diffs:")
@@ -222,46 +246,7 @@ def compare_dbs(b1: bytes, b2: bytes) -> int:
     r2 = s2["row_calls"]
     c1 = s1["col_headers"]
     c2 = s2["col_headers"]
-    if r1 != r2:
-        set1 = set(r1)
-        set2 = set(r2)
-        print()
-        print("row call_no diffs:")
-        only1 = nsmallest(C.MAX_LIST_PREVIEW, set1 - set2)
-        only2 = nsmallest(C.MAX_LIST_PREVIEW, set2 - set1)
-        if only1:
-            print(f"  only in file1 (preview): {', '.join([str(x) for x in only1])}")
-        if only2:
-            print(f"  only in file2 (preview): {', '.join([str(x) for x in only2])}")
-        if not only1 and not only2:
-            print("  (same set, different order)")
-    if c1 != c2:
-        map1 = dict(c1)
-        map2 = dict(c2)
-        only1 = nsmallest(C.MAX_LIST_PREVIEW, map1.keys() - map2.keys())
-        only2 = nsmallest(C.MAX_LIST_PREVIEW, map2.keys() - map1.keys())
-        typechg = nsmallest(
-            C.MAX_LIST_PREVIEW,
-            (cn for cn, kind in map1.items() if cn in map2 and kind != map2[cn]),
-        )
-        print()
-        print("column call_no diffs:")
-        if only1:
-            print(f"  only in file1 (preview): {', '.join([str(x) for x in only1])}")
-        if only2:
-            print(f"  only in file2 (preview): {', '.join([str(x) for x in only2])}")
-        if typechg:
-            print(
-                f"  data_type changed (preview): {', '.join([str(x) for x in typechg])}"
-            )
-        if (not only1) and (not only2) and (not typechg):
-            print("  (same set, different order)")
-    if (
-        (s1["row_cnt"] == s2["row_cnt"])
-        and (s1["col_cnt"] == s2["col_cnt"])
-        and (r1 == r2)
-        and (c1 == c2)
-    ):
+    if r1 == r2 and c1 == c2:
         rc = s1["row_cnt"]
         cc = s1["col_cnt"]
         total = rc * cc
@@ -298,18 +283,11 @@ def compare_dbs(b1: bytes, b2: bytes) -> int:
         if total > limit:
             print("  note: table is large; scan was capped")
     else:
-        lim = min(len(u1), len(u2), 1024 * 1024)
-        first = None
-        for i in range(lim):
-            if u1[i] != u2[i]:
-                first = i
-                break
-        if first is None and len(u1) != len(u2):
-            first = lim
-        if first is not None:
-            print()
-            print("unpacked byte-level diff:")
-            print(f"  first_diff_offset={first:d}")
+        _print_call_diffs("row", r1, r2)
+        _print_call_diffs("column", c1, c2)
+        print()
+        print("unpacked byte-level diff:")
+        print_byte_diff()
     return 0
 
 
@@ -492,6 +470,8 @@ def build_dbs_from_csv(csv_path: str, *, m_type: int = 1) -> bytes:
     col_ofs = row_ofs + row_cnt * 4
     data_ofs = col_ofs + col_cnt * 8
     str_ofs = data_ofs + row_cnt * col_cnt * 4
+    if str_ofs >= 1 << 31:
+        raise ValueError(f"{csv_path}: database exceeds signed 32-bit offsets")
     prefix = bytearray(str_ofs)
     str_blob = bytearray()
     struct.pack_into(
@@ -524,6 +504,11 @@ def build_dbs_from_csv(csv_path: str, *, m_type: int = 1) -> bytes:
                         f"cannot encode value for call {call_no}: "
                         f"{cell[exc.start : exc.end]!r}"
                     ) from exc
+                if str_ofs + ofs + len(encoded) >= 1 << 31:
+                    raise ValueError(
+                        f"{csv_path}:{line_no}:{csv_idx + 1}: "
+                        "database exceeds signed 32-bit size"
+                    )
                 str_blob.extend(encoded)
                 struct.pack_into("<I", prefix, base + c * 4, int(ofs))
             else:

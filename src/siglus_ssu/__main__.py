@@ -49,7 +49,7 @@ def _usage():
         "Compile mode:\n"
         f"  {p} -c [--debug] [--charset ENC] [--allow-invalid] [--no-os] [--dat-repack] [--no-angou] [--no-lzss] [--serial] [--max-workers N] [--set-shuffle SEED] [--tmp <tmp_dir>] <input_dir> <output_pck|output_dir>\n"
         f"  {p} -c --test-shuffle [seed0] [--csv <seed_csv>] <input_dir> <output_pck|output_dir> <test_dir>\n"
-        f"  {p} -c --gei <input_dir|Gameexe.ini> <output_dir>\n"
+        f"  {p} -c --gei [--debug] [--charset ENC] [--allow-invalid] [--no-angou] <input_dir|Gameexe.ini> <output_dir>\n"
         f"  {p} -c --check <input_dir>\n"
         "    --check         Check sources and global command linking without writing outputs\n"
         "    --debug         Keep temp files for inspection (not with --tmp)\n"
@@ -388,12 +388,7 @@ def main():
     if mode == "-lsp":
         from . import lsp as lsp_server
 
-        _runtime._INITIAL_CONST_PROFILE = const_profile
-        try:
-            return lsp_server.main(argv[1:], const_profile=const_profile)
-        finally:
-            _runtime._INITIAL_CONST_PROFILE = None
-    _runtime._INITIAL_CONST_PROFILE = const_profile
+        return lsp_server.main(argv[1:], const_profile=const_profile)
     try:
         from . import const as C
 
@@ -404,8 +399,6 @@ def main():
     except Exception as exc:
         sys.stderr.write(f"{_prog()}: failed to load const.py: {exc}\n")
         return 1
-    finally:
-        _runtime._INITIAL_CONST_PROFILE = None
     if mode in ("-c", "--compile") and const_profile is not None:
         from .common import has_option
 

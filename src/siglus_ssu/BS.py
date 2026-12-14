@@ -1260,8 +1260,7 @@ class BS:
             if nt == C.NT_EXP_OPR2:
                 form_r = _fc(dereference((node.get("exp_2") or {}).get("node_form")))
                 s.out_scn["scn"].push_i32(form_r)
-            if not s.bs_operator_1(node.get("opr")):
-                return False
+            s.bs_operator_1(node.get("opr"))
         return True
 
     @iterative_method
@@ -1493,7 +1492,6 @@ class BS:
         s.out_scn["scn"].push_u8(
             int(((opr or {}).get("atom") or {}).get("opt", 0) or 0)
         )
-        return True
 
     def bs_push_msg_block(s):
         s.out_scn["scn"].push_u8(C.CD_ELM_POINT)

@@ -920,8 +920,6 @@ def _default_play_gameexe_path(inp: str) -> str:
     except OSError:
         return exact
     validate_input_paths(candidates, warn_only=True)
-    if exact in candidates:
-        return exact
 
     def priority(path):
         name = os.path.basename(path)
@@ -933,6 +931,7 @@ def _default_play_gameexe_path(inp: str) -> str:
             suffix != ".ini",
             suffix != ".dat",
             key,
+            name not in ("Gameexe.dat", "Gameexe.ini"),
             name,
         )
 

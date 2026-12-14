@@ -441,18 +441,16 @@ macro_rules! parenthesized_expression {
 }
 
 macro_rules! parse_statements {
-    ($session:ident, $executor:ident, $pos:ident, [$($stop:ident),+], $error:expr, $error_index:expr $(,)?) => {{
+    ($session:ident, $executor:ident, $pos:ident, [$($stop:ident),+] $(,)?) => {{
         let mut statements = Vec::new();
         while !$session.syntax.atom_type_is_any(
             $pos,
             &[$session.syntax.codes.la.none, $session.syntax.codes.la.eof, $($session.syntax.codes.la.$stop),+],
         ) {
-            let Some((next, statement)) = parse_try!(
+            let (next, statement) = parse_try!(
                 $session,
                 parse_step!(@queued $session, $executor, parse_sentence(index = $pos))
-            ) else {
-                return ($session.syntax.fail($error, $error_index), $session);
-            };
+            );
             statements.push(statement);
             $pos = next;
         }
@@ -474,7 +472,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             let mut index = 0usize;
             let mut statements = Vec::new();
             while self.syntax.atom_type(index) != self.syntax.codes.la.eof {
-                let Ok(Some((next, statement))) =
+                let Ok((next, statement)) =
                     parse_step!(self, executor, parse_sentence(index = index))
                 else {
                     let partial = self.syntax.node(0, AstPayload::Root(statements));
@@ -503,14 +501,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             else {
                 return (Ok(None), self);
             };
-            let statements = parse_statements!(
-                self,
-                executor,
-                pos,
-                [close_brace],
-                "TNMSERR_SA_BLOCK_ILLEGAL_SENTENCE",
-                pos
-            );
+            let statements = parse_statements!(self, executor, pos, [close_brace]);
             let (next, _close) = expect_token!(
                 self,
                 pos,
@@ -529,28 +520,20 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
         index: usize,
         keyword_index: usize,
         no_open_kind: &'static str,
-        illegal_kind: &'static str,
         no_close_kind: &'static str,
-    ) -> (ParseResult<Vec<AstNode<'src>>>, Box<Self>) {
+    ) -> (Result<(usize, Vec<AstNode<'src>>), ()>, Box<Self>) {
         let result = {
             let Some((mut pos, _open)) = self.syntax.accept(index, self.syntax.codes.la.open_brace)
             else {
                 return (self.syntax.fail(no_open_kind, keyword_index), self);
             };
             let open_index = index;
-            let statements = parse_statements!(
-                self,
-                executor,
-                pos,
-                [close_brace],
-                illegal_kind,
-                keyword_index
-            );
+            let statements = parse_statements!(self, executor, pos, [close_brace]);
             let Some((next, _close)) = self.syntax.accept(pos, self.syntax.codes.la.close_brace)
             else {
                 return (self.syntax.fail(no_close_kind, open_index), self);
             };
-            Ok(Some((next, statements)))
+            Ok((next, statements))
         };
         (result, self)
     }
@@ -559,7 +542,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
         mut self: Box<Self>,
         executor: Executor<'a>,
         index: usize,
-    ) -> (ParseResult<AstNode<'src>>, Box<Self>) {
+    ) -> (Result<(usize, AstNode<'src>), ()>, Box<Self>) {
         if self.syntax.nesting >= 64 {
             self.syntax
                 .warn("analysis nesting depth exceeds 64; continuing", index);
@@ -617,17 +600,11 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                     next,
                     AstNode::from_atom(atom, AstPayload::Text { string_index }),
                 )))
-            } else if atom_type == self.syntax.codes.la.eof {
-                let (next, atom) = self
-                    .syntax
-                    .accept(index, self.syntax.codes.la.eof)
-                    .expect("EOF");
-                Ok(Some((next, AstNode::from_atom(atom, AstPayload::Eof))))
             } else {
                 parse_step!(self, executor, parse_command_or_assign(index = index))
             };
             result.and_then(|statement| match statement {
-                Some(statement) => Ok(Some(statement)),
+                Some(statement) => Ok(statement),
                 None => self.syntax.fail("TNMSERR_SA_SENTENCE_ILLEGAL", index),
             })
         };
@@ -1091,7 +1068,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                 } else {
                     None
                 };
-                let Some((after_body, body)) = parse_try!(
+                let (after_body, body) = parse_try!(
                     self,
                     parse_step!(
                         self,
@@ -1100,13 +1077,10 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                             index = pos,
                             keyword_index = keyword_index,
                             no_open_kind = "TNMSERR_SA_IF_NO_OPEN_BRACE",
-                            illegal_kind = "TNMSERR_SA_IF_ILLEGAL_BLOCK",
                             no_close_kind = "TNMSERR_SA_IF_NO_CLOSE_BRACE"
                         )
                     )
-                ) else {
-                    return (Ok(None), self);
-                };
+                );
                 pos = after_body;
                 branches.push(IfBranch {
                     line: keyword.line,
@@ -1141,14 +1115,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             let (next, _open) =
                 expect_token!(self, pos, open_paren, "TNMSERR_SA_FOR_NO_OPEN_PAREN", index);
             pos = next;
-            let init = parse_statements!(
-                self,
-                executor,
-                pos,
-                [comma],
-                "TNMSERR_SA_FOR_ILLEGAL_INIT",
-                index
-            );
+            let init = parse_statements!(self, executor, pos, [comma]);
             let (next, _comma) =
                 expect_token!(self, pos, comma, "TNMSERR_SA_FOR_NO_INIT_COMMA", index);
             let Some((after_condition, condition)) = parse_try!(
@@ -1165,14 +1132,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             let (next, _comma) =
                 expect_token!(self, pos, comma, "TNMSERR_SA_FOR_NO_COND_COMMA", index);
             pos = next;
-            let update = parse_statements!(
-                self,
-                executor,
-                pos,
-                [close_paren],
-                "TNMSERR_SA_FOR_ILLEGAL_LOOP",
-                index
-            );
+            let update = parse_statements!(self, executor, pos, [close_paren]);
             let (next, _close) = expect_token!(
                 self,
                 pos,
@@ -1181,7 +1141,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                 index
             );
             pos = next;
-            let Some((after_body, body)) = parse_try!(
+            let (after_body, body) = parse_try!(
                 self,
                 parse_step!(
                     self,
@@ -1190,13 +1150,10 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                         index = pos,
                         keyword_index = index,
                         no_open_kind = "TNMSERR_SA_FOR_NO_OPEN_BRACE",
-                        illegal_kind = "TNMSERR_SA_FOR_ILLEGAL_BLOCK",
                         no_close_kind = "TNMSERR_SA_FOR_NO_CLOSE_BRACE"
                     )
                 )
-            ) else {
-                return (Ok(None), self);
-            };
+            );
             pos = after_body;
             Ok(Some((
                 pos,
@@ -1234,7 +1191,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                 "_ILLEGAL_COND",
             );
             pos = next;
-            let Some((after_body, body)) = parse_try!(
+            let (after_body, body) = parse_try!(
                 self,
                 parse_step!(
                     self,
@@ -1243,13 +1200,10 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                         index = pos,
                         keyword_index = index,
                         no_open_kind = "TNMSERR_SA_WHILE_NO_OPEN_BRACE",
-                        illegal_kind = "TNMSERR_SA_WHILE_ILLEGAL_BLOCK",
                         no_close_kind = "TNMSERR_SA_WHILE_NO_CLOSE_BRACE"
                     )
                 )
-            ) else {
-                return (Ok(None), self);
-            };
+            );
             pos = after_body;
             Ok(Some((
                 pos,
@@ -1379,14 +1333,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                 "_ILLEGAL_VALUE",
             );
             pos = next;
-            let body = parse_statements!(
-                self,
-                executor,
-                pos,
-                [case, default, close_brace],
-                "TNMSERR_SA_SENTENCE_ILLEGAL",
-                pos
-            );
+            let body = parse_statements!(self, executor, pos, [case, default, close_brace]);
             Ok(Some((
                 pos,
                 SwitchCase {
@@ -1409,14 +1356,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             else {
                 return (Ok(None), self);
             };
-            let body = parse_statements!(
-                self,
-                executor,
-                pos,
-                [case, default, close_brace],
-                "TNMSERR_SA_SENTENCE_ILLEGAL",
-                pos
-            );
+            let body = parse_statements!(self, executor, pos, [case, default, close_brace]);
             Ok(Some((pos, body)))
         };
         (result, self)

@@ -535,12 +535,18 @@ fn collect_occurrences<'p>(input: CollectOccurrencesInput<'_, 'p>) -> Occurrence
         );
     }
     for record in input.document_symbols {
-        if !matches!(record.kind.as_str(), "macro" | "define" | "replace")
+        if record.scope != "scene-local"
             || record.start_char < 0
             || record.end_char <= record.start_char
         {
             continue;
         }
+        let (kind, semantic_type, renamable) = match record.kind.as_str() {
+            "command" => ("command", "function", true),
+            "property" => ("property", "variable", true),
+            "macro" | "define" | "replace" => ("macro", "macro", false),
+            _ => continue,
+        };
         out.positions.push(LspOccurrence {
             symbol: out.symbols.len(),
             line: record.line - 1,
@@ -550,11 +556,11 @@ fn collect_occurrences<'p>(input: CollectOccurrencesInput<'_, 'p>) -> Occurrence
         out.symbols.push(LspSymbol {
             symbol_id: record.symbol_id.clone(),
             path: record.path,
-            kind: "macro",
-            semantic_type: "macro",
+            kind,
+            semantic_type,
             name: record.name.clone(),
             definition: true,
-            renamable: false,
+            renamable,
         });
     }
     let key = |item: &LspOccurrence| {

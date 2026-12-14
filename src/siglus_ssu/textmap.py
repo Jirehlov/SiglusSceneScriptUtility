@@ -100,7 +100,12 @@ def _csv_unescape_text(s: str | None) -> str:
             out.append("\\")
             out.append(nxt)
             i += 2
-    return "".join(out)
+    text = "".join(out)
+    if _CSV_SURROGATE_RE.search(text):
+        return text.encode("utf-16le", "surrogatepass").decode(
+            "utf-16le", "surrogatepass"
+        )
+    return text
 
 
 def _merge_textmap_kind(cur_kind, new_kind):
