@@ -397,7 +397,7 @@ fn read_source<'a>(config: &'a CompileConfig, path: &Path) -> Result<&'a str, St
         .context
         .source_texts
         .get(name)
-        .map(String::as_str)
+        .map(AsRef::as_ref)
         .ok_or_else(|| format!("source text not loaded: {}", path.display()))
 }
 
@@ -1106,7 +1106,7 @@ fn build_original_source_chunks(
     let mut chunks = vec![Vec::new(); sources.len()];
     for (index, (name, data, packed)) in sources.iter().enumerate() {
         if *packed {
-            chunks[index] = data.clone();
+            chunks[index] = data.to_vec();
         } else {
             tasks.push((index, (name, data)));
         }
@@ -1606,7 +1606,7 @@ fn compile_project_inner<const FULL_STATS: bool>(
             let mut chunks = vec![Vec::new(); sources.len()];
             for (index, (_, data, packed)) in sources.iter().enumerate() {
                 if *packed {
-                    chunks[index] = data.clone();
+                    chunks[index] = data.to_vec();
                 } else {
                     jobs.push(CompileJob::EmbedSource(index));
                 }

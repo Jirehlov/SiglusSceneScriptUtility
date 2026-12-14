@@ -188,6 +188,7 @@ class AnalysisResult:
     document_symbols: list[DefinitionRecord] = field(default_factory=list)
     occurrences: list[SymbolOccurrence] | None = None
     native_link: LinkScanResult | None = None
+    native_tokens: Any = field(default=None, repr=False, compare=False)
     string_semantics: list[StringSemanticRange] | None = None
     replace_uses: list[dict[str, Any]] = field(default_factory=list)
     directive_tokens: list[dict[str, Any]] = field(default_factory=list)
@@ -1030,6 +1031,12 @@ def _compiler_token_at_position(
     character = _lsp_character_to_char(
         _line_text_at(result.text, line), character, position_encoding
     )
+    if result.native_tokens is not None:
+        item = result.native_tokens.source_token_at(line, character)
+        if item is None:
+            return None
+        word, start, end, kind = item
+        return SourceToken(word, line, start, end, kind)
     if result._replacement_tokens_by_line is None:
         by_line: dict[int, list[SourceToken]] = {}
         for item in result.replace_uses:
@@ -1481,7 +1488,7 @@ def _native_definition_record(
 def _native_scan_document_result(
     native_project: Any, path: str, text: str, run_bs: bool, read_flags: bool = False
 ) -> dict[str, Any] | None:
-    if native_project is None or not path.lower().endswith(".ss"):
+    if native_project is None or not path.lower().endswith(".ss") or "\r" in text:
         return None
     from .native_ops import native_accel
     from .path_policy import windows_filename_key
@@ -1525,7 +1532,7 @@ def _native_link_data(
         ):
             return None
         return (
-            False,
+            result.get("error") is not None,
             [
                 _native_definition_record(item, path)
                 for item in commands_raw
@@ -1564,7 +1571,7 @@ def _native_scene_analysis_result(
     symbols_raw = result.get("document_symbols")
     read_flag_ranges = result.get("read_flag_ranges")
     if not isinstance(symbols_raw, list) or (
-        read_flags and not isinstance(read_flag_ranges, list)
+        read_flags and not link[0] and not isinstance(read_flag_ranges, list)
     ):
         return None
     try:
@@ -1573,6 +1580,7 @@ def _native_scene_analysis_result(
             text=text,
             project=project,
             native_link=link,
+            native_tokens=result["native_tokens"],
             unmapped_bindings=link[3],
             document_symbols=[
                 _native_definition_record(item, path)
@@ -1588,19 +1596,24 @@ def _native_scene_analysis_result(
                 analysis.z_label_definitions[ascii_lower(record.name)] = record
             else:
                 _append_definition(analysis.local_definitions, record)
-        tokens = {}
-        strings = set()
-        for word, line, start, end, kind in result["tokens"]:
-            if kind in ("string", "dialogue", "speakerName"):
-                strings.add((line, start, end, kind))
-            else:
-                tokens.setdefault(line, []).append(
-                    SourceToken(word, line, start, end, kind)
+        if link[0]:
+            code, line, message, qname = result["error"]
+            if code == "MA":
+                message = _format_unknown_element_message(
+                    {"type": message, "qname": qname}
                 )
-        analysis._source_tokens_by_line = tokens
-        analysis.string_semantics = [
-            StringSemanticRange(*item) for item in sorted(strings)
-        ]
+            analysis.diagnostics.append(
+                SourceDiagnostic(path, line, message, code=code)
+            )
+            analysis._partial_completion_definitions = (
+                analysis.local_definitions,
+                analysis.label_definitions,
+                analysis.z_label_definitions,
+            )
+            analysis.local_definitions = {}
+            analysis.label_definitions = {}
+            analysis.z_label_definitions = {}
+            analysis.document_symbols = []
         return analysis
     except Exception:
         return None
@@ -2025,16 +2038,25 @@ def occurrence_at_position(
     character = _lsp_character_to_char(
         _line_text_at(result.text, line), character, position_encoding
     )
-    if result._occurrences_by_line is None:
-        by_line: dict[int, list[SymbolOccurrence]] = {}
-        path = result.path
-        path_key = _path_identity(path)
-        for occurrence in occurrences_for_result(result):
-            if occurrence.path == path or _path_identity(occurrence.path) == path_key:
-                by_line.setdefault(occurrence.line, []).append(occurrence)
-        result._occurrences_by_line = by_line
+    if result.native_link is not None:
+        items = result.native_link[2].occurrences(
+            source_line=(os.path.abspath(result.path), line)
+        )
+    else:
+        if result._occurrences_by_line is None:
+            by_line: dict[int, list[SymbolOccurrence]] = {}
+            path = result.path
+            path_key = _path_identity(path)
+            for occurrence in occurrences_for_result(result):
+                if (
+                    occurrence.path == path
+                    or _path_identity(occurrence.path) == path_key
+                ):
+                    by_line.setdefault(occurrence.line, []).append(occurrence)
+            result._occurrences_by_line = by_line
+        items = result._occurrences_by_line.get(line, ())
     boundary = None
-    for occurrence in result._occurrences_by_line.get(line, ()):
+    for occurrence in items:
         if occurrence.start_char <= character < occurrence.end_char:
             return occurrence
         if (
@@ -2055,6 +2077,34 @@ def semantic_tokens_for_result(
     unused_macro_symbol_ids = (
         unused_macro_symbol_ids if isinstance(unused_macro_symbol_ids, set) else set()
     )
+    identity = _path_identity(result.path)
+
+    def modifiers_for(symbol_id: str, kind: str, declaration: bool) -> int:
+        if not declaration:
+            return 0
+        modifiers = SEMANTIC_TOKEN_MODIFIER_BITS["declaration"]
+        if kind == "macro" and symbol_id in unused_macro_symbol_ids:
+            modifiers |= SEMANTIC_TOKEN_MODIFIER_BITS["unused"]
+        return modifiers
+
+    if result.native_tokens is not None and result.native_link is not None:
+        table = result.native_link[2]
+        styles = [
+            (
+                SEMANTIC_TOKEN_TYPE_INDEX[semantic],
+                modifiers_for(symbol, kind, declaration),
+            )
+            if path == result.path or _path_identity(path) == identity
+            else None
+            for symbol, path, kind, semantic, _, declaration, _ in table.symbols
+        ]
+        return result.native_tokens.semantic_tokens(
+            result.text,
+            position_encoding,
+            SEMANTIC_TOKEN_TYPE_INDEX,
+            styles,
+            table.positions,
+        )
     if result.string_semantics is None:
         result.string_semantics = (
             _collect_ss_string_semantics(result)
@@ -2079,22 +2129,15 @@ def semantic_tokens_for_result(
         )
         order += 1
 
-    identity = _path_identity(result.path)
     for occurrence in occurrences_for_result(result):
         if (
             occurrence.path != result.path
             and _path_identity(occurrence.path) != identity
         ):
             continue
-        modifiers = (
-            SEMANTIC_TOKEN_MODIFIER_BITS["declaration"] if occurrence.definition else 0
+        modifiers = modifiers_for(
+            occurrence.symbol_id, occurrence.kind, occurrence.definition
         )
-        if (
-            occurrence.definition
-            and occurrence.kind == "macro"
-            and occurrence.symbol_id in unused_macro_symbol_ids
-        ):
-            modifiers |= SEMANTIC_TOKEN_MODIFIER_BITS["unused"]
         add_token(
             occurrence.line,
             occurrence.start_char,
@@ -2934,12 +2977,32 @@ class OccurrenceTable:
     symbols: list[tuple[str, str, str, str, str, bool, bool]]
     positions: bytes | memoryview | list[tuple[int, int, int, int]]
 
-    def occurrences(self, groups: set[int] | None = None) -> Iterable[SymbolOccurrence]:
+    def occurrences(
+        self,
+        groups: set[int] | None = None,
+        *,
+        source_line: tuple[str, int] | None = None,
+    ) -> Iterable[SymbolOccurrence]:
         if groups is not None and not groups:
             return
         positions = self.positions
         if isinstance(positions, (bytes, memoryview)):
-            if groups is not None and len(groups) == 1 and sys.byteorder == "little":
+            if source_line is not None:
+                stride = _OCCURRENCE_POSITION.size
+                indices = range(len(positions) // stride)
+
+                def location(index):
+                    symbol, row, _, _ = _OCCURRENCE_POSITION.unpack_from(
+                        positions, index * stride
+                    )
+                    return self.symbols[symbol][1], row
+
+                left = bisect_left(indices, source_line, key=location)
+                right = bisect_right(indices, source_line, lo=left, key=location)
+                positions = _OCCURRENCE_POSITION.iter_unpack(
+                    memoryview(positions)[left * stride : right * stride]
+                )
+            elif groups is not None and len(groups) == 1 and sys.byteorder == "little":
                 positions = _positions_for_group(positions, next(iter(groups)))
             else:
                 positions = _OCCURRENCE_POSITION.iter_unpack(positions)
@@ -4467,11 +4530,9 @@ class SSLanguageServer:
             return doc.base_analysis
         native = self.native_scene_analysis(doc, project_entry=project_entry)
         if native is not None:
-            text = ascii_lower(doc.text)
-            if "#ifdef" not in text and "#inc_start" not in text:
-                doc.base_analysis = native
-                doc.base_analysis_signature = signature
-                return native
+            doc.base_analysis = native
+            doc.base_analysis_signature = signature
+            return native
         self.report_work_done_progress("Analyzing current file...", 50)
         doc.base_analysis = _silent_stdout_call(
             analyze_document,
@@ -6334,18 +6395,28 @@ class SSLanguageServer:
         self.report_work_done_progress("Analyzing current file for highlighting...", 10)
         result = self.native_scene_analysis(doc) or self.analyze_symbols(doc)
         self.report_work_done_progress("Collecting semantic ranges...", 75)
-        doc_occurrences = occurrences_for_result(result)
-        macro_definitions = {
-            item.symbol_id
-            for item in doc_occurrences
-            if item.definition and item.kind == "macro"
-        }
+        if result.native_link is not None:
+            symbols = result.native_link[2].symbols
+            macros = (
+                (symbol, definition)
+                for symbol, _, kind, _, _, definition, _ in symbols
+                if kind == "macro"
+            )
+        else:
+            macros = (
+                (item.symbol_id, item.definition)
+                for item in occurrences_for_result(result)
+                if item.kind == "macro"
+            )
+        macro_definitions = set()
+        macro_uses = set()
+        for symbol, definition in macros:
+            (macro_definitions if definition else macro_uses).add(symbol)
         unused_macro_symbol_ids = {
-            symbol for symbol in macro_definitions if symbol.startswith("macrolocal:")
+            symbol
+            for symbol in macro_definitions - macro_uses
+            if symbol.startswith("macrolocal:")
         }
-        unused_macro_symbol_ids.difference_update(
-            item.symbol_id for item in doc_occurrences if not item.definition
-        )
         global_macros = {
             symbol for symbol in macro_definitions if symbol.startswith("macro:")
         }

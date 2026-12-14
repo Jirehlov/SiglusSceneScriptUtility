@@ -7,99 +7,53 @@ const WINDOW_SIZE: usize = 1 << INDEX_BITS;
 const ROOT_NODE: usize = WINDOW_SIZE;
 const UNUSED_NODE: usize = WINDOW_SIZE + 1;
 
-#[derive(Clone, Copy)]
-struct LzssNode {
-    parent: u32,
-    sml: u16,
-    big: u16,
-}
-
 struct LzssTree {
-    nodes: Box<[LzssNode; WINDOW_SIZE + 2]>,
+    parents: Box<[u16; WINDOW_SIZE + 2]>,
+    children: Box<[[u16; 2]; WINDOW_SIZE + 2]>,
 }
 
 impl LzssTree {
     fn new() -> Self {
-        let mut nodes: Box<[LzssNode; WINDOW_SIZE + 2]> = match vec![
-            LzssNode {
-                parent: UNUSED_NODE as u32,
-                sml: UNUSED_NODE as u16,
-                big: UNUSED_NODE as u16,
-            };
-            WINDOW_SIZE + 2
-        ]
-        .into_boxed_slice()
-        .try_into()
-        {
-            Ok(nodes) => nodes,
-            Err(_) => unreachable!(),
-        };
-        nodes[0].parent = ROOT_NODE as u32;
-        nodes[ROOT_NODE].parent = 0;
-        nodes[ROOT_NODE].big = 0;
-        Self { nodes }
+        let mut parents = Box::new([UNUSED_NODE as u16; WINDOW_SIZE + 2]);
+        let mut children = Box::new([[UNUSED_NODE as u16; 2]; WINDOW_SIZE + 2]);
+        parents[0] = ROOT_NODE as u16;
+        parents[ROOT_NODE] = 0;
+        children[ROOT_NODE][1] = 0;
+        Self { parents, children }
     }
 
     #[inline(never)]
     fn connect(&mut self, target: usize) -> Option<usize> {
-        let node = self.nodes[target];
-        let parent = node.parent as usize;
-        if node.big == UNUSED_NODE as u16 {
-            let next = node.sml as usize;
-            self.nodes[next].parent = parent as u32;
-            if self.nodes[parent].big == target as u16 {
-                self.nodes[parent].big = next as u16;
-            } else {
-                self.nodes[parent].sml = next as u16;
-            }
-            self.nodes[target].parent = UNUSED_NODE as u32;
-        } else if node.sml == UNUSED_NODE as u16 {
-            let next = node.big as usize;
-            self.nodes[next].parent = parent as u32;
-            if self.nodes[parent].big == target as u16 {
-                self.nodes[parent].big = next as u16;
-            } else {
-                self.nodes[parent].sml = next as u16;
-            }
-            self.nodes[target].parent = UNUSED_NODE as u32;
-        } else {
-            let mut next = node.sml as usize;
-            while self.nodes[next].big != UNUSED_NODE as u16 {
-                next = self.nodes[next].big as usize;
-            }
-            self.detach_predecessor(next);
-            self.replace(target, next);
-            return Some(next);
+        let [left, right] = self.children[target];
+        if left == UNUSED_NODE as u16 || right == UNUSED_NODE as u16 {
+            self.attach(target, left.min(right) as usize);
+            self.parents[target] = UNUSED_NODE as u16;
+            return None;
         }
-        None
+        let mut next = left as usize;
+        while self.children[next][1] != UNUSED_NODE as u16 {
+            next = self.children[next][1] as usize;
+        }
+        self.attach(next, self.children[next][0] as usize);
+        self.replace(target, next);
+        Some(next)
     }
 
-    #[inline(never)]
-    fn detach_predecessor(&mut self, target: usize) {
-        let node = &self.nodes[target];
-        let parent = node.parent as usize;
-        let next = node.sml as usize;
-        self.nodes[next].parent = parent as u32;
-        if self.nodes[parent].big == target as u16 {
-            self.nodes[parent].big = next as u16;
-        } else {
-            self.nodes[parent].sml = next as u16;
-        }
+    fn attach(&mut self, target: usize, next: usize) {
+        let parent = self.parents[target];
+        self.parents[next] = parent;
+        let children = &mut self.children[parent as usize];
+        children[usize::from(children[1] == target as u16)] = next as u16;
     }
 
     #[inline(never)]
     fn replace(&mut self, target: usize, next: usize) {
-        let node = self.nodes[target];
-        let parent = node.parent as usize;
-        if self.nodes[parent].sml == target as u16 {
-            self.nodes[parent].sml = next as u16;
-        } else {
-            self.nodes[parent].big = next as u16;
-        }
-        self.nodes[next] = node;
-        self.nodes[node.sml as usize].parent = next as u32;
-        self.nodes[node.big as usize].parent = next as u32;
-        self.nodes[target].parent = UNUSED_NODE as u32;
+        self.attach(target, next);
+        let children = self.children[target];
+        self.children[next] = children;
+        self.parents[children[0] as usize] = next as u16;
+        self.parents[children[1] as usize] = next as u16;
+        self.parents[target] = UNUSED_NODE as u16;
     }
 
     fn additional_connect(
@@ -108,20 +62,13 @@ impl LzssTree {
         next: usize,
         goes_right: bool,
     ) -> (bool, usize) {
-        let child = if goes_right {
-            &mut self.nodes[target].big
-        } else {
-            &mut self.nodes[target].sml
-        };
+        let child = &mut self.children[target][usize::from(goes_right)];
         if *child != UNUSED_NODE as u16 {
             return (false, *child as usize);
         }
         *child = next as u16;
-        self.nodes[next] = LzssNode {
-            parent: target as u32,
-            sml: UNUSED_NODE as u16,
-            big: UNUSED_NODE as u16,
-        };
+        self.parents[next] = target as u16;
+        self.children[next] = [UNUSED_NODE as u16; 2];
         (true, target)
     }
 }
@@ -171,7 +118,7 @@ impl<'a> LzssTreeFind<'a> {
     fn proc<const TRACK_MATCH: bool>(&mut self) -> (usize, usize) {
         self.src_index += 1;
         let window_top = self.src_index % WINDOW_SIZE;
-        if self.tree.nodes[window_top].parent != UNUSED_NODE as u32 {
+        if self.tree.parents[window_top] != UNUSED_NODE as u16 {
             let promoted = self.tree.connect(window_top);
             let prefix = (self.first_keys[window_top] >> 48) as usize;
             let mut replacement = UNUSED_NODE;
@@ -189,7 +136,7 @@ impl<'a> LzssTreeFind<'a> {
             }
         }
 
-        let mut target = self.tree.nodes[ROOT_NODE].big as usize;
+        let mut target = self.tree.children[ROOT_NODE][1] as usize;
         let mut match_size = 0;
         let mut match_target = window_top;
 
@@ -201,7 +148,7 @@ impl<'a> LzssTreeFind<'a> {
             let candidate = self.src_index - distance;
             let slot = candidate % WINDOW_SIZE;
             if self.src[candidate + LOOK_AHEAD - 1] == source[LOOK_AHEAD - 1]
-                && self.tree.nodes[slot].parent != UNUSED_NODE as u32
+                && self.tree.parents[slot] != UNUSED_NODE as u16
             {
                 self.replace_match(slot, window_top);
                 return (LOOK_AHEAD, slot);

@@ -1,6 +1,6 @@
 use super::ca::is_zen;
 use super::codes::LexCodes;
-use super::frontend_common::SourcePoint;
+use super::frontend_common::{SourcePoint, SourceSpan};
 use std::collections::HashMap;
 
 fn symbol_at(chars: &[char], pos: usize, codes: &LexCodes) -> Option<(i32, usize)> {
@@ -91,24 +91,18 @@ pub struct LabelDef {
     pub line: usize,
 }
 
-pub struct AtomSpan {
-    pub line: usize,
-    pub start_char: usize,
-    pub end_char: usize,
-    pub source_id: isize,
-}
-
 pub struct LexResult {
     pub atom_list: Vec<Atom>,
     pub str_list: Vec<String>,
     pub label_list: Vec<LabelDef>,
     pub unknown_list: Vec<String>,
-    pub atom_span_list: Vec<AtomSpan>,
+    pub atom_span_list: Vec<SourceSpan>,
     pub read_flag_span_list: Option<Vec<Vec<(usize, usize, usize)>>>,
 }
 
 pub struct LexError {
     pub line: usize,
+    pub message: String,
 }
 
 fn to_i32(value: i64) -> i32 {
@@ -147,10 +141,10 @@ fn line_starts(text: &[char]) -> Vec<usize> {
     out
 }
 
-fn fallback_span(starts: &[usize], start: usize, end: usize, line: usize) -> AtomSpan {
+fn fallback_span(starts: &[usize], start: usize, end: usize, line: usize) -> SourceSpan {
     let line_index = line.saturating_sub(1).min(starts.len().saturating_sub(1));
     let line_start = starts.get(line_index).copied().unwrap_or(0);
-    AtomSpan {
+    SourceSpan {
         line: line_index + 1,
         start_char: start.saturating_sub(line_start),
         end_char: end.saturating_sub(line_start),
@@ -164,34 +158,16 @@ fn token_span(
     start: usize,
     end: usize,
     line: usize,
-) -> AtomSpan {
-    if let Some(source_map) = source_map {
-        let mut points = source_map
-            .iter()
-            .skip(start)
-            .take(end.saturating_sub(start))
-            .flatten();
-        if let Some(first) = points.next() {
-            let mut min_column = first.column;
-            let mut max_column = first.column;
-            let mut mapped = true;
-            for point in points {
-                if point.line != first.line || point.source_id != first.source_id {
-                    mapped = false;
-                    break;
-                }
-                min_column = min_column.min(point.column);
-                max_column = max_column.max(point.column);
-            }
-            if mapped {
-                return AtomSpan {
-                    line: first.line as usize,
-                    start_char: min_column as usize,
-                    end_char: max_column as usize + 1,
-                    source_id: first.source_id as isize,
-                };
-            }
-        }
+) -> SourceSpan {
+    if let Some(source_map) = source_map
+        && let Some(span) = SourceSpan::from_points(
+            source_map
+                .iter()
+                .skip(start)
+                .take(end.saturating_sub(start)),
+        )
+    {
+        return span;
     }
     let mut span = fallback_span(starts, start, end, line);
     if source_map.is_some_and(|map| !map.is_empty()) {
@@ -361,7 +337,10 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
         } else if ch == '\'' {
             let len = if chars[i + 1] == '\\' { 2 } else { 1 };
             if chars[i + len] == '\0' || chars[i + len + 1] != '\'' {
-                return Err(LexError { line: cur_line });
+                return Err(LexError {
+                    line: cur_line,
+                    message: "Unclosed single quote.".to_owned(),
+                });
             }
             opt = to_i32(chars[i + len] as i64);
             i += 2 + len;
@@ -376,7 +355,10 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
                     part = if chars[i] == 'n' { '\n' } else { chars[i] };
                 }
                 if part == '\0' {
-                    return Err(LexError { line: cur_line });
+                    return Err(LexError {
+                        line: cur_line,
+                        message: "Unclosed double quote.".to_owned(),
+                    });
                 }
                 value.push(part);
                 i += 1;
@@ -443,7 +425,10 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
             }
         } else {
             let Some((kind, len)) = symbol_at(&chars, i, codes) else {
-                return Err(LexError { line: cur_line });
+                return Err(LexError {
+                    line: cur_line,
+                    message: format!("Invalid character: '{ch}'"),
+                });
             };
             i += len;
             kind

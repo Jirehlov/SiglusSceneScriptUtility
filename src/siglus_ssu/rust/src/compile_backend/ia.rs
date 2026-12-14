@@ -6,7 +6,7 @@ use super::ca::{
 use super::codes::RuntimeCodes;
 use super::form_table::{ArgInfo, ArgList, ElementInfo, FormTable, create_elm_code};
 use super::frontend_common::{
-    CaseMode, SingleQuoteMode, SourcePoint, TextCommentOptions, next_else_ifdef_state,
+    CaseMode, SingleQuoteMode, SourcePoint, SourceSpan, TextCommentOptions, next_else_ifdef_state,
     next_elseif_ifdef_state, scan_text_comments,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -62,20 +62,12 @@ pub struct IaData {
 pub struct IaScratch {
     pub property_text: Vec<String>,
     pub property_lines: Vec<usize>,
-    pub property_spans: Vec<NameSpan>,
+    pub property_spans: Vec<SourceSpan>,
     pub property_source_maps: Vec<Vec<Option<SourcePoint>>>,
     pub command_text: Vec<String>,
     pub command_lines: Vec<usize>,
-    pub command_spans: Vec<NameSpan>,
+    pub command_spans: Vec<SourceSpan>,
     pub command_source_maps: Vec<Vec<Option<SourcePoint>>>,
-}
-
-#[derive(Clone, Default)]
-pub struct NameSpan {
-    pub source_id: isize,
-    pub line: usize,
-    pub start_char: usize,
-    pub end_char: usize,
 }
 
 pub struct IncDeclaration {
@@ -89,6 +81,7 @@ pub struct IncDeclaration {
 
 #[derive(Default)]
 pub struct IncSidecar {
+    pub directives: Vec<(&'static str, SourceSpan)>,
     pub decls: Vec<IncDeclaration>,
     pub replace_uses: Vec<ReplaceUse>,
 }
@@ -314,11 +307,18 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
         (pos, line, false)
     }
 
-    fn starts_with(&self, pos: usize, needle: &str) -> bool {
+    fn match_directive(&mut self, pos: usize, needle: &'static str) -> bool {
         for (i, ch) in (pos..).zip(needle.chars()) {
             if self.text.get(i) != Some(&ch) {
                 return false;
             }
+        }
+        if self.sidecar
+            && self.source_id == 0
+            && let Some(span) =
+                SourceSpan::from_points(self.source_map.iter().skip(pos).take(needle.len()))
+        {
+            self.sidecar_data.directives.push((needle, span));
         }
         true
     }
@@ -634,38 +634,16 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
             .unwrap_or(self.column_base + offset)
     }
 
-    fn span_from_offsets(&self, start: usize, end: usize, line: usize) -> NameSpan {
-        if self.sidecar && end > start {
-            let mut points = self
-                .source_map
-                .iter()
-                .skip(start)
-                .take(end.saturating_sub(start))
-                .flatten();
-            if let Some(first) = points.next() {
-                let mut min_column = first.column;
-                let mut max_column = first.column;
-                let mut mapped = true;
-                for point in points {
-                    if point.line != first.line || point.source_id != first.source_id {
-                        mapped = false;
-                        break;
-                    }
-                    min_column = min_column.min(point.column);
-                    max_column = max_column.max(point.column);
-                }
-                if mapped {
-                    return NameSpan {
-                        source_id: first.source_id as isize,
-                        line: first.line as usize,
-                        start_char: min_column as usize,
-                        end_char: max_column as usize + 1,
-                    };
-                }
-            }
+    fn span_from_offsets(&self, start: usize, end: usize, line: usize) -> SourceSpan {
+        if self.sidecar
+            && end > start
+            && let Some(span) =
+                SourceSpan::from_points(self.source_map.iter().skip(start).take(end - start))
+        {
+            return span;
         }
         let column = self.column(start);
-        NameSpan {
+        SourceSpan {
             source_id: -1,
             line,
             start_char: column,
@@ -717,7 +695,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
             ("#command", "command"),
             ("#expand", "expand"),
         ] {
-            if self.starts_with(i, prefix) {
+            if self.match_directive(i, prefix) {
                 return Ok((kind, i + prefix.len(), line));
             }
         }
@@ -745,7 +723,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
             source_map.get(pos).copied().flatten()
         };
         while pos < self.text.len() {
-            if self.starts_with(pos, "##") {
+            if self.text[pos] == '#' && self.text.get(pos + 1) == Some(&'#') {
                 out.push('#');
                 if self.sidecar {
                     out_source_map.push(source_at(&self.source_map, pos));
@@ -753,7 +731,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
                 pos += 2;
                 continue;
             }
-            if self.starts_with(pos, "#ifdef") {
+            if self.match_directive(pos, "#ifdef") {
                 pos += 6;
                 let (next, line2, ok) = self.skip(pos, line);
                 if !ok {
@@ -775,7 +753,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
                 line = line2;
                 continue;
             }
-            if self.starts_with(pos, "#elseifdef") {
+            if self.match_directive(pos, "#elseifdef") {
                 pos += 10;
                 if ifs[depth] <= 0 {
                     return self.err(line, "#elseifdef does not have a matching #if.");
@@ -796,7 +774,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
                 line = line2;
                 continue;
             }
-            if self.starts_with(pos, "#else") {
+            if self.match_directive(pos, "#else") {
                 pos += 5;
                 if ifs[depth] <= 0 {
                     return self.err(line, "#else does not have a matching #if.");
@@ -804,7 +782,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
                 ifs[depth] = next_else_ifdef_state(ifs[depth]);
                 continue;
             }
-            if self.starts_with(pos, "#endif") {
+            if self.match_directive(pos, "#endif") {
                 pos += 6;
                 if ifs[depth] <= 0 {
                     return self.err(line, "#endif does not have a matching #if.");
@@ -851,11 +829,11 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
         pos: usize,
         line: usize,
         stopset: &[char],
-    ) -> (String, usize, usize, usize, NameSpan) {
+    ) -> (String, usize, usize, usize, SourceSpan) {
         self.last_after_source_map.clear();
         let (i, mut line2, ok) = self.skip(pos, line);
         if !ok {
-            return (String::new(), i, line2, line, NameSpan::default());
+            return (String::new(), i, line2, line, SourceSpan::default());
         }
         let name_line = line2;
         let mut j = i;
@@ -873,7 +851,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
             self.last_after_source_map = self.source_map.range(i..j).copied().collect();
             self.span_from_offsets(i, name_end, name_line)
         } else {
-            NameSpan::default()
+            SourceSpan::default()
         };
         (self.text.range(i..j).collect(), j, line2, name_line, span)
     }

@@ -1,6 +1,6 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::pybacked::PyBackedBytes;
+use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::types::{PyAny, PyDict};
 use std::collections::HashMap;
 
@@ -165,8 +165,8 @@ pub struct CompileContext {
     pub scn_list: Vec<String>,
     pub scene_display_names: HashMap<String, String>,
     pub inc_list: Vec<String>,
-    pub source_texts: HashMap<String, String>,
-    pub original_sources: Vec<(String, Vec<u8>, bool)>,
+    pub source_texts: HashMap<String, PyBackedStr>,
+    pub original_sources: Vec<(String, PyBackedBytes, bool)>,
     pub utf8: bool,
     pub debug_outputs: bool,
     pub lzss_mode: bool,

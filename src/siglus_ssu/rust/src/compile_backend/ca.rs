@@ -1,5 +1,5 @@
 use super::frontend_common::{
-    CaseMode, SingleQuoteMode, SourcePoint, TextCommentOptions, next_else_ifdef_state,
+    CaseMode, SingleQuoteMode, SourcePoint, SourceSpan, TextCommentOptions, next_else_ifdef_state,
     next_elseif_ifdef_state, scan_text_comments,
 };
 use super::ia::IaData;
@@ -91,6 +91,10 @@ impl<T> Default for NameTree<T> {
 pub type ReplaceTree = NameTree<Arc<Replacement>>;
 
 impl NameTree<Arc<Replacement>> {
+    pub fn is_empty(&self) -> bool {
+        self.root.children.is_none() && self.root.value.is_none()
+    }
+
     pub fn add(&mut self, replacement: Replacement) {
         let name = replacement.name.chars().rev().collect::<Vec<_>>();
         if let Some(entry) = self.entry(&name) {
@@ -195,7 +199,16 @@ pub struct File1Result {
     pub source_map: Vec<Option<SourcePoint>>,
 }
 
+impl File1Result {
+    pub fn has_directives(&self) -> bool {
+        ["#ifdef", "#else", "#endif", "#inc_"]
+            .iter()
+            .any(|directive| self.text.contains(directive))
+    }
+}
+
 pub struct File2Result {
+    pub directives: Vec<(&'static str, SourceSpan)>,
     pub scene_text: String,
     pub inc_text: String,
     pub stats: PreprocessStats,
@@ -377,17 +390,6 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         Err(())
     }
 
-    fn check_str(chars: &[char], pos: usize, needle: &str) -> Option<usize> {
-        let mut i = pos;
-        for expected in needle.chars() {
-            if chars.get(i) != Some(&expected) {
-                return None;
-            }
-            i += 1;
-        }
-        Some(i)
-    }
-
     fn is_word_start(ch: char) -> bool {
         ch == '_' || ch == '@' || ch.is_ascii_alphabetic() || is_zen(ch)
     }
@@ -447,12 +449,10 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         ia_data: &IaData,
     ) -> Result<File2Result, ()> {
         let text = input.text.as_str();
-        if !["#ifdef", "#else", "#endif", "#inc_"]
-            .iter()
-            .any(|directive| text.contains(directive))
-        {
+        if !input.has_directives() {
             self.current_line = 1 + text.bytes().filter(|byte| *byte == b'\n').count();
             return Ok(File2Result {
+                directives: Vec::new(),
                 scene_text: input.text,
                 inc_text: String::new(),
                 stats: PreprocessStats::default(),
@@ -475,6 +475,19 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         let mut i = 0usize;
         let mut excluded_line = false;
         let source_at = |pos: usize| source_map.get(pos).copied().flatten();
+        let mut directives = Vec::new();
+        let mut directive_end = |pos: usize, needle: &'static str| {
+            let end = pos + needle.len();
+            if !chars.get(pos..end)?.iter().copied().eq(needle.chars()) {
+                return None;
+            }
+            if let Some(points) = source_map.get(pos..end)
+                && let Some(span) = SourceSpan::from_points(points.iter())
+            {
+                directives.push((needle, span));
+            }
+            Some(end)
+        };
 
         while chars[i] != '\0' {
             let ch = chars[i];
@@ -545,7 +558,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
             } else if ch == '"' {
                 string_state = 4;
             } else if ch == '#' {
-                if let Some(j) = Self::check_str(&chars, i, "#ifdef") {
+                if let Some(j) = directive_end(i, "#ifdef") {
                     let Some((next, word)) = Self::check_word(&chars, j) else {
                         return self.error(self.current_line, "Missing word after #ifdef.");
                     };
@@ -567,7 +580,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                     i = next;
                     continue;
                 }
-                if let Some(j) = Self::check_str(&chars, i, "#elseifdef") {
+                if let Some(j) = directive_end(i, "#elseifdef") {
                     if ifs[depth] <= 0 {
                         return self.error(
                             self.current_line,
@@ -588,7 +601,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                     i = next;
                     continue;
                 }
-                if let Some(j) = Self::check_str(&chars, i, "#else") {
+                if let Some(j) = directive_end(i, "#else") {
                     if ifs[depth] <= 0 {
                         return self
                             .error(self.current_line, "#else does not have a matching #if.");
@@ -600,7 +613,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                     i = j;
                     continue;
                 }
-                if let Some(j) = Self::check_str(&chars, i, "#endif") {
+                if let Some(j) = directive_end(i, "#endif") {
                     if ifs[depth] <= 0 {
                         return self
                             .error(self.current_line, "#endif does not have a matching #if.");
@@ -612,7 +625,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                     i = j;
                     continue;
                 }
-                if let Some(j) = Self::check_str(&chars, i, "#inc_start") {
+                if let Some(j) = directive_end(i, "#inc_start") {
                     if COLLECT_STATS {
                         stats.inc_start += 1;
                     }
@@ -620,7 +633,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                     i = j;
                     continue;
                 }
-                if let Some(j) = Self::check_str(&chars, i, "#inc_end") {
+                if let Some(j) = directive_end(i, "#inc_end") {
                     if !in_inc {
                         return self.error(
                             self.current_line,
@@ -687,6 +700,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
             };
         }
         Ok(File2Result {
+            directives,
             scene_text: out,
             inc_text: inc,
             stats,
@@ -1086,7 +1100,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
     pub fn analyze_line(&mut self, input: &str, replace_tree: &ReplaceTree) -> Result<String, ()> {
         self.current_line = 1;
         self.macro_templates.clear();
-        if replace_tree.root.children.is_none() && replace_tree.root.value.is_none() {
+        if replace_tree.is_empty() {
             let input = input.split('\0').next().unwrap_or_default();
             self.current_line += input.bytes().filter(|byte| *byte == b'\n').count();
             return Ok(input.to_owned());

@@ -337,7 +337,7 @@ impl<'lex, 'src> SyntaxAnalyzer<'lex, 'src> {
         Ok(())
     }
 
-    pub fn analyze(&mut self, iad: &mut IaData) -> Result<AstNode<'src>, ()> {
+    pub fn analyze(&mut self, iad: &mut IaData) -> Result<AstNode<'src>, Box<AstNode<'src>>> {
         self.last = None;
         self.warnings.clear();
         let session = Box::new(SyntaxSession { syntax: self, iad });
@@ -345,7 +345,9 @@ impl<'lex, 'src> SyntaxAnalyzer<'lex, 'src> {
         let (result, session) = executor.clone().run(session.parse_root(executor));
         let SyntaxSession { syntax, iad } = *session;
         let root = result?;
-        syntax.validate(iad)?;
+        if syntax.validate(iad).is_err() {
+            return Err(Box::new(root));
+        }
         Ok(root)
     }
 }
@@ -467,16 +469,16 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
     async fn parse_root(
         mut self: Box<Self>,
         executor: Executor<'a>,
-    ) -> (Result<AstNode<'src>, ()>, Box<Self>) {
+    ) -> (Result<AstNode<'src>, Box<AstNode<'src>>>, Box<Self>) {
         let result = {
             let mut index = 0usize;
             let mut statements = Vec::new();
             while self.syntax.atom_type(index) != self.syntax.codes.la.eof {
-                let Some((next, statement)) = parse_try!(
-                    self,
+                let Ok(Some((next, statement))) =
                     parse_step!(self, executor, parse_sentence(index = index))
-                ) else {
-                    return (self.syntax.fail("TNMSERR_SA_SENTENCE_ILLEGAL", index), self);
+                else {
+                    let partial = self.syntax.node(0, AstPayload::Root(statements));
+                    return (Err(Box::new(partial)), self);
                 };
                 statements.push(statement);
                 index = next;

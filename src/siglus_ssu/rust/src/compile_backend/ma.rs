@@ -15,17 +15,17 @@ pub struct SemanticErrorInfo {
     pub qname: Option<String>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SourceBindingKind {
     Command,
     LocalCommand,
     Property,
     LocalProperty,
-    CallProperty,
-    Element,
+    CallProperty(i32),
+    Element(i32, i32),
 }
 
-pub type SourceBinding = (SourceBindingKind, String, bool, bool);
+pub type SourceBinding = (SourceBindingKind, bool, bool);
 
 pub struct SemanticAnalyzer<'a> {
     pub ia_data: &'a mut IaData,
@@ -36,7 +36,7 @@ pub struct SemanticAnalyzer<'a> {
     pub current_call_property_count: i32,
     pub total_call_property_count: i32,
     command_in: bool,
-    pub bindings: Option<HashMap<i32, SourceBinding>>,
+    pub bindings: Option<Vec<Option<SourceBinding>>>,
     call_bindings: HashMap<String, i32>,
 }
 
@@ -60,40 +60,26 @@ impl<'a> SemanticAnalyzer<'a> {
         }
     }
 
-    fn record_binding(&mut self, atom_id: i32, parent: &str, info: &ElementInfo) {
+    fn record_binding(&mut self, atom_id: i32, parent: i32, info: &ElementInfo) {
         let Some(bindings) = self.bindings.as_mut() else {
             return;
         };
-        let (kind, identity) = if info.origin == "sys" {
-            (
-                SourceBindingKind::Element,
-                format!("{parent}:{}", info.code),
-            )
+        let kind = if info.origin == "sys" {
+            SourceBindingKind::Element(parent, info.code)
         } else if info.kind == ElementKind::Command {
-            (
-                if parent == self.codes.forms.global.name {
-                    SourceBindingKind::Command
-                } else {
-                    SourceBindingKind::LocalCommand
-                },
-                info.name.clone(),
-            )
-        } else if parent == self.codes.forms.call.name {
-            (
-                SourceBindingKind::CallProperty,
-                self.call_bindings[&info.name].to_string(),
-            )
+            if parent == self.codes.forms.global.code {
+                SourceBindingKind::Command
+            } else {
+                SourceBindingKind::LocalCommand
+            }
+        } else if parent == self.codes.forms.call.code {
+            SourceBindingKind::CallProperty(self.call_bindings[&info.name])
+        } else if parent == self.codes.forms.global.code {
+            SourceBindingKind::Property
         } else {
-            (
-                if parent == self.codes.forms.global.name {
-                    SourceBindingKind::Property
-                } else {
-                    SourceBindingKind::LocalProperty
-                },
-                info.name.clone(),
-            )
+            SourceBindingKind::LocalProperty
         };
-        bindings.insert(atom_id, (kind, identity, false, false));
+        bindings[atom_id as usize] = Some((kind, false, false));
     }
 
     fn fail<T>(
@@ -462,7 +448,7 @@ impl<'a> SemanticAnalyzer<'a> {
         element.parent_form = parent_form;
         element.form = info.form.unwrap_or(self.codes.forms.void.code);
         if let Some(atom) = element.name_atom.as_ref() {
-            self.record_binding(atom.id, parent, &info);
+            self.record_binding(atom.id, parent_form, &info);
         }
         Ok(info)
     }
@@ -578,7 +564,7 @@ impl<'a> SemanticAnalyzer<'a> {
                 first,
                 selection,
                 move |analyzer: &mut Self,
-                      parent: &str,
+                      _: &str,
                       parent_form: i32,
                       element: &mut ElementPart<'src>| {
                     element.element_code = info.code;
@@ -589,7 +575,7 @@ impl<'a> SemanticAnalyzer<'a> {
                     element.parent_form = parent_form;
                     element.form = info.form.unwrap_or(analyzer.codes.forms.void.code);
                     if let Some(atom) = element.name_atom.as_ref() {
-                        analyzer.record_binding(atom.id, parent, &info);
+                        analyzer.record_binding(atom.id, parent_form, &info);
                     }
                     Ok(info)
                 },
@@ -677,15 +663,20 @@ impl<'a> SemanticAnalyzer<'a> {
         Ok(form)
     }
 
-    pub fn analyze<'src>(&mut self, root: AstNode<'src>) -> Result<AstNode<'src>, ()> {
+    pub fn analyze<'src>(
+        &mut self,
+        root: AstNode<'src>,
+    ) -> Result<AstNode<'src>, Box<AstNode<'src>>> {
         self.last = None;
         let executor = Executor::new();
         let session = Box::new(SemanticSession { analyzer: self });
         let (result, (root, _selection), _session) = executor
             .clone()
             .run(session.analyze_node(executor, root, false));
-        result?;
-        Ok(root)
+        match result {
+            Ok(_) => Ok(root),
+            Err(()) => Err(Box::new(root)),
+        }
     }
 }
 
@@ -983,15 +974,11 @@ impl<'a, 'data: 'a> SemanticSession<'a, 'data> {
                 )
             );
             if let Some(bindings) = self.analyzer.bindings.as_mut() {
-                bindings.insert(
-                    parameter.name_atom.id,
-                    (
-                        SourceBindingKind::CallProperty,
-                        parameter.property_id.to_string(),
-                        true,
-                        true,
-                    ),
-                );
+                bindings[parameter.name_atom.id as usize] = Some((
+                    SourceBindingKind::CallProperty(parameter.property_id),
+                    true,
+                    true,
+                ));
             }
             Ok(())
         };
@@ -1042,15 +1029,8 @@ impl<'a, 'data: 'a> SemanticSession<'a, 'data> {
                         )
                     );
                     if let Some(bindings) = self.analyzer.bindings.as_mut() {
-                        bindings.insert(
-                            name_atom.id,
-                            (
-                                SourceBindingKind::CallProperty,
-                                property_id.to_string(),
-                                true,
-                                false,
-                            ),
-                        );
+                        bindings[name_atom.id as usize] =
+                            Some((SourceBindingKind::CallProperty(*property_id), true, false));
                     }
                     self.analyzer.codes.forms.void.code
                 }
@@ -1068,10 +1048,7 @@ impl<'a, 'data: 'a> SemanticSession<'a, 'data> {
                         } else {
                             SourceBindingKind::LocalCommand
                         };
-                        bindings.insert(
-                            header.name_atom.id,
-                            (kind, header.name.to_owned(), true, false),
-                        );
+                        bindings[header.name_atom.id as usize] = Some((kind, true, false));
                     }
                     for parameter in parameters {
                         semantic_try!(

@@ -2466,6 +2466,7 @@ def extract_pck(
             decompile=decompile,
             emit_text=dat_txt,
             publish_dat=publish_scene if decompile else None,
+            scene_sizes=(size for _, size in data_entries),
         )
         failed_paths = result["failed_paths"]
         disam_fail_cnt = len(failed_paths)

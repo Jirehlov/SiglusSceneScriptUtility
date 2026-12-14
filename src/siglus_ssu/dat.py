@@ -7,6 +7,7 @@ import time
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from itertools import chain, islice
 import siglus_ssu as _runtime
 from .path_policy import read_file_stat, resolve_read_path, validate_input_paths
 from . import const as C
@@ -557,7 +558,7 @@ def _write_decompiled_ss(dat_path, bundle, out_dir, hints):
 
 
 def process_dat_output_items(
-    items, stats, decompile=False, *, emit_text=True, publish_dat=None
+    items, stats, decompile=False, *, emit_text=True, publish_dat=None, scene_sizes=()
 ):
     from .parallel import get_max_workers
 
@@ -572,38 +573,66 @@ def process_dat_output_items(
     annotation_budget = _DECOMPILE_CACHE_BYTES if decompile and not emit_text else None
     disassembly_finished = False
 
-    def ordered_results(executor, work, jobs):
+    def ordered_results(executor):
         if executor is None:
-            for _, args in jobs:
-                yield work(*args)
+            for args in disassembly_jobs(items):
+                yield disassemble(*args)
             return
         pending = deque()
         queue_limit = (2 if emit_text else 4) * workers
+        byte_limit = 16 * 1024 * 1024
         queued_bytes = 0
-        for size, args in jobs:
+        source = iter(items)
+        priority = None
+        if not emit_text and publish_dat is not None:
+            sizes = list(islice(scene_sizes, queue_limit * 4))
+            largest = max(sizes, default=0)
+            if largest * workers > sum(sizes) and 2 * largest <= byte_limit:
+                index = sizes.index(largest)
+                if index >= workers:
+                    preview = deque(islice(source, index + 1))
+                    item = preview[-1]
+                    priority = (
+                        item,
+                        executor.submit(
+                            disassemble, item.copy(), annotation_budget, b""
+                        ),
+                    )
+                    source = chain(
+                        (preview.popleft() for _ in range(len(preview))), source
+                    )
+                    queued_bytes = largest
+                    queue_limit -= 1
+        for args in disassembly_jobs(source):
+            if priority is not None and args[0] is priority[0]:
+                pending.append((priority[1], largest))
+                priority = None
+                queue_limit += 1
+                continue
+            size = len(args[0]["blob"])
             while pending and (
-                len(pending) >= queue_limit or queued_bytes + size > 16 * 1024 * 1024
+                len(pending) >= queue_limit or queued_bytes + size > byte_limit
             ):
                 future, used = pending.popleft()
                 queued_bytes -= used
                 yield future.result()
-            pending.append((executor.submit(work, *args), size))
+            pending.append((executor.submit(disassemble, *args), size))
             queued_bytes += size
         while pending:
             future, _ = pending.popleft()
             yield future.result()
 
-    def disassembly_jobs():
+    def disassembly_jobs(source):
         last_context = None
         pack_bytes = b""
-        for item in items:
+        for item in source:
             name = os.path.basename(item["dat_path"])
             write_status(f"Disassembling {name} ...")
             context = item.get("pack_context")
             if emit_text and context is not last_context:
                 pack_bytes = _pack_context_bytes(context)
                 last_context = context
-            yield len(item["blob"]), (item, annotation_budget, pack_bytes)
+            yield item, annotation_budget, pack_bytes
 
     def disassemble(item, budget, pack_bytes):
         if publish_dat is not None:
@@ -649,7 +678,7 @@ def process_dat_output_items(
 
     def iter_bundles(executor):
         nonlocal annotation_budget, disassembly_finished
-        results = ordered_results(executor, disassemble, disassembly_jobs())
+        results = ordered_results(executor)
         while True:
             started = time.perf_counter()
             result = next(results, None)

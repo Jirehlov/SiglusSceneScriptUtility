@@ -58,6 +58,36 @@ pub struct SourcePoint {
     pub read_origin: u32,
 }
 
+#[derive(Clone, Default)]
+pub struct SourceSpan {
+    pub source_id: isize,
+    pub line: usize,
+    pub start_char: usize,
+    pub end_char: usize,
+}
+
+impl SourceSpan {
+    pub fn from_points<'a>(points: impl Iterator<Item = &'a Option<SourcePoint>>) -> Option<Self> {
+        let mut points = points.flatten();
+        let first = points.next()?;
+        let mut left = first.column;
+        let mut right = first.column;
+        for point in points {
+            if point.line != first.line || point.source_id != first.source_id {
+                return None;
+            }
+            left = left.min(point.column);
+            right = right.max(point.column);
+        }
+        Some(Self {
+            source_id: first.source_id as isize,
+            line: first.line as usize,
+            start_char: left as usize,
+            end_char: right as usize + 1,
+        })
+    }
+}
+
 pub struct TextCommentResult {
     pub text: String,
     pub source_map: Option<Vec<Option<SourcePoint>>>,

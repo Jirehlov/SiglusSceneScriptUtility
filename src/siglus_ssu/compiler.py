@@ -934,6 +934,13 @@ def _native_compile_config(
 ):
     if not args.tmp_dir and not args.debug:
         tmp_dir = ""
+    source_texts = ctx.get("source_texts") or {}
+    if cached_scenes:
+        source_texts = {
+            name: text
+            for name, text in source_texts.items()
+            if ascii_lower(name) not in cached_scenes
+        }
     scene_display_names = {}
     for scn_name in ctx.get("scn_list") or []:
         scene_display_names[os.path.basename(str(scn_name))] = format_scene_name(
@@ -966,7 +973,7 @@ def _native_compile_config(
             "scn_list": ctx.get("scn_list") or [],
             "scene_display_names": scene_display_names,
             "inc_list": ctx.get("inc_list") or [],
-            "source_texts": ctx.get("source_texts") or {},
+            "source_texts": source_texts,
             "original_sources": ctx["original_sources"],
             "utf8": bool(ctx.get("utf8")),
             "debug_outputs": bool(ctx.get("debug_outputs")),

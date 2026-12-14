@@ -1,18 +1,18 @@
 use super::ast::{AstNode, AstPayload, Parameter};
 use super::bs::compile_root;
-use super::ca::{CharacterAnalyzer, ReplaceUse};
+use super::ca::{CharacterAnalyzer, ReplaceUse, SceneExpansion};
 use super::codes::RuntimeCodes;
 use super::config::{extract_item, parse_compile_constants};
 use super::form_table::FormTable;
 use super::ia::{IaData, IaScratch, IncAnalyzer, IncSidecar};
 use super::la::{Atom, LexResult, lex_scene_text};
-use super::ma::{SemanticAnalyzer, SourceBindingKind};
+use super::ma::{SemanticAnalyzer, SourceBinding, SourceBindingKind};
 use super::sa::SyntaxAnalyzer;
 use pyo3::exceptions::{PyOverflowError, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 struct LspDefinition<'a> {
     name: String,
@@ -28,17 +28,28 @@ struct LspDefinition<'a> {
     end_char: isize,
 }
 
-struct LspOccurrence<'a> {
+struct LspSymbol<'a> {
     symbol_id: String,
     path: &'a PyBackedStr,
-    line: usize,
-    start_char: usize,
-    end_char: usize,
     kind: &'static str,
     semantic_type: &'static str,
     name: String,
     definition: bool,
     renamable: bool,
+}
+
+struct LspOccurrence {
+    symbol: usize,
+    line: usize,
+    start_char: usize,
+    end_char: usize,
+}
+
+#[derive(Default)]
+struct Occurrences<'a> {
+    symbols: Vec<LspSymbol<'a>>,
+    positions: Vec<LspOccurrence>,
+    unmapped: Vec<String>,
 }
 
 struct SourceToken<'a> {
@@ -166,28 +177,29 @@ fn token_span_from_atom<'a>(
     })
 }
 
-fn binding_symbol_id(path_identity: &str, kind: &SourceBindingKind, identity: &str) -> String {
-    let prefix = match kind {
-        SourceBindingKind::Command => "cmd:",
-        SourceBindingKind::LocalCommand => "cmdlocal:",
-        SourceBindingKind::Property => "gprop:",
-        SourceBindingKind::LocalProperty => "lproplocal:",
-        SourceBindingKind::CallProperty => "cproplocal:",
-        SourceBindingKind::Element => "element:",
-    };
-    let mut symbol_id = if matches!(
-        kind,
-        SourceBindingKind::LocalCommand
-            | SourceBindingKind::LocalProperty
-            | SourceBindingKind::CallProperty
-    ) {
-        format!("{prefix}{path_identity}:{identity}")
-    } else {
-        format!("{prefix}{identity}")
-    };
-    let start = symbol_id.len() - identity.len();
-    symbol_id[start..].make_ascii_lowercase();
-    symbol_id
+fn binding_symbol_id(
+    path_identity: &str,
+    kind: SourceBindingKind,
+    name: &str,
+    codes: &RuntimeCodes,
+) -> String {
+    match kind {
+        SourceBindingKind::Command => format!("cmd:{}", name.to_ascii_lowercase()),
+        SourceBindingKind::LocalCommand => {
+            format!("cmdlocal:{path_identity}:{}", name.to_ascii_lowercase())
+        }
+        SourceBindingKind::Property => format!("gprop:{}", name.to_ascii_lowercase()),
+        SourceBindingKind::LocalProperty => {
+            format!("lproplocal:{path_identity}:{}", name.to_ascii_lowercase())
+        }
+        SourceBindingKind::CallProperty(id) => format!("cproplocal:{path_identity}:{id}"),
+        SourceBindingKind::Element(form, code) => {
+            format!(
+                "element:{}:{code}",
+                codes.form_names[form as usize].to_ascii_lowercase()
+            )
+        }
+    }
 }
 
 fn macro_symbol_id(kind: &str, name: &str) -> String {
@@ -377,103 +389,89 @@ struct CollectOccurrencesInput<'a, 'p> {
     lex: &'a LexResult,
     source_files: &'a SourceFiles<'p, 'a>,
     path_identity: &'a str,
-    bindings: &'a HashMap<i32, super::ma::SourceBinding>,
+    bindings: &'a [Option<SourceBinding>],
     replace_uses: &'a [ReplaceUse],
     inc_replace_uses: &'a [ReplaceUse],
     document_symbols: &'a [LspDefinition<'p>],
 }
 
-fn collect_occurrences<'p>(
-    input: CollectOccurrencesInput<'_, 'p>,
-) -> (Vec<LspOccurrence<'p>>, Vec<String>) {
-    let mut out = Vec::new();
-    let mut unmapped_bindings = Vec::new();
-    let mut seen = HashSet::new();
+fn collect_occurrences<'p>(input: CollectOccurrencesInput<'_, 'p>) -> Occurrences<'p> {
+    let mut out = Occurrences::default();
+    let mut binding_indices = HashMap::new();
     let mut append = |token: Option<SourceToken<'_>>,
-                      symbol_id: String,
+                      binding: Option<(i32, SourceBinding)>,
+                      symbol_id: &dyn Fn() -> String,
                       kind: &'static str,
                       semantic_type: &'static str,
                       declaration: bool,
                       renamable: bool| {
         let Some(token) = token else {
-            unmapped_bindings.push(symbol_id);
+            out.unmapped.push(symbol_id());
             return;
         };
         let Some((path, line)) = input.source_files.get(token.source_id, token.line) else {
-            unmapped_bindings.push(symbol_id);
+            out.unmapped.push(symbol_id());
             return;
         };
         if !token_matches_text(line, &token) {
-            unmapped_bindings.push(symbol_id);
+            out.unmapped.push(symbol_id());
             return;
         }
-        if !seen.insert((
-            path.as_str(),
-            token.line,
-            token.start_char,
-            token.end_char,
-            symbol_id.clone(),
-            declaration,
-        )) {
-            return;
-        }
-        out.push(LspOccurrence {
-            symbol_id,
-            path,
+        let mut add_symbol = || {
+            let index = out.symbols.len();
+            out.symbols.push(LspSymbol {
+                symbol_id: symbol_id(),
+                path,
+                kind,
+                semantic_type,
+                name: token.text.to_owned(),
+                definition: declaration,
+                renamable,
+            });
+            index
+        };
+        let symbol = match binding {
+            Some(key) => *binding_indices
+                .entry((token.source_id, key))
+                .or_insert_with(add_symbol),
+            None => add_symbol(),
+        };
+        out.positions.push(LspOccurrence {
+            symbol,
             line: token.line,
             start_char: token.start_char,
             end_char: token.end_char,
-            kind,
-            semantic_type,
-            name: token.text.to_owned(),
-            definition: declaration,
-            renamable,
         });
     };
-    let codes = &input.project.base_ia.codes.la;
+    let codes = &input.project.base_ia.codes;
     let mut declaration_positions = None;
     for atom in &input.lex.atom_list {
-        if atom.atom_type == codes.unknown
-            && let Some((kind, identity, declaration, parameter)) = input.bindings.get(&atom.id)
+        if atom.atom_type == codes.la.unknown
+            && let Some(&Some(binding)) = input.bindings.get(atom.id as usize)
         {
-            let name = input
-                .lex
-                .unknown_list
-                .get(atom.opt.max(0) as usize)
-                .map(String::as_str)
-                .unwrap_or("");
-            let token = token_span_from_atom(input.lex, atom, name);
-            let semantic_type = if *kind == SourceBindingKind::Element {
-                "element"
-            } else if *parameter {
-                "parameter"
-            } else if matches!(
-                *kind,
-                SourceBindingKind::Command | SourceBindingKind::LocalCommand
-            ) {
-                "function"
-            } else {
-                "variable"
+            let (kind, declaration, parameter) = binding;
+            let name = &input.lex.unknown_list[atom.opt as usize];
+            let (category, semantic_type) = match kind {
+                SourceBindingKind::Element(..) => ("property", "element"),
+                SourceBindingKind::Command | SourceBindingKind::LocalCommand => {
+                    ("command", "function")
+                }
+                _ if parameter => ("property", "parameter"),
+                _ => ("property", "variable"),
             };
             append(
-                token,
-                binding_symbol_id(input.path_identity, kind, identity),
-                if matches!(
-                    *kind,
-                    SourceBindingKind::Command | SourceBindingKind::LocalCommand
-                ) {
-                    "command"
-                } else {
-                    "property"
-                },
+                token_span_from_atom(input.lex, atom, name),
+                Some((atom.opt, binding)),
+                &|| binding_symbol_id(input.path_identity, kind, name, codes),
+                category,
                 semantic_type,
-                *declaration,
-                *kind != SourceBindingKind::Element,
+                declaration,
+                !matches!(kind, SourceBindingKind::Element(..)),
             );
-        } else if atom.atom_type == codes.label || atom.atom_type == codes.z_label {
+        } else if atom.atom_type == codes.la.label || atom.atom_type == codes.la.z_label {
             let name = label_name(
                 input.lex,
-                if atom.atom_type == codes.z_label {
+                if atom.atom_type == codes.la.z_label {
                     atom.subopt
                 } else {
                     atom.opt
@@ -481,7 +479,7 @@ fn collect_occurrences<'p>(
                 .max(0) as usize,
             );
             let token = token_span_from_atom(input.lex, atom, &name);
-            let symbol_id = if atom.atom_type == codes.z_label {
+            let symbol_id = if atom.atom_type == codes.la.z_label {
                 label_symbol_id(input.path_identity, &format!("#z{}", atom.opt))
             } else {
                 label_symbol_id(input.path_identity, &name)
@@ -500,15 +498,25 @@ fn collect_occurrences<'p>(
                     token.start_char as isize,
                 ))
             });
-            append(token, symbol_id, "label", "variable", declaration, false);
+            append(
+                token,
+                None,
+                &|| symbol_id.clone(),
+                "label",
+                "variable",
+                declaration,
+                false,
+            );
         }
     }
     for item in input.inc_replace_uses.iter().chain(input.replace_uses) {
         let (kind, source_id) = &item.declaration;
-        let symbol_id = if *source_id == 0 {
-            local_macro_symbol_id(kind, input.path_identity, &item.name)
-        } else {
-            macro_symbol_id(kind, &item.name)
+        let symbol_id = || {
+            if *source_id == 0 {
+                local_macro_symbol_id(kind, input.path_identity, &item.name)
+            } else {
+                macro_symbol_id(kind, &item.name)
+            }
         };
         append(
             Some(SourceToken {
@@ -518,7 +526,8 @@ fn collect_occurrences<'p>(
                 end_char: item.end_char,
                 source_id: item.source_id,
             }),
-            symbol_id,
+            None,
+            &symbol_id,
             "macro",
             "macro",
             false,
@@ -532,12 +541,15 @@ fn collect_occurrences<'p>(
         {
             continue;
         }
-        out.push(LspOccurrence {
-            symbol_id: record.symbol_id.clone(),
-            path: record.path,
+        out.positions.push(LspOccurrence {
+            symbol: out.symbols.len(),
             line: record.line - 1,
             start_char: record.start_char as usize,
             end_char: record.end_char as usize,
+        });
+        out.symbols.push(LspSymbol {
+            symbol_id: record.symbol_id.clone(),
+            path: record.path,
             kind: "macro",
             semantic_type: "macro",
             name: record.name.clone(),
@@ -545,28 +557,33 @@ fn collect_occurrences<'p>(
             renamable: false,
         });
     }
-    out.sort_by(|left, right| {
+    let key = |item: &LspOccurrence| {
+        let symbol = &out.symbols[item.symbol];
         (
-            left.path.as_str(),
-            left.line,
-            left.start_char,
-            left.end_char,
-            &left.symbol_id,
+            symbol.path.as_str(),
+            item.line,
+            item.start_char,
+            item.end_char,
+            symbol.symbol_id.as_str(),
         )
-            .cmp(&(
-                right.path.as_str(),
-                right.line,
-                right.start_char,
-                right.end_char,
-                &right.symbol_id,
-            ))
+    };
+    out.positions.sort_by_key(key);
+    let mut previous = [None, None];
+    out.positions.retain(|item| {
+        let symbol = &out.symbols[item.symbol];
+        if symbol.definition && symbol.kind == "macro" {
+            return true;
+        }
+        let marker = key(item);
+        previous[symbol.definition as usize].replace(marker) != Some(marker)
     });
-    (out, unmapped_bindings)
+    out
 }
 
 fn add_inline_inc_definitions<'a>(
     document_symbols: &mut Vec<LspDefinition<'a>>,
     sidecar: &IncSidecar,
+    codes: &RuntimeCodes,
     source_files: &SourceFiles<'a, '_>,
     path_identity: &str,
 ) {
@@ -587,12 +604,13 @@ fn add_inline_inc_definitions<'a>(
             } else {
                 binding_symbol_id(
                     path_identity,
-                    &if decl.kind == "command" {
+                    if decl.kind == "command" {
                         SourceBindingKind::LocalCommand
                     } else {
                         SourceBindingKind::LocalProperty
                     },
                     &decl.name,
+                    codes,
                 )
             },
             atom_id: -1,
@@ -671,12 +689,144 @@ fn string_kinds(root: &AstNode<'_>, project: &NativeLspProject, count: usize) ->
 }
 
 type DocumentToken = (String, usize, usize, usize, &'static str);
-type ReadFlagSpans = Vec<Vec<(usize, usize, usize)>>;
+#[pyclass(frozen)]
+struct NativeLspTokens {
+    tokens: Vec<DocumentToken>,
+}
 
+#[pymethods]
+impl NativeLspTokens {
+    fn source_token_at(
+        &self,
+        line: usize,
+        character: usize,
+    ) -> Option<(&str, usize, usize, &'static str)> {
+        let index = self.tokens.partition_point(|token| token.1 < line);
+        let mut boundary = None;
+        for (text, row, start, end, kind) in &self.tokens[index..] {
+            if *row != line {
+                break;
+            }
+            if matches!(*kind, "string" | "dialogue" | "speakerName") {
+                continue;
+            }
+            let token = (text.as_str(), *start, *end, *kind);
+            if *start <= character && character < *end {
+                return Some(token);
+            }
+            if character == *end {
+                boundary = Some(token);
+            }
+        }
+        boundary
+    }
+
+    fn semantic_tokens(
+        &self,
+        py: Python<'_>,
+        text: &str,
+        encoding: &str,
+        types: HashMap<String, usize>,
+        styles: Vec<Option<(usize, usize)>>,
+        positions: &[u8],
+    ) -> Vec<usize> {
+        py.detach(|| {
+            let mut strings = Vec::new();
+            let mut keywords = Vec::new();
+            for &(_, line, start, end, kind) in &self.tokens {
+                match kind {
+                    "string" | "dialogue" | "speakerName" => strings.push((line, start, end, kind)),
+                    "keyword" | "type" => keywords.push((line, start, end, kind)),
+                    _ => {}
+                }
+            }
+            strings.sort_unstable();
+            keywords.sort_by_key(|&(line, start, ..)| (line, start));
+            let mut selected = BTreeMap::new();
+            let mut add = |line, start, end, style| {
+                if start >= end {
+                    return;
+                }
+                if let Some((&(prev_line, _), &(prev_end, _))) =
+                    selected.range(..(line, end)).next_back()
+                    && prev_line == line
+                    && prev_end > start
+                {
+                    return;
+                }
+                selected.insert((line, start), (end, style));
+            };
+            for (line, start, end, kind) in strings {
+                if let Some(&id) = types.get(kind) {
+                    add(line, start, end, (id, 0));
+                }
+            }
+            for record in positions.as_chunks::<{ size_of::<[u32; 4]>() }>().0 {
+                let (fields, _) = record.as_chunks::<4>();
+                let field = |index: usize| u32::from_le_bytes(fields[index]) as usize;
+                if let Some(&Some(style)) = styles.get(field(0)) {
+                    add(field(1), field(2), field(3), style);
+                }
+            }
+            for (line, start, end, kind) in keywords {
+                if let Some(&id) = types.get(kind) {
+                    add(line, start, end, (id, 0));
+                }
+            }
+            let lines = text.split('\n').collect::<Vec<_>>();
+            let mut data = Vec::with_capacity(5 * selected.len());
+            let mut prev_line = 0;
+            let mut prev_start = 0;
+            let mut prev_end = 0;
+            let mut prev_units = 0;
+            let mut chars = "".chars();
+            for ((line, start), (end, (id, modifiers))) in selected {
+                let delta = line - prev_line;
+                if delta != 0 || prev_end == 0 {
+                    chars = lines.get(line).copied().unwrap_or("").chars();
+                    prev_end = 0;
+                    prev_units = 0;
+                }
+                let mut advance = |count| {
+                    chars
+                        .by_ref()
+                        .take(count)
+                        .map(|ch| match encoding {
+                            "utf-8" => ch.len_utf8(),
+                            "utf-16" => ch.len_utf16(),
+                            _ => 1,
+                        })
+                        .sum::<usize>()
+                };
+                let column = prev_units + advance(start - prev_end);
+                let width = advance(end - start);
+                if width == 0 {
+                    continue;
+                }
+                let offset = if delta == 0 {
+                    column - prev_start
+                } else {
+                    column
+                };
+                data.extend_from_slice(&[delta, offset, width, id, modifiers]);
+                prev_line = line;
+                prev_start = column;
+                prev_end = end;
+                prev_units = column + width;
+            }
+            data
+        })
+    }
+}
+
+type ReadFlagSpans = Vec<Vec<(usize, usize, usize)>>;
+type AnalysisError = (&'static str, usize, String, Option<String>);
+
+#[derive(Default)]
 struct ScannedScene<'a> {
+    error: Option<AnalysisError>,
     document_symbols: Vec<LspDefinition<'a>>,
-    occurrences: Vec<LspOccurrence<'a>>,
-    unmapped_bindings: Vec<String>,
+    occurrences: Occurrences<'a>,
     read_flag_ranges: Option<ReadFlagSpans>,
     tokens: Vec<DocumentToken>,
 }
@@ -689,20 +839,26 @@ fn scan_document<'a>(
     run_bs: bool,
     read_flags: bool,
 ) -> Option<ScannedScene<'a>> {
+    if text.len() >= u32::MAX as usize {
+        return None;
+    }
     let mut ia_data = project.base_ia.for_scene();
-    let mut ca = CharacterAnalyzer::<false>::new_with_usage_tracking(true);
-    let file1 = match ca.analyze_file_1(text) {
-        Ok(value) => value,
-        Err(()) => {
-            return None;
-        }
+    let mut ca = CharacterAnalyzer::<false>::new_with_usage_tracking(
+        read_flags || !ia_data.replace_tree.is_empty(),
+    );
+    let Ok(mut file1) = ca.analyze_file_1(text) else {
+        return Some(ScannedScene {
+            error: Some(("CA", ca.error_line.max(1), ca.error_str, None)),
+            ..ScannedScene::default()
+        });
     };
-    let file2 = match ca.analyze_file_2_with_stats::<false>(file1, &ia_data) {
-        Ok(value) => value,
-        Err(()) => {
-            return None;
-        }
-    };
+    if !ca.sidecar && (file1.text.len() != text.len() || file1.has_directives()) {
+        ca.sidecar = true;
+        file1 = ca.analyze_file_1(text).ok()?;
+    }
+    let file2 = ca
+        .analyze_file_2_with_stats::<false>(file1, &ia_data)
+        .ok()?;
     let mut scene_sidecar = IncSidecar::default();
     if !file2.inc_text.is_empty() {
         let mut analyzer = IncAnalyzer::new_with_sidecar(
@@ -720,67 +876,86 @@ fn scan_document<'a>(
         scene_sidecar = analyzer.sidecar_data;
     }
     ca.read_flag_origins = read_flags.then(Vec::new);
-    let scene = match ca.analyze_scene_line_with_map(
-        &file2.scene_text,
-        &file2.scene_source_map,
-        &ia_data.replace_tree,
-    ) {
-        Ok(value) => value,
-        Err(()) => {
-            return None;
+    let scene = if ia_data.replace_tree.is_empty() {
+        SceneExpansion {
+            text: file2.scene_text,
+            source_map: file2.scene_source_map,
+            replace_uses: Vec::new(),
         }
+    } else {
+        let expanded = ca
+            .analyze_scene_line_with_map(
+                &file2.scene_text,
+                &file2.scene_source_map,
+                &ia_data.replace_tree,
+            )
+            .ok()?;
+        drop((file2.scene_text, file2.scene_source_map));
+        expanded
     };
-    drop((file2.scene_text, file2.scene_source_map));
     let mut token_texts = Vec::new();
     let mut lex = match lex_scene_text::<true>(
         &scene.text,
         &ia_data.codes.la,
-        Some(&scene.source_map),
+        ca.sidecar.then_some(scene.source_map.as_slice()),
         ca.read_flag_origins.as_deref(),
         run_bs.then_some(&mut token_texts),
     ) {
-        Ok(value) => value,
-        Err(_) => {
-            return None;
+        Ok(lex) => lex,
+        Err(error) if ia_data.replace_tree.is_empty() && file2.directives.is_empty() => {
+            return Some(ScannedScene {
+                error: Some(("LA", error.line, error.message, None)),
+                ..ScannedScene::default()
+            });
         }
+        Err(_) => return None,
     };
     drop((scene.text, scene.source_map, ca));
     let codes = ia_data.codes.clone();
     let mut syntax = SyntaxAnalyzer::new(&lex, &lex.unknown_list, &codes);
-    let root = match syntax.analyze(&mut ia_data) {
-        Ok(value) => value,
-        Err(()) => return None,
-    };
+    let parsed = syntax.analyze(&mut ia_data);
     if run_bs && !syntax.warnings.is_empty() {
         return None;
     }
-    let (root, call_property_names, bindings) = {
-        let mut semantic =
-            SemanticAnalyzer::new(&mut ia_data, &mut lex.str_list, &project.base_ia.codes);
-        semantic.bindings = Some(HashMap::new());
-        match semantic.analyze(root) {
-            Ok(value) => (
-                value,
-                semantic.call_property_names,
-                semantic.bindings.take().unwrap(),
-            ),
-            Err(()) => return None,
+    let mut error = None;
+    let mut bindings = Vec::new();
+    let mut read_flag_atoms = None;
+    let root = match parsed {
+        Err(root) => {
+            let last = syntax.last?;
+            error = Some(("SA", last.atom.line.max(1), last.kind, None));
+            *root
+        }
+        Ok(root) => {
+            let mut semantic =
+                SemanticAnalyzer::new(&mut ia_data, &mut lex.str_list, &project.base_ia.codes);
+            semantic.bindings = Some(vec![None; lex.atom_list.len()]);
+            match semantic.analyze(root) {
+                Err(root) => {
+                    let last = semantic.last?;
+                    error = Some(("MA", last.line.max(1), last.kind, last.qname));
+                    *root
+                }
+                Ok(root) => {
+                    bindings = semantic.bindings.take().unwrap();
+                    let call_property_names = semantic.call_property_names;
+                    if run_bs {
+                        read_flag_atoms = read_flags.then(Vec::new);
+                        compile_root(
+                            &root,
+                            &ia_data,
+                            Vec::new(),
+                            lex.label_list.len(),
+                            call_property_names,
+                            read_flag_atoms.as_mut(),
+                        )
+                        .ok()?;
+                    }
+                    root
+                }
+            }
         }
     };
-    let mut read_flag_atoms = read_flags.then(Vec::new);
-    if run_bs
-        && compile_root(
-            &root,
-            &ia_data,
-            Vec::new(),
-            lex.label_list.len(),
-            call_property_names,
-            read_flag_atoms.as_mut(),
-        )
-        .is_err()
-    {
-        return None;
-    }
     let mut document_symbols = Vec::new();
     let scene_scope = ia_data.codes.forms.scene.name.as_str();
     collect_definitions_node(
@@ -799,6 +974,7 @@ fn scan_document<'a>(
     add_inline_inc_definitions(
         &mut document_symbols,
         &scene_sidecar,
+        &codes,
         &source_files,
         path_identity,
     );
@@ -820,15 +996,38 @@ fn scan_document<'a>(
                 record.end_char = token.end_char as isize;
             }
         }
-        if let Some((kind, identity, _, _)) = bindings.get(&record.atom_id) {
-            record.symbol_id = binding_symbol_id(path_identity, kind, identity);
+        if let Some(&Some((kind, _, _))) = bindings.get(record.atom_id as usize) {
+            record.symbol_id = binding_symbol_id(path_identity, kind, &record.name, &codes);
         } else if matches!(record.kind.as_str(), "label" | "z_label") {
             record.symbol_id = label_symbol_id(path_identity, &record.name);
         }
     }
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity(token_texts.len());
     if run_bs {
-        let kinds = string_kinds(&root, project, lex.str_list.len());
+        for (name, span) in file2.directives.into_iter().chain(scene_sidecar.directives) {
+            if span.source_id != 0 || span.line == 0 {
+                continue;
+            }
+            let token = SourceToken {
+                text: name,
+                line: span.line - 1,
+                start_char: span.start_char,
+                end_char: span.end_char,
+                source_id: span.source_id,
+            };
+            if token_matches_text(source_lines.get(token.line).copied(), &token) {
+                tokens.push((
+                    name.to_owned(),
+                    token.line,
+                    token.start_char,
+                    token.end_char,
+                    "directive",
+                ));
+            }
+        }
+        let kinds = error
+            .is_none()
+            .then(|| string_kinds(&root, project, lex.str_list.len()));
         for (index, text) in token_texts {
             let atom = &lex.atom_list[index];
             let Some(token) = token_span_from_atom(&lex, atom, &text) else {
@@ -838,6 +1037,9 @@ fn scan_document<'a>(
                 continue;
             }
             let kind = if atom.atom_type == codes.la.val_str {
+                let Some(kinds) = &kinds else {
+                    continue;
+                };
                 kinds[atom.opt as usize]
             } else if atom.atom_type == codes.la.label || atom.atom_type == codes.la.z_label {
                 "label"
@@ -851,8 +1053,9 @@ fn scan_document<'a>(
             let span = &lex.atom_span_list[index];
             tokens.push((text, span.line - 1, span.start_char, span.end_char, kind));
         }
+        tokens.sort_by_key(|token| token.1);
     }
-    let (occurrences, unmapped_bindings) = collect_occurrences(CollectOccurrencesInput {
+    let occurrences = collect_occurrences(CollectOccurrencesInput {
         project,
         lex: &lex,
         source_files: &source_files,
@@ -860,7 +1063,11 @@ fn scan_document<'a>(
         bindings: &bindings,
         replace_uses: &scene.replace_uses,
         inc_replace_uses: &scene_sidecar.replace_uses,
-        document_symbols: &document_symbols,
+        document_symbols: if error.is_some() {
+            &[]
+        } else {
+            &document_symbols
+        },
     });
     let read_flag_ranges = read_flag_atoms.map(|atoms| {
         let spans = lex.read_flag_span_list.as_ref().unwrap();
@@ -870,9 +1077,9 @@ fn scan_document<'a>(
             .collect::<Vec<_>>()
     });
     Some(ScannedScene {
+        error,
         document_symbols,
         occurrences,
-        unmapped_bindings,
         read_flag_ranges,
         tokens,
     })
@@ -889,36 +1096,40 @@ type OccurrenceGroup<'a> = (
 );
 
 fn pack_occurrences<'a>(
-    occurrences: &'a [LspOccurrence<'_>],
+    occurrences: &'a Occurrences<'_>,
 ) -> Option<(Vec<OccurrenceGroup<'a>>, Vec<u8>)> {
     let mut group_indices = HashMap::new();
     let mut groups = Vec::new();
-    let mut positions = Vec::with_capacity(occurrences.len() * size_of::<[u32; 4]>());
-    for item in occurrences {
-        let key = (
-            item.symbol_id.as_str(),
-            item.path.as_str(),
-            item.kind,
-            item.semantic_type,
-            item.name.as_str(),
-            item.definition,
-            item.renamable,
-        );
-        let index = *group_indices.entry(key).or_insert_with(|| {
-            let index = groups.len();
-            groups.push((
+    let mut positions = Vec::with_capacity(occurrences.positions.len() * size_of::<[u32; 4]>());
+    let mut indices = vec![None; occurrences.symbols.len()];
+    for position in &occurrences.positions {
+        let index = *indices[position.symbol].get_or_insert_with(|| {
+            let item = &occurrences.symbols[position.symbol];
+            let key = (
                 item.symbol_id.as_str(),
-                item.path,
+                item.path.as_str(),
                 item.kind,
                 item.semantic_type,
                 item.name.as_str(),
                 item.definition,
                 item.renamable,
-            ));
-            index
+            );
+            *group_indices.entry(key).or_insert_with(|| {
+                let index = groups.len();
+                groups.push((
+                    item.symbol_id.as_str(),
+                    item.path,
+                    item.kind,
+                    item.semantic_type,
+                    item.name.as_str(),
+                    item.definition,
+                    item.renamable,
+                ));
+                index
+            })
         });
         positions.extend_from_slice(&u32::try_from(index).ok()?.to_le_bytes());
-        for coordinate in [item.line, item.start_char, item.end_char] {
+        for coordinate in [position.line, position.start_char, position.end_char] {
             positions.extend_from_slice(&i32::try_from(coordinate).ok()?.to_le_bytes());
         }
     }
@@ -941,27 +1152,37 @@ pub fn lsp_scan_document(
         return Ok(None);
     };
     let out = PyDict::new(py);
+    if let Some(error) = &scene.error {
+        out.set_item("error", error)?;
+    }
     if run_bs {
         let records = PyList::empty(py);
         for record in &scene.document_symbols {
             records.append(record_to_py(py, record)?)?;
         }
         out.set_item("document_symbols", records)?;
-        out.set_item("tokens", scene.tokens)?;
+        out.set_item(
+            "native_tokens",
+            NativeLspTokens {
+                tokens: scene.tokens,
+            },
+        )?;
         if let Some(read_flag_ranges) = scene.read_flag_ranges {
             out.set_item("read_flag_ranges", read_flag_ranges)?;
         }
     }
     let records = PyList::empty(py);
     let scene_scope = &project.base_ia.codes.forms.scene.name;
-    for record in scene_commands(&scene.document_symbols, scene_scope) {
-        records.append(record_to_py(py, record)?)?;
+    if scene.error.is_none() {
+        for record in scene_commands(&scene.document_symbols, scene_scope) {
+            records.append(record_to_py(py, record)?)?;
+        }
     }
     out.set_item("commands", records)?;
     let (groups, positions) = py
         .detach(|| pack_occurrences(&scene.occurrences))
         .ok_or_else(|| PyOverflowError::new_err("LSP occurrence positions out of range"))?;
     out.set_item("occurrences", (groups, PyBytes::new(py, &positions)))?;
-    out.set_item("unmapped_bindings", scene.unmapped_bindings)?;
+    out.set_item("unmapped_bindings", scene.occurrences.unmapped)?;
     Ok(Some(out.unbind()))
 }
