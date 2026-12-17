@@ -175,11 +175,9 @@ def _find_loc_import_categories(exe_bytes: bytes, layout):
     return cats
 
 
-def _find_iat_ref_functions(text_sec, iat_va: int, starts=None):
+def _find_iat_ref_functions(text_sec, iat_va: int, starts):
     refs = set()
     text_data = text_sec["data"]
-    if starts is None:
-        starts = _collect_loc_function_starts(text_data)
     pat = struct.pack("<I", int(iat_va))
     start = 0
     while True:
@@ -207,11 +205,9 @@ def _read_loc_bool_branch(text_data: bytes, rel_off: int):
     return None
 
 
-def _scan_text_call_graph(text_sec, layout, starts=None):
+def _scan_text_call_graph(text_sec, layout, starts):
     text_data = text_sec["data"]
     text_va = layout["image_base"] + text_sec["virtual_address"]
-    if starts is None:
-        starts = _collect_loc_function_starts(text_data)
     call_graph = {}
     bool_targets = {}
     calls_by_caller = {}

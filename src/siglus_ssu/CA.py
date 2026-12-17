@@ -269,7 +269,7 @@ class _ExpansionBuffer:
 
 
 class CharacterAnalizer:
-    def __init__(self, *, sidecar=False, read_flags=False):
+    def __init__(self, *, sidecar=False, track_origins=False):
         self.error_line = 0
         self.error_str = ""
         self.sidecar = bool(sidecar)
@@ -277,7 +277,7 @@ class CharacterAnalizer:
         self.replace_uses = []
         self.condition_names = []
         self.directive_tokens = []
-        self.read_flag_origins = [] if read_flags else None
+        self.expansion_origins = [] if track_origins else None
 
     def error(self, line, s):
         self.error_line = line
@@ -315,17 +315,20 @@ class CharacterAnalizer:
 
     def check_condition(self, iad, name, end, source_map):
         mark_named_usage(iad, name)
+        matched = has_declared_name(iad, name)
         if self.sidecar:
             self.condition_names.append(name)
-            macro = iad["macro_defs"].get(name) or iad.get("global_macro_defs", {}).get(
-                name
-            )
-            if macro is not None and macro.get("source"):
+            if matched:
                 token = self._mapped_word(name, source_map[end - len(name) : end])
                 if token is not None:
-                    token["declaration"] = macro["source"]["declaration"]
+                    macro = iad["macro_defs"].get(name) or iad.get(
+                        "global_macro_defs", {}
+                    ).get(name)
+                    token["declaration"] = (
+                        macro["source"]["declaration"] if macro else None
+                    )
                     self.replace_uses.append(token)
-        return has_declared_name(iad, name)
+        return matched
 
     def _check_str(self, t, i, s):
         if not t.startswith(s, i):
@@ -610,7 +613,7 @@ class CharacterAnalizer:
                     "declaration": source.get("declaration"),
                 }
             )
-            if self.read_flag_origins is not None:
+            if self.expansion_origins is not None:
                 read_origin = next(
                     (point[4] for point in points if len(point) > 4 and point[4]), 0
                 )
@@ -619,14 +622,14 @@ class CharacterAnalizer:
                     and mapped
                     and (points[0][3] if len(points[0]) > 3 else 0) == 0
                 ):
-                    self.read_flag_origins.append(
+                    self.expansion_origins.append(
                         (
                             points[0][0],
                             min(point[1] for point in points),
                             max(point[1] for point in points) + 1,
                         )
                     )
-                    read_origin = len(self.read_flag_origins)
+                    read_origin = len(self.expansion_origins)
         if tp in ("replace", "define"):
             end = nl
             inserted_map = (
@@ -1024,6 +1027,4 @@ class CharacterAnalizer:
         if self.sidecar:
             pcad["scn_source_map"] = scn_source_map[: len(pcad["scn_text"])]
             pcad["replace_uses"] = self.replace_uses
-        if self.read_flag_origins is not None:
-            pcad["read_flag_origins"] = self.read_flag_origins
         return 1

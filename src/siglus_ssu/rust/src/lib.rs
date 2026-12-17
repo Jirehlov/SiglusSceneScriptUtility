@@ -560,7 +560,7 @@ fn lsp_scan_document(
     path: pyo3::pybacked::PyBackedStr,
     path_identity: &str,
     text: &str,
-    run_bs: bool,
+    mode: &str,
     read_flags: bool,
 ) -> PyResult<Option<Py<PyDict>>> {
     catch_native_panic(|| {
@@ -570,7 +570,7 @@ fn lsp_scan_document(
             &path,
             path_identity,
             text,
-            run_bs,
+            mode,
             read_flags,
         )
     })

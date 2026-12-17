@@ -1150,8 +1150,6 @@ def _build_type2_official_g00_from_image(
 
 
 def _report_single_update(report, img_p: Path, wh: tuple[int, int], changed: bool):
-    if report is None:
-        return
     report["base_wh"] = wh
     report["updates"] = [
         {"image": str(img_p), "cut": None, "wh": wh, "changed": changed}
@@ -1218,14 +1216,10 @@ def _rebuild_type2_cut_block(
     return blk[:2] + rebuilt[2:20] + blk[20 : C.G00_CUT_SZ] + rebuilt[C.G00_CUT_SZ :]
 
 
-def _apply_updates_to_g00(base_bytes: bytes, updates: list, type_expect, report=None):
+def _apply_updates_to_g00(base_bytes: bytes, updates: list, type_expect, report: dict):
     if not base_bytes:
         raise ValueError("empty base g00")
     t = base_bytes[0]
-    if report is not None:
-        report.clear()
-        report["base_type"] = t
-        report["type_desc"] = _G00_TYPE_DESC.get(t, f"type{t}")
     if type_expect is not None and t != type_expect:
         raise ValueError(f"base type={t} != --type {type_expect}")
     if t in (0, 1, 3):
@@ -1295,18 +1289,17 @@ def _apply_updates_to_g00(base_bytes: bytes, updates: list, type_expect, report=
             raise ValueError("type2 no cuts")
         planned = _plan_type2_updates(unp, cuts, updates)
         changed = any(item["changed"] for item in planned)
-        if report is not None:
-            report["base_wh"] = (bw, bh)
-            report["valid_cuts"] = len(cuts)
-            report["updates"] = [
-                {
-                    "image": str(item["image"]),
-                    "cut": item["cut"],
-                    "wh": item["wh"],
-                    "changed": item["changed"],
-                }
-                for item in planned
-            ]
+        report["base_wh"] = (bw, bh)
+        report["valid_cuts"] = len(cuts)
+        report["updates"] = [
+            {
+                "image": str(item["image"]),
+                "cut": item["cut"],
+                "wh": item["wh"],
+                "changed": item["changed"],
+            }
+            for item in planned
+        ]
         if not changed:
             return base_bytes
         repl = {
@@ -1349,22 +1342,20 @@ def _apply_updates_to_g00(base_bytes: bytes, updates: list, type_expect, report=
 def _print_update_report(
     base_path: Path, rep: dict, base_bytes: bytes, new_bytes: bytes
 ):
-    t = rep.get("base_type", base_bytes[0] if base_bytes else -1)
-    desc = rep.get("type_desc", _G00_TYPE_DESC.get(t, f"type{t}"))
+    t = base_bytes[0]
+    desc = _G00_TYPE_DESC[t]
     print(f"[*] refer={base_path}")
     print(f"    Type: {t} ({desc})")
-    if rep.get("base_wh") is not None:
-        bw, bh = rep["base_wh"]
-        print(f"    BaseWH: {bw}x{bh}")
+    bw, bh = rep["base_wh"]
+    print(f"    BaseWH: {bw}x{bh}")
     if rep.get("valid_cuts") is not None:
         print(f"    ValidCuts: {rep['valid_cuts']}")
-    for u in rep.get("updates", []):
-        cut = u.get("cut")
-        wh = u.get("wh")
-        cut_s = f" cut{cut:03d}" if isinstance(cut, int) else ""
-        wh_s = f" {wh[0]}x{wh[1]}" if isinstance(wh, tuple) else ""
-        st = "CHG" if u.get("changed") else "SAME"
-        print(f"    [{st}]{cut_s} {u.get('image')}{wh_s}")
+    for u in rep["updates"]:
+        cut = u["cut"]
+        w, h = u["wh"]
+        cut_s = f" cut{cut:03d}" if cut is not None else ""
+        st = "CHG" if u["changed"] else "SAME"
+        print(f"    [{st}]{cut_s} {u['image']} {w}x{h}")
     if new_bytes == base_bytes:
         print("    Result: unchanged (skip)")
     else:

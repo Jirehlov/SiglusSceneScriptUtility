@@ -160,6 +160,7 @@ def la_analize(pcad):
                         "end_char": max(chars) + 1,
                         "text": s[start:end],
                         "source_id": next(iter(sources)),
+                        "origin": points[0][4] if len(points[0]) > 4 else 0,
                     }
         return fallback_span(start, end, line)
 

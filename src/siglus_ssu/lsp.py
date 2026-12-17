@@ -13,7 +13,7 @@ import struct
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, Literal
+from typing import Any, Callable, Iterable, Literal, Sequence
 from . import ascii_lower, package_version, split_end_of_options
 
 SEVERITY_ERROR = 1
@@ -116,6 +116,7 @@ class DefinitionRecord:
     signature: str = ""
     start_char: int = -1
     end_char: int = -1
+    visibility: tuple[tuple[int, int], tuple[int, int] | None] | None = None
 
 
 @dataclass(slots=True)
@@ -186,9 +187,6 @@ class AnalysisResult:
     label_definitions: dict[str, DefinitionRecord] = field(default_factory=dict)
     z_label_definitions: dict[str, DefinitionRecord] = field(default_factory=dict)
     document_symbols: list[DefinitionRecord] = field(default_factory=list)
-    command_ranges: list[tuple[tuple[int, int], tuple[int, int], str]] = field(
-        default_factory=list
-    )
     occurrences: list[SymbolOccurrence] | None = None
     native_link: LinkScanResult | None = None
     native_tokens: Any = field(default=None, repr=False, compare=False)
@@ -688,9 +686,8 @@ def _build_project_context(
                 ),
             )
         for record in _extract_iad2_definition_records(inc_path, iad2, source_files):
-            if record.kind not in ("macro", "define", "replace"):
-                continue
             _append_definition(defs, record)
+        iad2["decls"].clear()
         passes.append((inc_path, iad2))
     for source_id, (inc_path, iad2) in enumerate(passes, 1):
         ia = IncAnalyzer("", C.FM_GLOBAL, iad, iad2, sidecar=True)
@@ -707,10 +704,17 @@ def _build_project_context(
                 ),
             )
         for record in _extract_iad2_definition_records(inc_path, iad2, source_files):
-            if record.kind not in ("property", "command"):
-                continue
             _append_definition(defs, record)
-        inc_iad2_by_path[os.path.abspath(inc_path)] = iad2
+        inc_iad2_by_path[os.path.abspath(inc_path)] = {
+            key: iad2[key]
+            for key in (
+                "replace_uses",
+                "directive_tokens",
+                "condition_names",
+                "replacement_bodies",
+            )
+            if key in iad2
+        }
     _enrich_project_definitions(defs, iad)
     link_command_names = {}
     if iad["inc_command_cnt"] > 0:
@@ -888,20 +892,21 @@ def diagnostic_to_lsp(
     return item
 
 
-def _atom_opt_int(atom: dict[str, Any], default: int) -> int:
+def _atom_opt_int(atom: dict[str, Any]) -> int:
     try:
-        return int(atom.get("opt", default))
+        return int(atom.get("opt", -1))
     except (AttributeError, TypeError, ValueError):
-        return default
+        return -1
 
 
 def _scene_name_from_label_atom(lad: dict[str, Any], atom: dict[str, Any]) -> str:
     from . import const as C
 
     labels = lad.get("label_list", []) if isinstance(lad, dict) else []
-    idx = _atom_opt_int(atom, -1)
     if atom.get("type") == C.LA_T["Z_LABEL"]:
         idx = int(atom.get("subopt", -1))
+    else:
+        idx = _atom_opt_int(atom)
     if 0 <= idx < len(labels):
         return "#" + str(labels[idx].get("name", "") or "")
     return "#"
@@ -909,7 +914,7 @@ def _scene_name_from_label_atom(lad: dict[str, Any], atom: dict[str, Any]) -> st
 
 def _unknown_name(lad: dict[str, Any], atom: dict[str, Any]) -> str:
     unknown = lad.get("unknown_list", []) if isinstance(lad, dict) else []
-    idx = _atom_opt_int(atom, -1)
+    idx = _atom_opt_int(atom)
     if 0 <= idx < len(unknown):
         return str(unknown[idx])
     return ""
@@ -1090,10 +1095,28 @@ def _compiler_token_at_position(
     return boundary
 
 
+def _set_call_visibility(
+    symbols: list[DefinitionRecord],
+    events: list[tuple[int, int | None, tuple[int, int]]],
+) -> None:
+    end = None
+    for _, index, position in sorted(events, key=lambda event: event[0], reverse=True):
+        if index is None:
+            end = position
+        else:
+            symbols[index].visibility = position, end
+
+
+type _LinkMode = Literal["index", "rename"]
+type _ScanMode = _LinkMode | Literal["document"]
+
+
 def _collect_scene_symbols(
     result: AnalysisResult,
     sad: dict[str, Any] | None,
     inc_iad2: dict[str, Any],
+    mode: _ScanMode,
+    origins: Sequence[tuple[int, int, int]],
 ) -> tuple[
     dict[str, list[DefinitionRecord]],
     dict[str, DefinitionRecord],
@@ -1110,13 +1133,26 @@ def _collect_scene_symbols(
     z_label_defs: dict[str, DefinitionRecord] = {}
     doc_symbols: list[DefinitionRecord] = []
 
+    events = []
+
+    def scope_event(atom, index=None):
+        atom_id = atom["id"]
+        span = lad["atom_span_list"][atom_id]
+        origin = span.get("origin", 0)
+        if origin:
+            line, start, end = origins[origin - 1]
+        elif span["source_id"] == 0:
+            line, start, end = span["line"], span["start_char"], span["end_char"]
+        else:
+            return
+        events.append((atom_id, index, (line - 1, start if index is None else end)))
+
     def add_local(record: DefinitionRecord) -> None:
-        _append_definition(local_defs, record)
+        if mode == "document":
+            _append_definition(local_defs, record)
         doc_symbols.append(record)
 
-    def record_for_atom(
-        name, atom, kind, detail, *, scope="", signature="", source_name=None
-    ):
+    def record_for_atom(name, atom, kind, detail, *, scope="", signature=""):
         record = DefinitionRecord(
             name=name,
             path=result.path,
@@ -1126,9 +1162,7 @@ def _collect_scene_symbols(
             scope=scope,
             signature=signature,
         )
-        token = _source_token_from_atom(
-            lad, atom, name if source_name is None else source_name
-        )
+        token = _source_token_from_atom(lad, atom, name)
         source = _source_file(result, token.source_id) if token is not None else None
         if source is not None and _source_token_matches_text(source[1], token):
             record.path = source[0]
@@ -1159,14 +1193,12 @@ def _collect_scene_symbols(
             )
             if not isinstance(atom, dict):
                 atom = node.get("atom") or {}
-            source_name = _scene_name_from_label_atom(lad, atom)
-            name = f"#z{_atom_opt_int(atom, 0)}" if is_z else source_name
+            name = _scene_name_from_label_atom(lad, atom)
             rec = record_for_atom(
                 name,
                 atom,
                 kind,
                 "z label" if is_z else "normal label",
-                source_name=source_name,
             )
             (z_label_defs if is_z else label_defs)[ascii_lower(name)] = rec
             doc_symbols.append(rec)
@@ -1175,17 +1207,12 @@ def _collect_scene_symbols(
             node = sentence.get("def_cmd") or {}
             name_atom = (node.get("name") or {}).get("atom") or {}
             name = _unknown_name(lad, name_atom)
-            block = node["block"]
-            opening = _source_token_from_atom(lad, block["open_b"]["atom"], "{")
-            closing = _source_token_from_atom(lad, block["close_b"]["atom"], "}")
-            if opening and closing and opening.source_id == closing.source_id == 0:
-                result.command_ranges.append(
-                    (
-                        (opening.line, opening.end_char),
-                        (closing.line, closing.start_char),
-                        f"command {name}",
-                    )
-                )
+            for block in statement_blocks(sentence, nt):
+                pending.extend((child, name) for child in reversed(block))
+            if mode != "document":
+                binding = bindings.get(name_atom.get("id"))
+                if mode == "rename" or not binding or binding[0] != "command":
+                    continue
             prop_list = node.get("prop_list") or []
             args = []
             for item in prop_list:
@@ -1209,9 +1236,14 @@ def _collect_scene_symbols(
                     scope=C.FM_SCENE,
                 )
             )
+            if mode != "document":
+                continue
+            block = node["block"]
+            scope_event(block["close_b"]["atom"])
             for item in prop_list:
                 pname_atom = (item.get("name") or {}).get("atom") or {}
                 pname = _unknown_name(lad, pname_atom)
+                scope_event(block["open_b"]["atom"], len(doc_symbols))
                 add_local(
                     record_for_atom(
                         pname,
@@ -1221,14 +1253,15 @@ def _collect_scene_symbols(
                         scope=f"command {name}",
                     )
                 )
-            for block in statement_blocks(sentence, nt):
-                pending.extend((child, name) for child in reversed(block))
             continue
         if nt == C.NT_S_DEF_PROP:
+            if mode != "document":
+                continue
             node = sentence.get("def_prop") or {}
             name_atom = (node.get("name") or {}).get("atom") or {}
             name = _unknown_name(lad, name_atom)
             scope = f"command {current_command}" if current_command else C.FM_SCENE
+            scope_event(node["Property"]["atom"], len(doc_symbols))
             add_local(
                 record_for_atom(
                     name,
@@ -1250,6 +1283,8 @@ def _collect_scene_symbols(
         record.symbol_id = _definition_symbol_id(replace(record, path=result.path))
         add_local(record)
 
+    if events:
+        _set_call_visibility(doc_symbols, events)
     return local_defs, label_defs, z_label_defs, doc_symbols
 
 
@@ -1267,8 +1302,8 @@ def _analyze_ss_document(
     text: str,
     project: ProjectContext,
     *,
-    run_bs: bool = True,
-    read_flags: bool = False,
+    mode: _ScanMode,
+    read_flags: bool,
 ) -> AnalysisResult:
     from .BS import BS, copy_ia_data
     from .CA import CharacterAnalizer
@@ -1281,8 +1316,10 @@ def _analyze_ss_document(
     pcad: dict[str, Any] = {}
 
     def finish(sad=None, *, complete=False):
+        if not complete and mode != "document":
+            return result
         local_defs, labels, z_labels, symbols = _collect_scene_symbols(
-            result, sad, pcad.get("inc_iad2", {})
+            result, sad, pcad.get("inc_iad2", {}), mode, ca.expansion_origins or ()
         )
         if complete:
             result.local_definitions = local_defs
@@ -1293,9 +1330,10 @@ def _analyze_ss_document(
             result._partial_completion_definitions = local_defs, labels, z_labels
         return result
 
-    ca = CharacterAnalizer(sidecar=True, read_flags=read_flags)
+    ca = CharacterAnalizer(sidecar=True, track_origins=mode == "document")
     compiled = ca.analize_file(_analysis_source_text(text), iad, pcad)
-    result.directive_tokens = pcad.get("directive_tokens", [])
+    if mode == "document":
+        result.directive_tokens = pcad.get("directive_tokens", [])
     if not compiled:
         result.diagnostics.append(
             SourceDiagnostic(
@@ -1309,6 +1347,8 @@ def _analyze_ss_document(
     result.replace_uses = [
         item for item in pcad.get("replace_uses", []) if isinstance(item, dict)
     ]
+    if read_flags:
+        pcad["read_flag_origins"] = ca.expansion_origins
     lad, err = la_analize(pcad)
     if err:
         result.diagnostics.append(
@@ -1359,7 +1399,7 @@ def _analyze_ss_document(
         )
         return finish(sad)
     result.mad = mad
-    if run_bs:
+    if mode != "index":
         bs = BS()
         bsd: dict[str, Any] = {}
         read_flag_atoms = [] if read_flags else None
@@ -1386,7 +1426,8 @@ def analyze_document(
     path: str,
     text: str,
     project: ProjectContext,
-    run_bs: bool = True,
+    *,
+    mode: _ScanMode = "document",
     read_flags: bool = False,
 ) -> AnalysisResult:
     abs_path = os.path.abspath(path)
@@ -1419,13 +1460,13 @@ def analyze_document(
     if kind == "inc":
         data, definitions = project.inc_document(abs_path)
         result.replace_uses = data.get("replace_uses", [])
-        result.directive_tokens = data.get("directive_tokens", [])
-        result.document_symbols = definitions.copy()
+        if mode == "document":
+            result.directive_tokens = data.get("directive_tokens", [])
+        result.document_symbols = definitions
         return result
-    result = _analyze_ss_document(
-        abs_path, text, project, run_bs=run_bs, read_flags=read_flags
+    return _analyze_ss_document(
+        abs_path, text, project, mode=mode, read_flags=mode == "document" and read_flags
     )
-    return result
 
 
 _SCAN_WORKER_PROJECT: ProjectContext | None = None
@@ -1461,24 +1502,13 @@ def _scan_worker_project() -> ProjectContext:
     return project
 
 
-def _command_records(result: AnalysisResult) -> list[DefinitionRecord]:
-    from . import const as C
-
-    return [
-        rec
-        for bucket in result.local_definitions.values()
-        for rec in bucket
-        if rec.kind == "command" and rec.scope == C.FM_SCENE
-    ]
-
-
 type LinkScanResult = tuple[bool, list[DefinitionRecord], OccurrenceTable, list[str]]
 
 
 def _link_scan_result(result: AnalysisResult) -> LinkScanResult:
     return (
         any(item.severity == SEVERITY_ERROR for item in result.diagnostics),
-        _command_records(result),
+        [rec for rec in result.document_symbols if rec.symbol_id.startswith("cmd:")],
         _pack_occurrences(occurrences_for_result(result)),
         list(result.unmapped_bindings),
     )
@@ -1527,7 +1557,7 @@ def _native_definition_record(
 
 
 def _native_scan_document_result(
-    native_project: Any, path: str, text: str, run_bs: bool, read_flags: bool = False
+    native_project: Any, path: str, text: str, mode: _ScanMode, read_flags: bool = False
 ) -> dict[str, Any] | None:
     if native_project is None or not path.lower().endswith(".ss") or "\r" in text:
         return None
@@ -1541,7 +1571,7 @@ def _native_scan_document_result(
             path,
             windows_filename_key(path),
             _analysis_source_text(text),
-            run_bs,
+            mode,
             read_flags,
         )
     except Exception:
@@ -1603,7 +1633,9 @@ def _native_scene_analysis_result(
     project: ProjectContext,
     read_flags: bool,
 ) -> AnalysisResult | None:
-    result = _native_scan_document_result(native_project, path, text, True, read_flags)
+    result = _native_scan_document_result(
+        native_project, path, text, "document", read_flags
+    )
     if result is None:
         return None
     link = _native_link_data(result, path)
@@ -1622,8 +1654,6 @@ def _native_scene_analysis_result(
             project=project,
             native_link=link,
             native_tokens=result["native_tokens"],
-            unmapped_bindings=link[3],
-            command_ranges=result["command_ranges"],
             document_symbols=[
                 _native_definition_record(item, path)
                 for item in symbols_raw
@@ -1631,6 +1661,7 @@ def _native_scene_analysis_result(
             ],
             read_flag_ranges=read_flag_ranges,
         )
+        _set_call_visibility(analysis.document_symbols, result["call_events"])
         for record in analysis.document_symbols:
             if record.kind == "label":
                 analysis.label_definitions[ascii_lower(record.name)] = record
@@ -1661,11 +1692,11 @@ def _native_scene_analysis_result(
         return None
 
 
-def _link_scan_worker(job: tuple[str, str], *, run_bs: bool) -> LinkScanResult:
+def _link_scan_worker(job: tuple[str, str], *, mode: _LinkMode) -> LinkScanResult:
     path, text = job
     return _link_scan_result(
         _silent_stdout_call(
-            analyze_document, path, text, project=_scan_worker_project(), run_bs=run_bs
+            analyze_document, path, text, project=_scan_worker_project(), mode=mode
         )
     )
 
@@ -1858,14 +1889,9 @@ def _collect_occurrences(result: AnalysisResult) -> list[SymbolOccurrence]:
             )
         elif atom["type"] in (C.LA_T["LABEL"], C.LA_T["Z_LABEL"]):
             name = _scene_name_from_label_atom(lad, atom)
-            identity = (
-                f"#z{_atom_opt_int(atom, 0)}"
-                if atom["type"] == C.LA_T["Z_LABEL"]
-                else name
-            )
             record = result.label_definitions.get(
-                ascii_lower(identity)
-            ) or result.z_label_definitions.get(ascii_lower(identity))
+                ascii_lower(name)
+            ) or result.z_label_definitions.get(ascii_lower(name))
             token = _source_token_from_atom(lad, atom, name)
             declaration = (
                 record is not None
@@ -1875,15 +1901,27 @@ def _collect_occurrences(result: AnalysisResult) -> list[SymbolOccurrence]:
             )
             append(
                 token,
-                _label_symbol_id(result.path, identity),
+                _label_symbol_id(result.path, name),
                 "label",
                 "variable",
                 declaration,
                 False,
             )
     for item in result.replace_uses:
-        kind, source_id = item["declaration"]
         name = item["name"]
+        if item["declaration"] is None:
+            command = name in result.project.iad["commands"]
+            kind = "command" if command else "property"
+            append(
+                _source_token_from_replace_use(item),
+                _binding_symbol_id(result.path, kind, name),
+                kind,
+                "function" if command else "variable",
+                False,
+                True,
+            )
+            continue
+        kind, source_id = item["declaration"]
         identity = (
             _local_macro_symbol_id(kind, result.path, name)
             if source_id == 0
@@ -1936,10 +1974,7 @@ def _collect_occurrences(result: AnalysisResult) -> list[SymbolOccurrence]:
 def occurrences_for_result(result: AnalysisResult) -> list[SymbolOccurrence]:
     if result.occurrences is not None:
         return result.occurrences
-    lower_path = result.path.lower()
-    if result.native_link is not None:
-        result.occurrences = list(result.native_link[2].occurrences())
-    elif lower_path.endswith((".ss", ".inc")):
+    if result.path.lower().endswith((".ss", ".inc")):
         result.occurrences = _collect_occurrences(result)
     else:
         result.occurrences = []
@@ -2408,11 +2443,11 @@ def document_symbols_to_lsp(
     position_encoding: str = POSITION_ENCODING_UTF16,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    seen: set[tuple[str, int, str]] = set()
+    seen: set[tuple[str, int, int, int, str, str]] = set()
     for rec in result.document_symbols:
         if _path_identity(rec.path) != _path_identity(result.path):
             continue
-        key = (rec.name, rec.line, rec.kind)
+        key = (rec.name, rec.line, rec.start_char, rec.end_char, rec.kind, rec.scope)
         if key in seen:
             continue
         seen.add(key)
@@ -2547,7 +2582,7 @@ def _token_range_kind_at_position(
                 _line_text_at(result.text, occurrence.line),
                 position_encoding,
             ),
-            "label" if occurrence.kind in ("label", "z_label") else "ident",
+            "label" if occurrence.kind == "label" else "ident",
             occurrences,
         )
     source_token = _compiler_token_at_position(
@@ -2628,24 +2663,15 @@ def completion_items(
             _line_text_at(result.text, line), character, position_encoding
         ),
     )
-    command_scope = next(
-        (
-            scope
-            for start, end, scope in reversed(result.command_ranges)
-            if start <= cursor <= end
-        ),
-        None,
-    )
     for rec in chain(
         result.project.completion_definitions(prefix),
         _matching_definitions(local_defs, prefix),
         _matching_definitions(_builtin_records(), prefix, builtin_keys),
     ):
-        if rec.scope.startswith("command ") and (
-            rec.scope != command_scope
-            or (rec.path == result.path and (rec.line - 1, rec.start_char) > cursor)
-        ):
-            continue
+        if rec.visibility is not None:
+            start, end = rec.visibility
+            if cursor < start or (end is not None and cursor > end):
+                continue
         kind = (
             COMPLETION_KIND_FUNCTION
             if rec.kind == "command"
@@ -2820,7 +2846,7 @@ def definition_locations_for_occurrences(
 
 
 TEXT_DOCUMENT_SYNC_FULL = 1
-LSP_INDEX_CACHE_VERSION = 43
+LSP_INDEX_CACHE_VERSION = 45
 _SCENE_LOCAL_PREFIXES = (
     "label:",
     "cmdlocal:",
@@ -3600,7 +3626,7 @@ class SSLanguageServer:
         self.position_encoding = POSITION_ENCODING_UTF16
         self.completion_kind_value_set = set(DEFAULT_COMPLETION_KIND_VALUE_SET)
         self.pull_diagnostics_enabled = False
-        self.diagnostic_refresh_id = 0
+        self.refresh_id = 0
         self.pending_request_ids: set[Any] = set()
         self.pending_request_progress_tokens: dict[Any, Any] = {}
         self.active_request_ids: set[Any] = set()
@@ -4755,10 +4781,10 @@ class SSLanguageServer:
         native_project: Any,
         project_entry: ProjectCacheEntry,
         doc: DocumentState,
-        run_bs: bool,
+        mode: _LinkMode,
     ) -> LinkScanResult:
         return _native_link_data(
-            _native_scan_document_result(native_project, doc.path, doc.text, run_bs),
+            _native_scan_document_result(native_project, doc.path, doc.text, mode),
             doc.path,
         ) or _link_scan_result(
             _silent_stdout_call(
@@ -4766,7 +4792,7 @@ class SSLanguageServer:
                 doc.path,
                 doc.text,
                 project=project_entry.project,
-                run_bs=run_bs,
+                mode=mode,
             )
         )
 
@@ -4801,7 +4827,7 @@ class SSLanguageServer:
         docs: list[tuple[str, DocumentState]],
         progress: ScanProgressState | None,
         *,
-        run_bs: bool = False,
+        mode: _LinkMode = "index",
     ) -> dict[str, LinkScanResult]:
         if not docs:
             return {}
@@ -4823,7 +4849,7 @@ class SSLanguageServer:
                     )
                 native_results = parallel_completed_map(
                     lambda job: _native_link_data(
-                        _native_scan_document_result(native_project, *job, run_bs),
+                        _native_scan_document_result(native_project, *job, mode),
                         job[0],
                     ),
                     ((doc.path, doc.text) for _, doc in scan_order),
@@ -4846,7 +4872,7 @@ class SSLanguageServer:
                     if out.get(path) is None:
                         self.raise_if_request_cancelled()
                         out[path] = self.scan_one_document(
-                            None, project_entry, doc, run_bs
+                            None, project_entry, doc, mode
                         )
                         self.report_scan_progress(progress)
                 return out
@@ -4860,7 +4886,7 @@ class SSLanguageServer:
                 project = replace(project, iad=iad)
             try:
                 results = parallel_completed_map(
-                    partial(_link_scan_worker, run_bs=run_bs),
+                    partial(_link_scan_worker, mode=mode),
                     ((doc.path, doc.text) for _, doc in docs),
                     max_workers=worker_count,
                     initializer=_init_scan_worker,
@@ -4878,9 +4904,7 @@ class SSLanguageServer:
         out = {}
         for path, doc in docs:
             self.raise_if_request_cancelled()
-            out[path] = self.scan_one_document(
-                native_project, project_entry, doc, run_bs
-            )
+            out[path] = self.scan_one_document(native_project, project_entry, doc, mode)
             self.report_scan_progress(progress)
         return out
 
@@ -5232,11 +5256,25 @@ class SSLanguageServer:
         self.clear_document_cache(doc)
         suffix = ascii_lower(os.path.splitext(doc.path)[1])
         if suffix in (".inc", ".ss"):
-            self.refresh_directory(
+            if self.refresh_directory(
                 os.path.dirname(doc.path), clear_base=suffix == ".inc", changed=doc
-            )
+            ):
+                self.request_refresh("semanticTokens")
         else:
             self.publish_diagnostics(doc)
+
+    def request_refresh(self, feature: str) -> None:
+        workspace = _dict_member(self.client_capabilities, "workspace")
+        if _dict_member(workspace, feature).get("refreshSupport") is True:
+            self.refresh_id += 1
+            method = "diagnostic" if feature == "diagnostics" else feature
+            self.write_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": f"siglus-{feature}-{self.refresh_id}",
+                    "method": f"workspace/{method}/refresh",
+                }
+            )
 
     def refresh_directory(
         self,
@@ -5244,7 +5282,7 @@ class SSLanguageServer:
         *,
         clear_base: bool,
         changed: DocumentState | None = None,
-    ) -> None:
+    ) -> bool:
         from .path_policy import same_read_path, windows_filename_key
 
         directory = os.path.abspath(directory or ".")
@@ -5260,19 +5298,22 @@ class SSLanguageServer:
                 d.uri,
             )
         )
+        refresh_tokens = False
         for doc in docs:
             if doc is changed:
                 continue
+            if clear_base or ascii_lower(doc.path).endswith(".inc"):
+                refresh_tokens = True
             if clear_base:
                 self.clear_document_cache(doc)
             else:
                 doc.analysis = None
                 doc.analysis_signature = None
         if self.pull_diagnostics_enabled or not docs:
-            return
+            return refresh_tokens
         if len(docs) == 1:
             self.publish_diagnostics(docs[0])
-            return
+            return refresh_tokens
         project_entry = self.project_for_directory(directory)
         get_link_entry = cache(
             partial(
@@ -5287,6 +5328,7 @@ class SSLanguageServer:
                 project_entry=project_entry,
                 get_link_entry=get_link_entry,
             )
+        return refresh_tokens
 
     def native_scene_analysis(
         self, doc: DocumentState, *, project_entry: ProjectCacheEntry | None = None
@@ -5500,19 +5542,14 @@ class SSLanguageServer:
             directories[directory] = suffix == ".inc" or directories.get(
                 directory, False
             )
+        refresh_tokens = False
         for directory, clear_base in directories.items():
-            self.refresh_directory(directory, clear_base=clear_base)
+            if self.refresh_directory(directory, clear_base=clear_base):
+                refresh_tokens = True
+        if refresh_tokens:
+            self.request_refresh("semanticTokens")
         if directories and self.pull_diagnostics_enabled:
-            workspace = _dict_member(self.client_capabilities, "workspace")
-            if _dict_member(workspace, "diagnostics").get("refreshSupport") is True:
-                self.diagnostic_refresh_id += 1
-                self.write_message(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": f"siglus-diagnostics-{self.diagnostic_refresh_id}",
-                        "method": "workspace/diagnostic/refresh",
-                    }
-                )
+            self.request_refresh("diagnostics")
 
     def handle_did_open(self, params: dict[str, Any]) -> None:
         item = (params or {}).get("textDocument")
@@ -5817,15 +5854,21 @@ class SSLanguageServer:
             report["status"] = "analysisError"
             return report
         report["flagCount"] = len(flag_ranges)
-        from . import sav
-
-        status, flags = sav.match_read_flags(info, scene, len(flag_ranges))
-        report["status"] = status
-        if flags is not None:
-            report["savedFlagCount"] = len(flags)
-        if status != "matched":
+        if scene not in info["by_scene"]:
+            report["status"] = "missingScene"
             return report
-        read_count = info["read_counts"][scene]
+        row = info["by_scene"][scene]
+        if row is None:
+            report["status"] = "saveUnavailable"
+            report["message"] = f"read.sav: ambiguous scene name: {scene}"
+            return report
+        flags = row.flags
+        report["savedFlagCount"] = len(flags)
+        if len(flags) != len(flag_ranges):
+            report["status"] = "countMismatch"
+            return report
+        report["status"] = "matched"
+        read_count = row.read_count
         report["readCount"] = read_count
         report["unreadCount"] = len(flags) - read_count
         if analysis.read_flag_mapping_id is None:
@@ -6450,7 +6493,7 @@ class SSLanguageServer:
             "Checking renamed source with the compiler...", 80
         )
         results = self.scan_documents(
-            project_entry, native_project, docs, None, run_bs=True
+            project_entry, native_project, docs, None, mode="rename"
         )
         if any(result[0] for result in results.values()):
             return "Rename requires the entire workspace to compile with the new name."

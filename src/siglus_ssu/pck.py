@@ -674,15 +674,13 @@ def require_pck_scene_exe_el(
     blob: bytes,
     input_pck: str,
     hdr,
-    data_entries=None,
+    data_entries,
     explicit_angou: str = "",
     source_entries=None,
     read_paths=None,
 ):
     if not hdr["scn_data_exe_angou_mod"]:
         return b""
-    if data_entries is None:
-        _, data_entries, _ = _read_pck_scene_directory(blob, hdr, input_pck)
     exe_el = _resolve_pck_scene_exe_el(
         blob,
         input_pck=input_pck,

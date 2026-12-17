@@ -2,6 +2,8 @@ import json
 import os
 import re
 import struct
+from collections import Counter
+from dataclasses import dataclass
 from . import const as C
 from .native_ops import xor_cycle_inplace, lzss_pack, lzss_unpack
 from .common import ascii_lower, content_digest, dn, open_atomic_output, parse_integer
@@ -218,6 +220,14 @@ def _peek_lzss_header(blob, start, data_size):
     return int(pack_sz), int(org_sz)
 
 
+@dataclass(slots=True)
+class _ReadScene:
+    name: str
+    flags: memoryview
+    offset: int
+    read_count: int
+
+
 def parse_read_sav(blob):
     if (not blob) or len(blob) < 24:
         raise ValueError("read.sav: too small")
@@ -245,9 +255,7 @@ def parse_read_sav(blob):
     mv = memoryview(unpacked)
     q = 0
     rows = []
-    scene_flags = {}
-    flag_offsets = {}
-    read_counts = {}
+    by_scene = {}
     tr = 0
     tc = 0
     for _ in range(int(scn_cnt)):
@@ -271,16 +279,14 @@ def parse_read_sav(blob):
         if q + int(cnt) > len(mv):
             raise ValueError("read.sav: truncated (flags)")
         scene = ascii_lower(name)
-        flag_offsets[scene] = q
-        scene_flags[scene] = mv[q : q + cnt]
         r = cnt - unpacked.count(b"\x00", q, q + cnt)
+        row = _ReadScene(name, mv[q : q + cnt], q, r)
+        rows.append(row)
+        by_scene[scene] = None if scene in by_scene else row
         q += cnt
-        read_counts[scene] = r
         tr += r
-        tc += int(cnt)
-        rows.append((name, int(cnt), r))
+        tc += cnt
     return {
-        "kind": "read",
         "major": int(major),
         "minor": int(minor),
         "data_size": int(data_size),
@@ -289,21 +295,11 @@ def parse_read_sav(blob):
         "org_size": int(org_sz),
         "unpacked_sha256": content_digest(unpacked),
         "rows": rows,
-        "flags": scene_flags,
-        "flag_offsets": flag_offsets,
-        "read_counts": read_counts,
+        "by_scene": by_scene,
+        "raw": unpacked,
         "total_read": tr,
         "total_cnt": tc,
     }
-
-
-def match_read_flags(info, scene, flag_count):
-    flags = info["flags"].get(ascii_lower(scene))
-    if flags is None:
-        return "missingScene", None
-    if len(flags) != flag_count:
-        return "countMismatch", flags
-    return "matched", flags
 
 
 def _looks_like_read_sav(blob):
@@ -913,36 +909,12 @@ def readall(blob):
         return _readall_global(blob, kind)
     if kind["kind"] != "read":
         raise ValueError("--readall supports read.sav and global.sav only")
-    _, _, data_size, scn_cnt = struct.unpack_from("<4i", blob, 0)
-    enc = bytearray(blob[16 : 16 + int(data_size)])
-    xor_cycle_inplace(enc, C.TPC, 0)
-    unpacked = lzss_unpack(bytes(enc))
-    u = bytearray(unpacked)
-    mv = memoryview(u)
-    q = 0
-    for _ in range(int(scn_cnt)):
-        if q + 4 > len(mv):
-            raise ValueError("read.sav: truncated (name_len)")
-        L = struct.unpack_from("<i", mv, q)[0]
-        q += 4
-        if int(L) < 0 or int(L) > 0x100000:
-            raise ValueError("read.sav: bad name_len")
-        nb = int(L) * 2
-        if q + nb > len(mv):
-            raise ValueError("read.sav: truncated (name)")
-        q += nb
-        if q + 4 > len(mv):
-            raise ValueError("read.sav: truncated (flag_cnt)")
-        cnt = struct.unpack_from("<i", mv, q)[0]
-        q += 4
-        if int(cnt) < 0 or int(cnt) > 0x20000000:
-            raise ValueError("read.sav: bad flag_cnt")
-        if q + int(cnt) > len(mv):
-            raise ValueError("read.sav: truncated (flags)")
-        if int(cnt) > 0:
-            mv[q : q + int(cnt)] = b"\x01" * int(cnt)
-        q += int(cnt)
-    return _replace_read_payload(blob, u)
+    info = parse_read_sav(blob)
+    raw = bytearray(info["raw"])
+    for row in info["rows"]:
+        count = len(row.flags)
+        raw[row.offset : row.offset + count] = b"\x01" * count
+    return _replace_read_payload(blob, raw)
 
 
 def _replace_read_payload(blob, raw):
@@ -956,16 +928,17 @@ def _replace_read_payload(blob, raw):
 
 
 def set_read_flags(blob, info, scene, indices, read):
-    flags = info["flags"][scene]
-    offset = info["flag_offsets"][scene]
+    row = info["by_scene"][scene]
+    if row is None:
+        raise ValueError(f"read.sav: ambiguous scene name: {scene}")
     raw = None
     changed_count = 0
     for index in indices:
-        if bool(flags[index]) == read:
+        if bool(row.flags[index]) == read:
             continue
         if raw is None:
-            raw = bytearray(flags.obj)
-        raw[offset + index] = int(read)
+            raw = bytearray(info["raw"])
+        raw[row.offset + index] = int(read)
         changed_count += 1
     if raw is None:
         return blob, 0
@@ -987,7 +960,8 @@ def sav(blob, path=None, *, metadata=None):
         print(f"org_size: {info['org_size']}")
         print(f"unpacked_sha256: {info['unpacked_sha256']}")
         print()
-        for name, cnt, r in info["rows"]:
+        for row in info["rows"]:
+            name, cnt, r = row.name, len(row.flags), row.read_count
             if cnt <= 0:
                 continue
             pct = (r * 1000) // cnt
@@ -1122,24 +1096,24 @@ def compare_sav(b1, b2):
             f"ver2: {b['major']}.{b['minor']}  scn2={b['scn_cnt']}  org2={b['org_size']}  sha256={b['unpacked_sha256']}"
         )
         print()
-        ma = {name: (cnt, r) for name, cnt, r in a["rows"]}
-        mb = {name: (cnt, r) for name, cnt, r in b["rows"]}
-        order = []
-        seen = set()
-        for name, _, _ in a["rows"]:
-            if name not in seen:
-                order.append(name)
-                seen.add(name)
-        for name, _, _ in b["rows"]:
-            if name not in seen:
-                order.append(name)
-                seen.add(name)
+
+        def indexed_rows(info):
+            counts = Counter()
+            result = {}
+            for row in info["rows"]:
+                counts[row.name] += 1
+                result[row.name, counts[row.name]] = row
+            return result
+
+        ma = indexed_rows(a)
+        mb = indexed_rows(b)
         changed = 0
-        for name in order:
-            ca = ma.get(name)
-            cb = mb.get(name)
+        for key in ma | mb:
+            name = key[0]
+            ca = ma.get(key)
+            cb = mb.get(key)
             if ca is None:
-                cnt2, r2 = cb
+                cnt2, r2 = len(cb.flags), cb.read_count
                 pct2 = (r2 * 1000) // cnt2 if cnt2 else 0
                 print(
                     f"{'-':>6s}/{'-':>6s} -> {r2:6d}/{cnt2:6d}   {pct2 // 10:3d}.{pct2 % 10:d}%   {dn(name, w)}"
@@ -1147,24 +1121,19 @@ def compare_sav(b1, b2):
                 changed += 1
                 continue
             if cb is None:
-                cnt1, r1 = ca
+                cnt1, r1 = len(ca.flags), ca.read_count
                 pct1 = (r1 * 1000) // cnt1 if cnt1 else 0
                 print(
                     f"{r1:6d}/{cnt1:6d} -> {'-':>6s}/{'-':>6s}   {pct1 // 10:3d}.{pct1 % 10:d}%   {dn(name, w)}"
                 )
                 changed += 1
                 continue
-            cnt1, r1 = ca
-            cnt2, r2 = cb
+            cnt1, r1 = len(ca.flags), ca.read_count
+            cnt2, r2 = len(cb.flags), cb.read_count
             if (
                 cnt1 == cnt2
                 and r1 == r2
-                and all(
-                    bool(x) == bool(y)
-                    for x, y in zip(
-                        a["flags"][ascii_lower(name)], b["flags"][ascii_lower(name)]
-                    )
-                )
+                and all(bool(x) == bool(y) for x, y in zip(ca.flags, cb.flags))
             ):
                 continue
             pct1 = (r1 * 1000) // cnt1 if cnt1 else 0

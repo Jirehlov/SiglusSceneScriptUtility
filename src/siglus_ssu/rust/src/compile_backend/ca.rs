@@ -224,24 +224,25 @@ pub struct ReplaceUse {
     pub start_char: usize,
     pub end_char: usize,
     pub source_id: isize,
-    pub declaration: (String, usize),
+    pub macro_declaration: Option<(String, usize)>,
 }
 
 impl ReplaceUse {
-    pub fn condition(tree: &ReplaceTree, name: &str, span: SourceSpan) -> Option<Self> {
+    pub fn condition(tree: &ReplaceTree, name: &str, span: SourceSpan) -> Self {
         let reversed: Vec<_> = name.chars().rev().collect();
-        let (rep, len) = tree.search(&reversed, *reversed.last()?)?;
-        if len != reversed.len() {
-            return None;
-        }
-        Some(Self {
-            name: rep.name.clone(),
+        let macro_declaration = reversed
+            .last()
+            .and_then(|&first| tree.search(&reversed, first))
+            .filter(|(_, len)| *len == reversed.len())
+            .and_then(|(rep, _)| rep.source.as_ref()?.declaration.clone());
+        Self {
+            name: name.to_owned(),
             line: span.line,
             start_char: span.start_char,
             end_char: span.end_char,
             source_id: span.source_id,
-            declaration: rep.source.as_ref()?.declaration.clone()?,
-        })
+            macro_declaration,
+        }
     }
 }
 
@@ -383,7 +384,7 @@ pub struct CharacterAnalyzer<const TRACK_USAGE: bool = true> {
     pub used_replacements: HashSet<String>,
     macro_templates: HashMap<String, MacroTemplate>,
     pub sidecar: bool,
-    pub read_flag_origins: Option<Vec<(usize, usize, usize)>>,
+    pub expansion_origins: Option<Vec<(usize, usize, usize)>>,
     macro_depth: usize,
     replace_uses: Vec<ReplaceUse>,
 }
@@ -397,7 +398,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
             used_replacements: HashSet::new(),
             macro_templates: HashMap::new(),
             sidecar,
-            read_flag_origins: None,
+            expansion_origins: None,
             macro_depth: 0,
             replace_uses: Vec::new(),
         }
@@ -515,9 +516,8 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                 && self.sidecar
                 && let Some(points) = source_map.get(end - word.chars().count()..end)
                 && let Some(span) = SourceSpan::from_points(points.iter())
-                && let Some(item) = ReplaceUse::condition(&ia_data.replace_tree, &word, span)
             {
-                condition_uses.push(item);
+                condition_uses.push(ReplaceUse::condition(&ia_data.replace_tree, &word, span));
             }
             if TRACK_USAGE {
                 self.used_replacements.insert(word);
@@ -903,7 +903,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
             )?);
         }
         let cacheable = self.macro_depth == 1
-            && self.read_flag_origins.is_none()
+            && self.expansion_origins.is_none()
             && values.iter().all(|value| !value.text.is_empty());
         if cacheable && let Some(template) = self.macro_templates.get(&macro_def.name) {
             text.emit_template(end, &template.body, &values);
@@ -1068,9 +1068,9 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                 source_id: first
                     .filter(|_| mapped)
                     .map_or(-1, |point| point.source_id as isize),
-                declaration: declaration.clone(),
+                macro_declaration: Some(declaration.clone()),
             });
-            if let Some(origins) = self.read_flag_origins.as_mut() {
+            if let Some(origins) = self.expansion_origins.as_mut() {
                 read_origin = first_read_origin;
                 if read_origin == 0
                     && let Some(first) = first.filter(|point| mapped && point.source_id == 0)

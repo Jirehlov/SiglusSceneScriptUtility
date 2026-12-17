@@ -60,6 +60,7 @@ pub struct SourcePoint {
 
 #[derive(Clone, Default)]
 pub struct SourceSpan {
+    pub origin: u32,
     pub source_id: isize,
     pub line: usize,
     pub start_char: usize,
@@ -80,6 +81,7 @@ impl SourceSpan {
             right = right.max(point.column);
         }
         Some(Self {
+            origin: first.read_origin,
             source_id: first.source_id as isize,
             line: first.line as usize,
             start_char: left as usize,

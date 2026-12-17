@@ -405,7 +405,7 @@ siglus-ssu -a --gei <Gameexe.dat> [Gameexe.dat_2] [--angou VALUE]
 
 #### `--read-flags` JSON 报告格式
 
-报告包含 `savePath`、`pckPath`（无 PCK 时为 `null`）、`summary` 与 `scenes`。`unreadFlags` 每项含 `index` 与 `line`（匹配时为原 `.ss` 从 1 开始的源码行号，非反编译位置；不可用时为 `null`）。未在 `read.sav` 中建立记录的场景游戏内初始均为未读，不列入报告；所有已存记录（含被忽略或不匹配项）均会保留。
+报告包含 `savePath`、`pckPath`（无 PCK 时为 `null`）、`summary` 与 `scenes`。`unreadFlags` 每项含 `index` 与 `line`（匹配时为原 `.ss` 从 1 开始的源码行号，非反编译位置；不可用时为 `null`）。未在 `read.sav` 中建立记录的场景游戏内初始均为未读，不列入报告；所有已存记录均会保留，包括同名记录，每条记录分别列出自己的未读标记。
 
 | `status` 取值 | 含义与退出码行为 |
 | :--- | :--- |
@@ -463,16 +463,16 @@ siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 - **位置编码协商**：`utf-8`、`utf-16`、`utf-32`。
 - **文档与工作区同步**：全量文档同步（`didOpen`/`didChange`/`didSave`/`didClose`，含未保存缓冲区与同目录 `.inc`），以及 `workspace/didChangeWatchedFiles`。客户端支持动态注册时，服务器会请求客户端监视 `.ss` 和 `.inc` 文件。外部变更不会覆盖编辑器中已打开的缓冲区。
 - **推送与拉取诊断**：`textDocument/publishDiagnostics` 与 `textDocument/diagnostic`；基于当前文档所在目录的 `.ss` 与 `.inc` 检查链接状态，在打开/保存/关闭未保存文件或编辑时自动刷新或复用缓存。
-- **自动补全（`.`、`#`、`@`）与文档符号**。命令形参和局部 `property` 只在所属命令体内的可见范围中参与补全。
+- **自动补全（`.`、`#`、`@`）与文档符号**。Z 标签补全保留前导零。命令形参从命令体起点开始可见，局部 `property` 从声明处开始可见。任何命令体结束时都会清空 `call` 作用域，包括嵌套命令。宏生成的声明和大括号按调用位置判断可见范围。
 - **悬停提示（Hover）、跳转定义与查找引用**。支持 `#inc_start` 与 `#inc_end` 之间的场景局部 `#property` 和 `#command` 声明。宏正文中的同一名称在不同展开位置绑定到多个符号时，跳转定义和查找引用会合并结果并去除重复位置。
 - **`prepareRename` 与 `rename`**。重命名支持上述场景局部声明，要求同目录的 `.ss` 与 `.inc` 文件（含未保存的缓冲区）全部通过编译和链接检查。如果符号绑定有歧义，或改名会改变宏展开后的字面量、语法或其他符号的绑定，服务器会拒绝改名。
-- **全量语义高亮（Semantic Tokens）**。支持 `keyword`、`function`、`variable`、`parameter`、`macro`、`type`、`string`、`dialogue`、`element`、`speakerName` 与修饰符 `declaration`、`unused`。用 `#ifdef` 或 `#elseifdef` 检查宏名会计入引用和使用记录。
+- **全量语义高亮（Semantic Tokens）**。支持 `keyword`、`function`、`variable`、`parameter`、`macro`、`type`、`string`、`dialogue`、`element`、`speakerName` 与修饰符 `declaration`、`unused`。`#ifdef` 和 `#elseifdef` 对可见宏、全局属性和全局命令的检查计入引用，受检查的宏视为已使用。修改可能影响其他已打开文档的高亮时，服务器会向支持刷新请求的客户端请求刷新语义高亮。
 - **进度与取消**：`workDoneProgress` 与 `$/cancelRequest`。
 
 #### 实验性已读标记协议（`experimental.siglusReadFlags` v1）
 
 - **位置映射原则**：标记索引在每个场景从 `0` 开始；映射区间精确指向产生该标记的文本、命令或宏展开调用点，多个标记可共享同一源码区间。
-- **`siglus/readFlags`**：传入 `textDocument.uri` 查询该文档已读状态；可选传入上次 `mappingId` 与 `saveRevision` 实现增量缓存（映射不变且存档变动时仅通过 `states` 返回 Base64 编码的状态字节数组，每条标记 1 字节；未变时省略区间与 `states`；传入 `verifySave: true` 强制重新校验磁盘存档）。`status` 取值包括 `notConfigured`、`unsupportedDocument`、`documentUnavailable`、`saveUnavailable`、`analysisError`、`missingScene`、`countMismatch`、`matched`。
+- **`siglus/readFlags`**：传入 `textDocument.uri` 查询该文档已读状态；可选传入上次 `mappingId` 与 `saveRevision` 实现增量缓存（映射不变且存档变动时仅通过 `states` 返回 Base64 编码的状态字节数组，每条标记 1 字节；未变时省略区间与 `states`；传入 `verifySave: true` 强制重新校验磁盘存档）。`status` 取值包括 `notConfigured`、`unsupportedDocument`、`documentUnavailable`、`saveUnavailable`、`analysisError`、`missingScene`、`countMismatch`、`matched`。若按 ASCII 大小写折叠后有多条记录匹配场景名，服务器会对该场景返回 `saveUnavailable` 并拒绝修改其已读标记。
 - **`siglus/setReadFlag` / `siglus/setReadFlags`**：接受打开文档的 `{ uri, version }`、`mappingId`、目标状态布尔值 `read` 以及单个 `index` 或非空 `indices` 数组。服务端会验证映射、批量去重并在写回前校验原 `read.sav` 未变化，成功返回更新后的 `readCount` / `unreadCount`、`previousRevision` 与 `saveRevision`（版本或映射失效时返回 `sourceChanged`，写回失败返回 `writeFailed`）。
 
 #### 客户端配置示例

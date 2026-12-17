@@ -271,7 +271,7 @@ def analyze_read_flags(
                 input_pck=input_pck,
                 explicit_angou=explicit_angou,
                 read_paths=inputs,
-                wanted_scene_names=info["flags"],
+                wanted_scene_names=info["by_scene"],
                 with_pack_context=False,
             ):
                 name = ascii_lower(item["scene_name"])
@@ -295,7 +295,8 @@ def analyze_read_flags(
         ("notChecked", "matched", "ignored", "countMismatch", "sceneUnavailable"), 0
     )
     scenes = []
-    for name, count, read in info["rows"]:
+    for row in info["rows"]:
+        name, count, read = row.name, len(row.flags), row.read_count
         lines = None
         status = "notChecked"
         if input_pck:
@@ -306,7 +307,7 @@ def analyze_read_flags(
             elif lines is None:
                 status = "sceneUnavailable"
             else:
-                status, _flags = sav.match_read_flags(info, name, len(lines))
+                status = "matched" if len(lines) == count else "countMismatch"
         mapping_counts[status] += 1
         scenes.append(
             {
@@ -321,7 +322,7 @@ def analyze_read_flags(
                         "index": index,
                         "line": lines[index] if status == "matched" else None,
                     }
-                    for index, value in enumerate(info["flags"][ascii_lower(name)])
+                    for index, value in enumerate(row.flags)
                     if value == 0
                 ],
             }

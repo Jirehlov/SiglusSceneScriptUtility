@@ -145,6 +145,7 @@ fn fallback_span(starts: &[usize], start: usize, end: usize, line: usize) -> Sou
     let line_index = line.saturating_sub(1).min(starts.len().saturating_sub(1));
     let line_start = starts.get(line_index).copied().unwrap_or(0);
     SourceSpan {
+        origin: 0,
         line: line_index + 1,
         start_char: start.saturating_sub(line_start),
         end_char: end.saturating_sub(line_start),

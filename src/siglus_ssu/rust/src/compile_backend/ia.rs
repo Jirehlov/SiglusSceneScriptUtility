@@ -329,9 +329,12 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
             && self.sidecar
             && self.source_id == 0
             && let Some(span) = SourceSpan::from_points(self.source_map.range(start..end))
-            && let Some(item) = ReplaceUse::condition(&iad.replace_tree, word, span)
         {
-            self.sidecar_data.replace_uses.push(item);
+            self.sidecar_data.replace_uses.push(ReplaceUse::condition(
+                &iad.replace_tree,
+                word,
+                span,
+            ));
         }
         if TRACK_USAGE {
             iad.record_named_usage(word);
@@ -660,6 +663,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
         }
         let column = self.column(start);
         SourceSpan {
+            origin: 0,
             source_id: -1,
             line,
             start_char: column,

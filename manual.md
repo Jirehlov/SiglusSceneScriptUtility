@@ -405,7 +405,7 @@ Payload comparison checks normalized bytecode and operands, labels, properties, 
 
 #### `--read-flags` JSON Report Format
 
-The report contains `savePath`, `pckPath` (`null` when omitted), `summary`, and `scenes`. Each `unreadFlags` item has `index` and `line` (1-based original `.ss` source line when matched, not decompiled position; `null` otherwise). Scenes never recorded in `read.sav` are all-unread in-game and do not appear in the report; all saved entries (including ignored or mismatched ones) are preserved.
+The report contains `savePath`, `pckPath` (`null` when omitted), `summary`, and `scenes`. Each `unreadFlags` item has `index` and `line` (1-based original `.ss` source line when matched, not decompiled position; `null` otherwise). Scenes never recorded in `read.sav` are all-unread in-game and do not appear in the report; all saved entries are preserved, including repeated names. Each entry reports its own unread flags.
 
 | `status` Value | Meaning and Exit Behavior |
 | :--- | :--- |
@@ -463,16 +463,16 @@ siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 - **Position encoding negotiation**: `utf-8`, `utf-16`, `utf-32`.
 - **Document and workspace sync**: Full text sync (`didOpen`/`didChange`/`didSave`/`didClose`, including unsaved buffers and sibling `.inc` files) and `workspace/didChangeWatchedFiles`. When the client supports dynamic registration, the server asks it to watch `.ss` and `.inc` files. External changes leave open editor buffers intact.
 - **Push and pull diagnostics**: `textDocument/publishDiagnostics` and `textDocument/diagnostic`, checking linking across sibling `.ss` and `.inc` files and refreshing or reusing cached workspace diagnostics on open/save/close and unsaved edits.
-- **Completion (`.`, `#`, `@`) and Document Symbols**. Completion offers command parameters and local `property` declarations only inside the command where they are in scope.
+- **Completion (`.`, `#`, `@`) and Document Symbols**. Completion preserves leading zeros in Z labels. Command parameters become visible at the start of the body and local `property` names at their declaration. Finishing any command, including a nested one, clears the call scope. For macro-generated declarations and braces, completion uses the call site.
 - **Hover, Go to Definition, and Find References**. Navigation covers scene-local `#property` and `#command` declarations inside `#inc_start` / `#inc_end`. When a name in a macro body resolves to different symbols across expansions, Go to Definition and Find References combine the results and remove duplicate locations.
 - **`prepareRename` and `rename`**. Rename supports these scene-local declarations and requires all sibling `.ss` and `.inc` files, including unsaved buffers, to compile and link successfully. The server rejects ambiguous bindings and edits that would change literals or syntax after macro expansion or alter other symbol bindings.
-- **Full Semantic Tokens**. Supported token types are `keyword`, `function`, `variable`, `parameter`, `macro`, `type`, `string`, `dialogue`, `element`, and `speakerName`. The modifiers are `declaration` and `unused`. A macro name tested by `#ifdef` or `#elseifdef` counts as a reference and a use.
+- **Full Semantic Tokens**. Supported token types are `keyword`, `function`, `variable`, `parameter`, `macro`, `type`, `string`, `dialogue`, `element`, and `speakerName`. The modifiers are `declaration` and `unused`. Checks with `#ifdef` and `#elseifdef` count as references to visible macros, global properties and global commands. A checked macro counts as used. The server requests a semantic token refresh when a change can affect highlighting in another open document and the client supports refresh requests.
 - **Progress and cancellation**: `workDoneProgress` and `$/cancelRequest`.
 
 #### Experimental Read-Flag Protocol (`experimental.siglusReadFlags` v1)
 
 - **Range mapping**: Flag indices start at `0` per scene; ranges point precisely to the text, call, or macro call site generating each flag, and multiple flags may share one source range.
-- **`siglus/readFlags`**: Takes `textDocument.uri`; optionally accepts `mappingId` and `saveRevision` for incremental updates (returns only a Base64-encoded `states` byte array—1 byte per flag—when mapping is unchanged and save changed, omits ranges and `states` when neither changed, or forces disk re-read with `verifySave: true`). `status` values: `notConfigured`, `unsupportedDocument`, `documentUnavailable`, `saveUnavailable`, `analysisError`, `missingScene`, `countMismatch`, `matched`.
+- **`siglus/readFlags`**: Takes `textDocument.uri`; optionally accepts `mappingId` and `saveRevision` for incremental updates (returns only a Base64-encoded `states` byte array—1 byte per flag—when mapping is unchanged and save changed, omits ranges and `states` when neither changed, or forces disk re-read with `verifySave: true`). `status` values: `notConfigured`, `unsupportedDocument`, `documentUnavailable`, `saveUnavailable`, `analysisError`, `missingScene`, `countMismatch`, `matched`. If multiple entries match the scene name after ASCII case folding, the server returns `saveUnavailable` for that scene and refuses to change its flags.
 - **`siglus/setReadFlag` / `siglus/setReadFlags`**: Accepts an open `{ uri, version }`, `mappingId`, boolean `read`, and `index` or non-empty `indices` array. Verifies mapping, deduplicates batch indices, re-checks `read.sav` before atomic write, and returns updated `readCount` / `unreadCount`, `previousRevision`, and `saveRevision` (`sourceChanged` if stale or mismatching; `writeFailed` on write error).
 
 #### Client Configuration Example
