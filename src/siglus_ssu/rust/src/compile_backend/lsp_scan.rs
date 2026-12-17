@@ -244,6 +244,8 @@ fn label_name(lex: &LexResult, index: usize) -> String {
         .unwrap_or_else(|| "#".to_string())
 }
 
+type CommandRange = ((usize, usize), (usize, usize), String);
+
 fn collect_definitions_node<'a>(
     node: &AstNode<'_>,
     lex: &LexResult,
@@ -251,6 +253,7 @@ fn collect_definitions_node<'a>(
     scene_scope: &str,
     document_details: bool,
     document_symbols: &mut Vec<LspDefinition<'a>>,
+    command_ranges: &mut Vec<CommandRange>,
 ) {
     let mut pending = vec![(node, "")];
     let mut children = Vec::new();
@@ -296,6 +299,7 @@ fn collect_definitions_node<'a>(
                     name,
                     name_atom,
                     form,
+                    body_braces,
                 } = header.as_ref();
                 let signature = format!("{}{} -> {}", name, format_arg_list(parameters), form.name);
                 let record = LspDefinition {
@@ -313,6 +317,20 @@ fn collect_definitions_node<'a>(
                 };
                 document_symbols.push(record);
                 if document_details {
+                    let (open, close) = *body_braces;
+                    if let (Some(left), Some(right)) =
+                        (lex.atom_span_list.get(open), lex.atom_span_list.get(close))
+                        && left.source_id == 0
+                        && right.source_id == 0
+                        && left.line > 0
+                        && right.line > 0
+                    {
+                        command_ranges.push((
+                            (left.line - 1, left.end_char),
+                            (right.line - 1, right.start_char),
+                            format!("command {name}"),
+                        ));
+                    }
                     for parameter in parameters {
                         let record = LspDefinition {
                             name: parameter.name.to_owned(),
@@ -832,6 +850,7 @@ type AnalysisError = (&'static str, usize, String, Option<String>);
 struct ScannedScene<'a> {
     error: Option<AnalysisError>,
     document_symbols: Vec<LspDefinition<'a>>,
+    command_ranges: Vec<CommandRange>,
     occurrences: Occurrences<'a>,
     read_flag_ranges: Option<ReadFlagSpans>,
     tokens: Vec<DocumentToken>,
@@ -881,6 +900,7 @@ fn scan_document<'a>(
         }
         scene_sidecar = analyzer.sidecar_data;
     }
+    scene_sidecar.replace_uses.extend(file2.condition_uses);
     ca.read_flag_origins = read_flags.then(Vec::new);
     let scene = if ia_data.replace_tree.is_empty() {
         SceneExpansion {
@@ -963,6 +983,7 @@ fn scan_document<'a>(
         }
     };
     let mut document_symbols = Vec::new();
+    let mut command_ranges = Vec::new();
     let scene_scope = ia_data.codes.forms.scene.name.as_str();
     collect_definitions_node(
         &root,
@@ -971,6 +992,7 @@ fn scan_document<'a>(
         scene_scope,
         run_bs,
         &mut document_symbols,
+        &mut command_ranges,
     );
     let source_lines = text.split('\n').collect::<Vec<_>>();
     let source_files = SourceFiles {
@@ -1085,6 +1107,7 @@ fn scan_document<'a>(
     Some(ScannedScene {
         error,
         document_symbols,
+        command_ranges,
         occurrences,
         read_flag_ranges,
         tokens,
@@ -1167,6 +1190,7 @@ pub fn lsp_scan_document(
             records.append(record_to_py(py, record)?)?;
         }
         out.set_item("document_symbols", records)?;
+        out.set_item("command_ranges", scene.command_ranges)?;
         out.set_item(
             "native_tokens",
             NativeLspTokens {

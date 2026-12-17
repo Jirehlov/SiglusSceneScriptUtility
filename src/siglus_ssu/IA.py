@@ -12,7 +12,6 @@ from .CA import (
 )
 from .common import (
     has_declared_name,
-    mark_named_usage,
     next_else_ifdef_state,
     next_elseif_ifdef_state,
     scan_text_comments,
@@ -40,6 +39,7 @@ class IncAnalyzer:
         if self.sidecar:
             self.iad2.setdefault("decls", [])
             self.ca.replace_uses = self.iad2.setdefault("replace_uses", [])
+            self.ca.condition_names = self.iad2.setdefault("condition_names", [])
             self.ca.directive_tokens = self.iad2.setdefault("directive_tokens", [])
 
     def err(self, line, s):
@@ -513,10 +513,8 @@ class IncAnalyzer:
                     if d >= 16:
                         self.err(line, "if depth overflow")
                         return None, i, line, 0
-                    mark_named_usage(self.iad, w)
-                    if self.sidecar:
-                        self.iad2.setdefault("condition_names", []).append(w)
-                    ifs[d] = 1 if has_declared_name(self.iad, w) else 2
+                    matched = self.ca.check_condition(self.iad, w, i, self.source_map)
+                    ifs[d] = 1 if matched else 2
                     continue
                 if t.startswith("#elseifdef", i):
                     self.ca.record_directive(t, i, i + 10, self.source_map)
@@ -530,12 +528,10 @@ class IncAnalyzer:
                         if not ok2:
                             self.err(line, "Missing word after #elseifdef.")
                             return None, i, line, 0
-                        mark_named_usage(self.iad, w)
-                        if self.sidecar:
-                            self.iad2.setdefault("condition_names", []).append(w)
-                        ifs[d] = next_elseif_ifdef_state(
-                            ifs[d], has_declared_name(self.iad, w)
+                        matched = self.ca.check_condition(
+                            self.iad, w, i, self.source_map
                         )
+                        ifs[d] = next_elseif_ifdef_state(ifs[d], matched)
                         continue
                     self.err(line, "#elseifdef does not have a matching #if.")
                     return None, i, line, 0

@@ -1,7 +1,7 @@
 from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict, deque
-from itertools import chain, groupby
+from itertools import chain, groupby, islice
 from contextlib import closing, contextmanager, redirect_stdout
 from functools import cache, lru_cache, partial
 import gc
@@ -13,7 +13,7 @@ import struct
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Literal
 from . import ascii_lower, package_version, split_end_of_options
 
 SEVERITY_ERROR = 1
@@ -186,6 +186,9 @@ class AnalysisResult:
     label_definitions: dict[str, DefinitionRecord] = field(default_factory=dict)
     z_label_definitions: dict[str, DefinitionRecord] = field(default_factory=dict)
     document_symbols: list[DefinitionRecord] = field(default_factory=list)
+    command_ranges: list[tuple[tuple[int, int], tuple[int, int], str]] = field(
+        default_factory=list
+    )
     occurrences: list[SymbolOccurrence] | None = None
     native_link: LinkScanResult | None = None
     native_tokens: Any = field(default=None, repr=False, compare=False)
@@ -222,6 +225,33 @@ class AnalysisResult:
     semantic_tokens: tuple[str, frozenset[str], list[int]] | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _replacement_ranges: dict[int, list[tuple[int, int]]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def in_replacement_body(
+        self, bodies: list[dict[str, Any]], line: int, column: int
+    ) -> bool:
+        if self._replacement_ranges is None:
+            ranges: dict[int, list[tuple[int, int]]] = {}
+            for macro in bodies:
+                source = macro["source"]
+                source_id = source["declaration"][1]
+                for points in chain((source["map"],), source["defaults"]):
+                    for point in points:
+                        if point is None or point[3] != source_id:
+                            continue
+                        spans = ranges.setdefault(point[0] - 1, [])
+                        start = point[1]
+                        if spans and spans[-1][1] == start:
+                            spans[-1] = spans[-1][0], start + 1
+                        else:
+                            spans.append((start, start + 1))
+            self._replacement_ranges = ranges
+        return any(
+            left <= column <= right
+            for left, right in self._replacement_ranges.get(line, ())
+        )
 
     def document_definitions_for_symbol(
         self, symbol_id: str
@@ -1145,6 +1175,17 @@ def _collect_scene_symbols(
             node = sentence.get("def_cmd") or {}
             name_atom = (node.get("name") or {}).get("atom") or {}
             name = _unknown_name(lad, name_atom)
+            block = node["block"]
+            opening = _source_token_from_atom(lad, block["open_b"]["atom"], "{")
+            closing = _source_token_from_atom(lad, block["close_b"]["atom"], "}")
+            if opening and closing and opening.source_id == closing.source_id == 0:
+                result.command_ranges.append(
+                    (
+                        (opening.line, opening.end_char),
+                        (closing.line, closing.start_char),
+                        f"command {name}",
+                    )
+                )
             prop_list = node.get("prop_list") or []
             args = []
             for item in prop_list:
@@ -1582,6 +1623,7 @@ def _native_scene_analysis_result(
             native_link=link,
             native_tokens=result["native_tokens"],
             unmapped_bindings=link[3],
+            command_ranges=result["command_ranges"],
             document_symbols=[
                 _native_definition_record(item, path)
                 for item in symbols_raw
@@ -1915,15 +1957,22 @@ def _occurrence_position(item: SymbolOccurrence) -> tuple[str, int, int, int]:
     )
 
 
-def _index_occurrences(
-    groups: Iterable[Iterable[SymbolOccurrence]],
+def _index_include_occurrences(
+    tables: Iterable[OccurrenceTable],
 ) -> dict[str, list[SymbolOccurrence]]:
     out: dict[str, list[SymbolOccurrence]] = {}
+    identity = cache(_path_identity)
     seen = set()
-    for items in groups:
-        for item in items:
+    for table in tables:
+        groups = {
+            i
+            for i, group in enumerate(table.symbols)
+            if group[1].lower().endswith(".inc")
+        }
+        for item in table.occurrences(groups):
+            path = identity(item.path)
             marker = (
-                item.path,
+                path,
                 item.line,
                 item.start_char,
                 item.end_char,
@@ -1933,9 +1982,7 @@ def _index_occurrences(
             if marker in seen:
                 continue
             seen.add(marker)
-            out.setdefault(item.symbol_id, []).append(item)
-    for items in out.values():
-        items.sort(key=_occurrence_position)
+            out.setdefault(path, []).append(item)
     return out
 
 
@@ -2034,12 +2081,12 @@ def _collect_ss_string_semantics(result: AnalysisResult) -> list[StringSemanticR
     return out
 
 
-def occurrence_at_position(
+def occurrences_at_position(
     result: AnalysisResult,
     line: int,
     character: int,
     position_encoding: str = POSITION_ENCODING_UTF16,
-) -> SymbolOccurrence | None:
+) -> tuple[SymbolOccurrence, ...]:
     character = _lsp_character_to_char(
         _line_text_at(result.text, line), character, position_encoding
     )
@@ -2060,22 +2107,27 @@ def occurrence_at_position(
                     by_line.setdefault(occurrence.line, []).append(occurrence)
             result._occurrences_by_line = by_line
         items = result._occurrences_by_line.get(line, ())
-    return _occurrence_at_column(items, character)
+    return _occurrences_at_column(items, character)
 
 
-def _occurrence_at_column(
+def _occurrences_at_column(
     items: Iterable[SymbolOccurrence], character: int
-) -> SymbolOccurrence | None:
-    boundary = None
-    for occurrence in items:
-        if occurrence.start_char <= character < occurrence.end_char:
-            return occurrence
+) -> tuple[SymbolOccurrence, ...]:
+    selected = None
+    matches = {}
+    for item in items:
         if (
-            character == occurrence.end_char
-            and occurrence.end_char > occurrence.start_char
+            not item.start_char <= character <= item.end_char
+            or item.start_char == item.end_char
         ):
-            boundary = occurrence
-    return boundary
+            continue
+        span = item.start_char, item.end_char
+        if selected is None or selected[1] == character < item.end_char:
+            selected = span
+            matches.clear()
+        if span == selected:
+            matches.setdefault(item.symbol_id, item)
+    return tuple(matches.values())
 
 
 def semantic_tokens_for_result(
@@ -2237,14 +2289,16 @@ def semantic_tokens_for_result(
     return data
 
 
-def _scene_references(result: AnalysisResult, symbol: str) -> list[SymbolOccurrence]:
+def _scene_references(
+    result: AnalysisResult, symbols: tuple[str, ...]
+) -> list[SymbolOccurrence]:
     if result.native_link is not None:
         table = result.native_link[2]
-        groups = {i for i, group in enumerate(table.symbols) if group[0] == symbol}
+        groups = {i for i, group in enumerate(table.symbols) if group[0] in symbols}
         items = table.occurrences(groups)
     else:
         items = (
-            item for item in occurrences_for_result(result) if item.symbol_id == symbol
+            item for item in occurrences_for_result(result) if item.symbol_id in symbols
         )
     return sorted(items, key=_occurrence_position)
 
@@ -2480,9 +2534,10 @@ def _token_range_kind_at_position(
     line: int,
     character: int,
     position_encoding: str,
-) -> tuple[str, dict[str, Any] | None, str]:
-    occurrence = occurrence_at_position(result, line, character, position_encoding)
-    if occurrence is not None:
+) -> tuple[str, dict[str, Any] | None, str, tuple[SymbolOccurrence, ...]]:
+    occurrences = occurrences_at_position(result, line, character, position_encoding)
+    if occurrences:
+        occurrence = occurrences[0]
         return (
             occurrence.name,
             _range(
@@ -2493,12 +2548,13 @@ def _token_range_kind_at_position(
                 position_encoding,
             ),
             "label" if occurrence.kind in ("label", "z_label") else "ident",
+            occurrences,
         )
     source_token = _compiler_token_at_position(
         result, line, character, position_encoding
     )
     if source_token is None:
-        return "", None, ""
+        return "", None, "", ()
     return (
         source_token.text,
         _range(
@@ -2509,6 +2565,7 @@ def _token_range_kind_at_position(
             position_encoding,
         ),
         source_token.kind,
+        (),
     )
 
 
@@ -2518,7 +2575,7 @@ def completion_items(
     character: int,
     position_encoding: str = POSITION_ENCODING_UTF16,
 ) -> list[dict[str, Any]]:
-    token, rng, token_kind = _token_range_kind_at_position(
+    token, rng, token_kind, _ = _token_range_kind_at_position(
         result, line, character, position_encoding
     )
     prefix = ascii_lower(token)
@@ -2565,11 +2622,30 @@ def completion_items(
     for name in form_names:
         if not prefix or ascii_lower(name).startswith(prefix):
             add(name, COMPLETION_KIND_TYPE_PARAMETER, form_docs.get(name, ""))
+    cursor = (
+        line,
+        _lsp_character_to_char(
+            _line_text_at(result.text, line), character, position_encoding
+        ),
+    )
+    command_scope = next(
+        (
+            scope
+            for start, end, scope in reversed(result.command_ranges)
+            if start <= cursor <= end
+        ),
+        None,
+    )
     for rec in chain(
         result.project.completion_definitions(prefix),
         _matching_definitions(local_defs, prefix),
         _matching_definitions(_builtin_records(), prefix, builtin_keys),
     ):
+        if rec.scope.startswith("command ") and (
+            rec.scope != command_scope
+            or (rec.path == result.path and (rec.line - 1, rec.start_char) > cursor)
+        ):
+            continue
         kind = (
             COMPLETION_KIND_FUNCTION
             if rec.kind == "command"
@@ -2591,15 +2667,15 @@ def hover_for_position(
     line: int,
     character: int,
     position_encoding: str = POSITION_ENCODING_UTF16,
+    get_link_entry: Callable[[], DirectoryLinkDiagnosticsEntry] | None = None,
 ) -> dict[str, Any] | None:
-    token, rng, token_kind = _token_range_kind_at_position(
+    token, rng, token_kind, occurrences = _token_range_kind_at_position(
         result, line, character, position_encoding
     )
     if not token or rng is None:
         return None
     key = ascii_lower(token)
-    occurrence = occurrence_at_position(result, line, character, position_encoding)
-    if occurrence is None and token_kind == "keyword" and key in KEYWORD_DOCS:
+    if not occurrences and token_kind == "keyword" and key in KEYWORD_DOCS:
         return {
             "range": rng,
             "contents": {
@@ -2607,7 +2683,7 @@ def hover_for_position(
                 "value": f"**Keyword** `{token}`\n\n{KEYWORD_DOCS[key]}",
             },
         }
-    if occurrence is None and token_kind == "directive" and key in DIRECTIVE_DOCS:
+    if not occurrences and token_kind == "directive" and key in DIRECTIVE_DOCS:
         return {
             "range": rng,
             "contents": {
@@ -2616,7 +2692,7 @@ def hover_for_position(
             },
         }
     form_docs = _form_docs()
-    if occurrence is None and token_kind == "type" and key in form_docs:
+    if not occurrences and token_kind == "type" and key in form_docs:
         return {
             "range": rng,
             "contents": {
@@ -2624,19 +2700,12 @@ def hover_for_position(
                 "value": f"**Type/form** `{token}`\n\n{form_docs[key]}",
             },
         }
-    if occurrence is None:
-        return None
-    symbol_id = occurrence.symbol_id
-    local, labels = result.document_definitions_for_symbol(symbol_id)
-    candidates = [
-        *local,
-        *result.project.definitions_for_symbol(symbol_id),
-        *_builtin_symbols().get(symbol_id, ()),
-        *labels,
-    ]
+    candidates = list(
+        islice(_cursor_definitions(result, occurrences, get_link_entry, hover=True), 8)
+    )
     if candidates:
         lines: list[str] = []
-        for rec in candidates[:8]:
+        for rec in candidates:
             scope = f" ({rec.scope})" if rec.scope else ""
             where = ""
             if rec.path:
@@ -2658,6 +2727,42 @@ def _definition_records(
 ) -> Iterable[DefinitionRecord]:
     local, labels = result.document_definitions_for_symbol(symbol)
     return chain(local, result.project.definitions_for_symbol(symbol), labels)
+
+
+def _cursor_definitions(
+    result: AnalysisResult,
+    occurrences: tuple[SymbolOccurrence, ...],
+    get_link_entry: Callable[[], DirectoryLinkDiagnosticsEntry] | None,
+    *,
+    hover: bool = False,
+) -> Iterable[DefinitionRecord]:
+    for occurrence in occurrences:
+        symbol = occurrence.symbol_id
+        if get_link_entry is not None:
+            if not hover and symbol.startswith("cmd:"):
+                commands = list(get_link_entry().command_records(symbol))
+                if commands:
+                    yield from commands
+                    continue
+            if symbol.startswith(
+                _SCENE_LOCAL_PREFIXES
+            ) and result.path.lower().endswith(".inc"):
+                for item in get_link_entry().occurrences_for(symbol):
+                    if item.definition:
+                        yield DefinitionRecord(
+                            item.name,
+                            item.path,
+                            item.line + 1,
+                            item.kind,
+                            symbol,
+                            scope="scene-local",
+                            start_char=item.start_char,
+                            end_char=item.end_char,
+                        )
+                continue
+        yield from _definition_records(result, symbol)
+        if hover:
+            yield from _builtin_symbols().get(symbol, ())
 
 
 def _definition_locations(
@@ -2687,9 +2792,10 @@ def _definition_locations(
     return locations
 
 
-def definition_locations_for_occurrence(
+def definition_locations_for_occurrences(
     result: AnalysisResult,
-    occurrence: SymbolOccurrence,
+    occurrences: tuple[SymbolOccurrence, ...],
+    get_link_entry: Callable[[], DirectoryLinkDiagnosticsEntry],
     position_encoding: str,
     text_for_path: Any,
     uri_for_path: Any,
@@ -2703,7 +2809,7 @@ def definition_locations_for_occurrence(
         return text_for_path(path) if text is None else text
 
     return _definition_locations(
-        _definition_records(result, occurrence.symbol_id),
+        _cursor_definitions(result, occurrences, get_link_entry),
         result.path,
         position_encoding,
         definition_text,
@@ -2714,7 +2820,7 @@ def definition_locations_for_occurrence(
 
 
 TEXT_DOCUMENT_SYNC_FULL = 1
-LSP_INDEX_CACHE_VERSION = 42
+LSP_INDEX_CACHE_VERSION = 43
 _SCENE_LOCAL_PREFIXES = (
     "label:",
     "cmdlocal:",
@@ -2783,7 +2889,7 @@ class DirectoryLinkDiagnosticsEntry:
         default=None, init=False, repr=False, compare=False
     )
     reference_ranges: OrderedDict[
-        tuple[str, str, bool], list[tuple[str, dict[str, Any]]]
+        tuple[tuple[str, ...], str, bool], list[tuple[str, dict[str, Any]]]
     ] = field(default_factory=OrderedDict, init=False, repr=False, compare=False)
 
     def diagnostics_for_path(self, path: str) -> list[SourceDiagnostic]:
@@ -4613,37 +4719,29 @@ class SSLanguageServer:
                 project_entry=project_entry,
             )
         )
-        if (
-            not doc.path.lower().endswith(".inc")
-            or any(item.severity == SEVERITY_ERROR for item in result.diagnostics)
-            or (
-                position is not None
-                and occurrence_at_position(result, *position, self.position_encoding)
-                is not None
-            )
+        if not doc.path.lower().endswith(".inc") or any(
+            item.severity == SEVERITY_ERROR for item in result.diagnostics
         ):
             return result, get_link_entry
+        data, _ = result.project.inc_document(doc.path)
+        bodies = data.get("replacement_bodies")
+        if not bodies:
+            return result, get_link_entry
+        if position is not None:
+            line, character = position
+            line_text = _line_text_at(doc.text, line)
+            if occurrences_at_position(result, line, character, self.position_encoding):
+                return result, get_link_entry
+            column = _lsp_character_to_char(
+                line_text, character, self.position_encoding
+            )
+            if not result.in_replacement_body(bodies, line, column):
+                return result, get_link_entry
         entry = get_link_entry()
         if entry.include_occurrences is None:
-            by_identity: dict[str, list[SymbolOccurrence]] = {}
-            includes = _index_occurrences(
-                table.occurrences(
-                    {
-                        i
-                        for i, group in enumerate(table.symbols)
-                        if group[1].lower().endswith(".inc")
-                    }
-                )
-                for table in (entry.file_occurrences[path] for path in entry.file_order)
+            entry.include_occurrences = _index_include_occurrences(
+                entry.file_occurrences[path] for path in entry.file_order
             )
-            for path in entry.file_order:
-                table = entry.file_occurrences[path]
-                for group in table.symbols:
-                    for item in includes.pop(group[0], ()):
-                        by_identity.setdefault(_path_identity(item.path), []).append(
-                            item
-                        )
-            entry.include_occurrences = by_identity
         occurrences = entry.include_occurrences.setdefault(_path_identity(doc.path), [])
         if (
             doc.symbol_analysis is None
@@ -5053,7 +5151,17 @@ class SSLanguageServer:
                     return None, None
                 if not entry.ensure_occurrences(directory, doc.path):
                     return None, None
-                symbol = self.restored_cursor_symbol(doc, entry, *position)
+                line, character = position
+                column = _lsp_character_to_char(
+                    _line_text_at(doc.text, line), character, self.position_encoding
+                )
+                items = entry.file_occurrences[doc.path].occurrences(
+                    source_line=(doc.path, line)
+                )
+                matches = _occurrences_at_column(items, column)
+                if len(matches) > 1:
+                    return None, None
+                symbol = matches[0].symbol_id if matches else None
                 if symbol is None or symbol.startswith(_SCENE_LOCAL_PREFIXES):
                     return entry, symbol
             scenes = self.scene_paths(directory)
@@ -5529,7 +5637,7 @@ class SSLanguageServer:
         missing: Any = None,
         *,
         progress: str = "",
-        at_position: bool = False,
+        at_position: Literal["symbol", "completion"] | None = None,
     ) -> tuple[DocumentState, tuple[int, int] | None] | None:
         uri = self.text_document_uri_from_params(msg_id, params, progress=progress)
         if uri is None:
@@ -5538,7 +5646,11 @@ class SSLanguageServer:
         if at_position and position is None:
             return None
         doc = self.get_or_load_document(uri)
-        if doc is None:
+        if doc is None or (
+            at_position == "symbol"
+            and doc.path.lower().endswith(".inc")
+            and not _line_text_at(doc.text, position[0]).strip(" \t")
+        ):
             self.respond(msg_id, result=missing)
             return None
         return doc, position
@@ -5558,7 +5670,10 @@ class SSLanguageServer:
 
     def handle_completion(self, msg_id: Any, params: dict[str, Any]) -> None:
         request = self.load_document_request(
-            msg_id, params, {"isIncomplete": False, "items": []}, at_position=True
+            msg_id,
+            params,
+            {"isIncomplete": False, "items": []},
+            at_position="completion",
         )
         if request is None:
             return
@@ -5575,17 +5690,18 @@ class SSLanguageServer:
         self.respond(msg_id, result={"isIncomplete": False, "items": items})
 
     def handle_hover(self, msg_id: Any, params: dict[str, Any]) -> None:
-        request = self.load_document_request(msg_id, params, at_position=True)
+        request = self.load_document_request(msg_id, params, at_position="symbol")
         if request is None:
             return
         doc, position = request
         line, character = position
-        result, _ = self.analyze_symbols(doc, (line, character))
+        result, get_link_entry = self.analyze_symbols(doc, (line, character))
         hover = hover_for_position(
             result,
             line,
             character,
             self.position_encoding,
+            get_link_entry,
         )
         flag_indices = []
         anchor = None
@@ -5851,36 +5967,19 @@ class SSLanguageServer:
                     report.update(status="writeFailed", message=str(exc))
         self.respond(msg_id, result=report)
 
-    def restored_cursor_symbol(
-        self,
-        doc: DocumentState,
-        entry: DirectoryLinkDiagnosticsEntry,
-        line: int,
-        character: int,
-    ) -> str | None:
-        column = _lsp_character_to_char(
-            _line_text_at(doc.text, line), character, self.position_encoding
-        )
-        items = entry.file_occurrences[doc.path].occurrences(
-            source_line=(doc.path, line)
-        )
-        occurrence = _occurrence_at_column(items, column)
-        return occurrence.symbol_id if occurrence is not None else None
-
     def handle_definition(self, msg_id: Any, params: dict[str, Any]) -> None:
         request = self.load_document_request(
             msg_id,
             params,
             [],
             progress="SiglusSS: Finding definition",
-            at_position=True,
+            at_position="symbol",
         )
         if request is None:
             return
         doc, position = request
         line, character = position
         self.report_work_done_progress("Analyzing symbol at cursor...", 20)
-        directory = os.path.dirname(doc.path) or "."
         entry, symbol = self.restored_link_entry(doc, position)
         if entry is not None:
             records = entry.cached_definitions[doc.path].get(symbol)
@@ -5903,31 +6002,17 @@ class SSLanguageServer:
                 self.respond(msg_id, result=defs)
                 return
         result, get_link_entry = self.analyze_symbols(doc, (line, character))
-        occurrence = occurrence_at_position(
+        occurrences = occurrences_at_position(
             result, line, character, self.position_encoding
         )
-        if occurrence is None:
+        if not occurrences:
             self.respond(msg_id, result=[])
             return
-        if occurrence.symbol_id.startswith("cmd:"):
-            self.report_work_done_progress(
-                "Searching workspace command definitions...", 75
-            )
-            defs = _definition_locations(
-                get_link_entry().command_records(occurrence.symbol_id),
-                directory,
-                self.position_encoding,
-                self.text_for_path,
-                self.uri_for_path,
-            )
-            if defs:
-                self.report_work_done_progress("Definition ready.", 95)
-                self.respond(msg_id, result=defs)
-                return
         self.report_work_done_progress("Resolving definition location...", 85)
-        defs = definition_locations_for_occurrence(
+        defs = definition_locations_for_occurrences(
             result,
-            occurrence,
+            occurrences,
+            get_link_entry,
             self.position_encoding,
             self.text_for_path,
             self.uri_for_path,
@@ -5936,13 +6021,14 @@ class SSLanguageServer:
         self.respond(msg_id, result=defs)
 
     def handle_references(self, msg_id: Any, params: dict[str, Any]) -> None:
-        uri = self.text_document_uri_from_params(
-            msg_id, params, progress="SiglusSS: Finding references"
+        request = self.load_document_request(
+            msg_id,
+            params,
+            [],
+            progress="SiglusSS: Finding references",
+            at_position="symbol",
         )
-        if uri is None:
-            return
-        position = self.position_from_params(msg_id, params)
-        if position is None:
+        if request is None:
             return
         context = params.get("context")
         if context is None:
@@ -5960,10 +6046,7 @@ class SSLanguageServer:
                 "Request context.includeDeclaration must be a boolean.",
             )
             return
-        doc = self.get_or_load_document(uri)
-        if doc is None:
-            self.respond(msg_id, result=[])
-            return
+        doc, position = request
         line, character = position
         self.report_work_done_progress("Analyzing symbol at cursor...", 20)
         directory = os.path.dirname(doc.path) or "."
@@ -5979,35 +6062,40 @@ class SSLanguageServer:
         if entry is None:
             text_for_path = self.text_for_path
             result, get_link_entry = self.analyze_symbols(doc, (line, character))
-            occurrence = occurrence_at_position(
+            occurrences = occurrences_at_position(
                 result, line, character, self.position_encoding
             )
-            if occurrence is None:
+            if not occurrences:
                 self.respond(msg_id, result=[])
                 return
-            symbol = occurrence.symbol_id
+            symbols = tuple(item.symbol_id for item in occurrences)
             if not (
                 doc.path.lower().endswith(".ss")
-                and symbol.startswith(_SCENE_LOCAL_PREFIXES)
+                and all(key.startswith(_SCENE_LOCAL_PREFIXES) for key in symbols)
             ):
                 self.report_work_done_progress("Loading workspace references...", 75)
                 entry = get_link_entry()
         else:
+            symbols = (symbol,)
 
             def text_for_path(path):
                 text = entry.cached_source_texts.get(path)
                 return self.text_for_path(path) if text is None else text
 
-        key = symbol, self.position_encoding, include_declaration
+        key = symbols, self.position_encoding, include_declaration
         if entry is not None and key in entry.reference_ranges:
             ranges = entry.reference_ranges[key]
             entry.reference_ranges.move_to_end(key)
         else:
-            refs = (
-                entry.occurrences_for(symbol)
-                if entry is not None
-                else _scene_references(result, symbol)
-            )
+            if entry is None:
+                refs = _scene_references(result, symbols)
+            elif len(symbols) == 1:
+                refs = entry.occurrences_for(symbols[0])
+            else:
+                refs = sorted(
+                    chain.from_iterable(entry.occurrences_for(key) for key in symbols),
+                    key=_occurrence_position,
+                )
             if not include_declaration:
                 refs = [item for item in refs if not item.definition]
             ranges = _occurrence_ranges(refs, self.position_encoding, text_for_path)
@@ -6025,21 +6113,19 @@ class SSLanguageServer:
         )
 
     def handle_prepare_rename(self, msg_id: Any, params: dict[str, Any]) -> None:
-        request = self.load_document_request(msg_id, params, at_position=True)
+        request = self.load_document_request(msg_id, params, at_position="symbol")
         if request is None:
             return
         doc, position = request
         line, character = position
         result, _ = self.analyze_symbols(doc, (line, character))
-        occurrence = occurrence_at_position(
-            result,
-            line,
-            character,
-            self.position_encoding,
+        occurrences = occurrences_at_position(
+            result, line, character, self.position_encoding
         )
-        if occurrence is None or not occurrence.renamable:
+        if len(occurrences) != 1 or not occurrences[0].renamable:
             self.respond(msg_id, result=None)
             return
+        occurrence = occurrences[0]
         self.respond(
             msg_id,
             result={
@@ -6055,13 +6141,10 @@ class SSLanguageServer:
         )
 
     def handle_rename(self, msg_id: Any, params: dict[str, Any]) -> None:
-        uri = self.text_document_uri_from_params(
-            msg_id, params, progress="SiglusSS: Preparing rename"
+        request = self.load_document_request(
+            msg_id, params, progress="SiglusSS: Preparing rename", at_position="symbol"
         )
-        if uri is None:
-            return
-        position = self.position_from_params(msg_id, params)
-        if position is None:
+        if request is None:
             return
         raw_new_name = params.get("newName")
         if not isinstance(raw_new_name, str):
@@ -6069,25 +6152,20 @@ class SSLanguageServer:
                 msg_id, JSONRPC_INVALID_PARAMS, "Request newName must be a string."
             )
             return
-        doc = self.get_or_load_document(uri)
-        if doc is None:
-            self.respond(msg_id, result=None)
-            return
+        doc, position = request
         line, character = position
         self.report_work_done_progress("Analyzing symbol at cursor...", 20)
         result, get_link_entry = self.analyze_symbols(doc, (line, character))
-        occurrence = occurrence_at_position(
-            result,
-            line,
-            character,
-            self.position_encoding,
+        occurrences = occurrences_at_position(
+            result, line, character, self.position_encoding
         )
         new_name = raw_new_name
-        if occurrence is None or not occurrence.renamable:
+        if len(occurrences) != 1 or not occurrences[0].renamable:
             self.respond_error(
                 msg_id, JSONRPC_INVALID_PARAMS, "The selected symbol cannot be renamed."
             )
             return
+        occurrence = occurrences[0]
         self.report_work_done_progress("Loading rename locations...", 75)
         directory = os.path.abspath(os.path.dirname(doc.path))
         entry = get_link_entry()

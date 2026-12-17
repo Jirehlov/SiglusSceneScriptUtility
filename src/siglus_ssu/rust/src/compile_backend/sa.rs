@@ -813,6 +813,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                     self,
                 );
             };
+            let body_braces = (pos, after_body - 1);
             pos = after_body;
 
             let command_id = if let Some(command) = self.iad.find_command(name) {
@@ -916,6 +917,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                                 line: name_atom.line,
                             },
                             form,
+                            body_braces,
                         }),
                         command_id,
                         parameters,

@@ -74,6 +74,7 @@ pub struct CommandHeader<'src> {
     pub name: &'src str,
     pub name_atom: NameAtom,
     pub form: FormSpec<'src>,
+    pub body_braces: (usize, usize),
 }
 
 pub enum AstPayload<'src> {

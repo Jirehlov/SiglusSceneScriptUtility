@@ -463,8 +463,10 @@ siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 - **位置编码协商**：`utf-8`、`utf-16`、`utf-32`。
 - **文档与工作区同步**：全量文档同步（`didOpen`/`didChange`/`didSave`/`didClose`，含未保存缓冲区与同目录 `.inc`），以及 `workspace/didChangeWatchedFiles`。客户端支持动态注册时，服务器会请求客户端监视 `.ss` 和 `.inc` 文件。外部变更不会覆盖编辑器中已打开的缓冲区。
 - **推送与拉取诊断**：`textDocument/publishDiagnostics` 与 `textDocument/diagnostic`；基于当前文档所在目录的 `.ss` 与 `.inc` 检查链接状态，在打开/保存/关闭未保存文件或编辑时自动刷新或复用缓存。
-- **自动补全（`.`、`#`、`@`）**、**悬停提示（Hover）**、**跳转定义**、**查找引用**、**`prepareRename` / `rename`**、**文档符号**。查找引用和重命名涵盖 `#inc_start` 与 `#inc_end` 之间的场景局部 `#property` 和 `#command` 声明。重命名要求同目录的 `.ss` 与 `.inc` 文件（含未保存的缓冲区）全部通过编译和链接检查。如果改名会改变宏展开后的字面量、语法或其他符号的绑定，服务器会拒绝改名。
-- **全量语义高亮（Semantic Tokens）**：支持 `keyword`、`function`、`variable`、`parameter`、`macro`、`type`、`string`、`dialogue`、`element`、`speakerName` 与修饰符 `declaration`、`unused`。
+- **自动补全（`.`、`#`、`@`）与文档符号**。命令形参和局部 `property` 只在所属命令体内的可见范围中参与补全。
+- **悬停提示（Hover）、跳转定义与查找引用**。支持 `#inc_start` 与 `#inc_end` 之间的场景局部 `#property` 和 `#command` 声明。宏正文中的同一名称在不同展开位置绑定到多个符号时，跳转定义和查找引用会合并结果并去除重复位置。
+- **`prepareRename` 与 `rename`**。重命名支持上述场景局部声明，要求同目录的 `.ss` 与 `.inc` 文件（含未保存的缓冲区）全部通过编译和链接检查。如果符号绑定有歧义，或改名会改变宏展开后的字面量、语法或其他符号的绑定，服务器会拒绝改名。
+- **全量语义高亮（Semantic Tokens）**。支持 `keyword`、`function`、`variable`、`parameter`、`macro`、`type`、`string`、`dialogue`、`element`、`speakerName` 与修饰符 `declaration`、`unused`。用 `#ifdef` 或 `#elseifdef` 检查宏名会计入引用和使用记录。
 - **进度与取消**：`workDoneProgress` 与 `$/cancelRequest`。
 
 #### 实验性已读标记协议（`experimental.siglusReadFlags` v1）

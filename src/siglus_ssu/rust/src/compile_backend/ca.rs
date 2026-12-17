@@ -209,6 +209,7 @@ impl File1Result {
 
 pub struct File2Result {
     pub directives: Vec<(&'static str, SourceSpan)>,
+    pub condition_uses: Vec<ReplaceUse>,
     pub scene_text: String,
     pub inc_text: String,
     pub stats: PreprocessStats,
@@ -224,6 +225,24 @@ pub struct ReplaceUse {
     pub end_char: usize,
     pub source_id: isize,
     pub declaration: (String, usize),
+}
+
+impl ReplaceUse {
+    pub fn condition(tree: &ReplaceTree, name: &str, span: SourceSpan) -> Option<Self> {
+        let reversed: Vec<_> = name.chars().rev().collect();
+        let (rep, len) = tree.search(&reversed, *reversed.last()?)?;
+        if len != reversed.len() {
+            return None;
+        }
+        Some(Self {
+            name: rep.name.clone(),
+            line: span.line,
+            start_char: span.start_char,
+            end_char: span.end_char,
+            source_id: span.source_id,
+            declaration: rep.source.as_ref()?.declaration.clone()?,
+        })
+    }
 }
 
 pub struct SceneExpansion {
@@ -453,6 +472,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
             self.current_line = 1 + text.bytes().filter(|byte| *byte == b'\n').count();
             return Ok(File2Result {
                 directives: Vec::new(),
+                condition_uses: Vec::new(),
                 scene_text: input.text,
                 inc_text: String::new(),
                 stats: PreprocessStats::default(),
@@ -487,6 +507,22 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                 directives.push((needle, span));
             }
             Some(end)
+        };
+        let mut condition_uses = Vec::new();
+        let mut check_condition = |word: String, end: usize| {
+            let matched = ia_data.has_declared_name(&word);
+            if matched
+                && self.sidecar
+                && let Some(points) = source_map.get(end - word.chars().count()..end)
+                && let Some(span) = SourceSpan::from_points(points.iter())
+                && let Some(item) = ReplaceUse::condition(&ia_data.replace_tree, &word, span)
+            {
+                condition_uses.push(item);
+            }
+            if TRACK_USAGE {
+                self.used_replacements.insert(word);
+            }
+            matched
         };
 
         while chars[i] != '\0' {
@@ -572,10 +608,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                     if COLLECT_STATS {
                         stats.max_ifdef_depth = stats.max_ifdef_depth.max(depth);
                     }
-                    let matched = ia_data.has_declared_name(&word);
-                    if TRACK_USAGE {
-                        self.used_replacements.insert(word);
-                    }
+                    let matched = check_condition(word, next);
                     ifs[depth] = if matched { 1 } else { 2 };
                     i = next;
                     continue;
@@ -593,10 +626,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                     if COLLECT_STATS {
                         stats.elseifdef += 1;
                     }
-                    let matched = ia_data.has_declared_name(&word);
-                    if TRACK_USAGE {
-                        self.used_replacements.insert(word);
-                    }
+                    let matched = check_condition(word, next);
                     ifs[depth] = next_elseif_ifdef_state(ifs[depth], matched);
                     i = next;
                     continue;
@@ -701,6 +731,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         }
         Ok(File2Result {
             directives,
+            condition_uses,
             scene_text: out,
             inc_text: inc,
             stats,

@@ -323,6 +323,22 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
         true
     }
 
+    fn check_condition(&mut self, iad: &mut IaData, word: &str, start: usize, end: usize) -> bool {
+        let matched = iad.has_declared_name(word);
+        if matched
+            && self.sidecar
+            && self.source_id == 0
+            && let Some(span) = SourceSpan::from_points(self.source_map.range(start..end))
+            && let Some(item) = ReplaceUse::condition(&iad.replace_tree, word, span)
+        {
+            self.sidecar_data.replace_uses.push(item);
+        }
+        if TRACK_USAGE {
+            iad.record_named_usage(word);
+        }
+        matched
+    }
+
     fn word_ex(&self, pos: usize) -> Option<(usize, String)> {
         let ch = *self.text.get(pos)?;
         if !(ch == '_' || ch == '@' || ch.is_ascii_alphabetic() || super::ca::is_zen(ch)) {
@@ -744,10 +760,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
                 if depth >= ifs.len() {
                     return self.err(line2, "if depth overflow");
                 }
-                let matched = iad.has_declared_name(&word);
-                if TRACK_USAGE {
-                    iad.record_named_usage(&word);
-                }
+                let matched = self.check_condition(iad, &word, next, after_word);
                 ifs[depth] = if matched { 1 } else { 2 };
                 pos = after_word;
                 line = line2;
@@ -765,10 +778,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
                 let Some((after_word, word)) = self.word_ex(next) else {
                     return self.err(line2, "Missing word after #elseifdef.");
                 };
-                let matched = iad.has_declared_name(&word);
-                if TRACK_USAGE {
-                    iad.record_named_usage(&word);
-                }
+                let matched = self.check_condition(iad, &word, next, after_word);
                 ifs[depth] = next_elseif_ifdef_state(ifs[depth], matched);
                 pos = after_word;
                 line = line2;

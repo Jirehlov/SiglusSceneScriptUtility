@@ -290,25 +290,42 @@ class CharacterAnalizer:
     def get_error_str(self):
         return self.error_str
 
-    def record_directive(self, text, start, end, source_map):
-        if not self.sidecar:
-            return
-        points = [point for point in source_map[start:end] if point is not None]
+    @staticmethod
+    def _mapped_word(name, source_map):
+        points = [point for point in source_map if point is not None]
         if (
             not points
             or len({(point[0], point[3] if len(point) > 3 else 0) for point in points})
             != 1
         ):
             return
-        self.directive_tokens.append(
-            {
-                "name": text[start:end],
-                "line": points[0][0],
-                "start_char": min(point[1] for point in points),
-                "end_char": max(point[1] for point in points) + 1,
-                "source_id": points[0][3] if len(points[0]) > 3 else 0,
-            }
-        )
+        return {
+            "name": name,
+            "line": points[0][0],
+            "start_char": min(point[1] for point in points),
+            "end_char": max(point[1] for point in points) + 1,
+            "source_id": points[0][3] if len(points[0]) > 3 else 0,
+        }
+
+    def record_directive(self, text, start, end, source_map):
+        if self.sidecar:
+            token = self._mapped_word(text[start:end], source_map[start:end])
+            if token is not None:
+                self.directive_tokens.append(token)
+
+    def check_condition(self, iad, name, end, source_map):
+        mark_named_usage(iad, name)
+        if self.sidecar:
+            self.condition_names.append(name)
+            macro = iad["macro_defs"].get(name) or iad.get("global_macro_defs", {}).get(
+                name
+            )
+            if macro is not None and macro.get("source"):
+                token = self._mapped_word(name, source_map[end - len(name) : end])
+                if token is not None:
+                    token["declaration"] = macro["source"]["declaration"]
+                    self.replace_uses.append(token)
+        return has_declared_name(iad, name)
 
     def _check_str(self, t, i, s):
         if not t.startswith(s, i):
@@ -457,10 +474,10 @@ class CharacterAnalizer:
                             stats["max_ifdef_depth"] = max(
                                 int(stats.get("max_ifdef_depth", 0) or 0), d
                             )
-                            mark_named_usage(self.iad, w)
-                            if self.sidecar:
-                                self.condition_names.append(w)
-                            ifs[d] = 1 if has_declared_name(self.iad, w) else 2
+                            matched = self.check_condition(
+                                self.iad, w, i, self.source_map_1
+                            )
+                            ifs[d] = 1 if matched else 2
                             continue
                         return self.error(self.m_line, "Missing word after #ifdef.")
                     j, ok = self._check_str(t, i, "#elseifdef")
@@ -469,12 +486,10 @@ class CharacterAnalizer:
                             i, w, ok2 = self._check_word(t, j)
                             if ok2:
                                 stats["elseifdef"] += 1
-                                ifs[d] = next_elseif_ifdef_state(
-                                    ifs[d], has_declared_name(self.iad, w)
+                                matched = self.check_condition(
+                                    self.iad, w, i, self.source_map_1
                                 )
-                                mark_named_usage(self.iad, w)
-                                if self.sidecar:
-                                    self.condition_names.append(w)
+                                ifs[d] = next_elseif_ifdef_state(ifs[d], matched)
                                 continue
                             return self.error(
                                 self.m_line, "Missing word after #elseifdef."
@@ -954,6 +969,8 @@ class CharacterAnalizer:
         self.iad = piad
         if self.sidecar:
             self.directive_tokens.clear()
+            self.condition_names.clear()
+            self.replace_uses = []
             pcad["directive_tokens"] = self.directive_tokens
         t1 = self.analize_file_1(in_text)
         if not isinstance(t1, str):
@@ -973,6 +990,8 @@ class CharacterAnalizer:
         iad2 = {"pt": [], "pl": [], "ct": [], "cl": []}
         if self.sidecar:
             iad2["directive_tokens"] = self.directive_tokens
+            iad2["condition_names"] = self.condition_names
+            iad2["replace_uses"] = self.replace_uses
         from .IA import IncAnalyzer
 
         ia = IncAnalyzer(
@@ -993,9 +1012,6 @@ class CharacterAnalizer:
             self.error(ia.el, "inc: " + ia.es)
             return 0
         if self.sidecar:
-            iad2["condition_names"] = self.condition_names + iad2.get(
-                "condition_names", []
-            )
             pcad["inc_iad2"] = iad2
         if not expand:
             return 1
