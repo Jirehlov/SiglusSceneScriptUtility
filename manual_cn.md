@@ -13,7 +13,7 @@
 其核心目标是提供**定义级一致**的编译前端与字节码后端，尽可能精确地复现官方 SiglusEngine 场景脚本行为，并围绕游戏本地化、脚本开发与资源校验提供完整工具链。
 
 - **高性能与跨平台回退**：内置纯安全 Rust 原生加速扩展，可用时自动启用；当原生扩展不可用或指定 `--legacy` / `--legacy-full` 时自动回退至行为一致的纯 Python 实现。
-- **兼容性范围**：对于 `siglus-ssu` 支持的生成路径（使用有效输入与受支持选项）所产出的 `.pck` 磁盘布局、元数据与载荷编码组合，本工具提供完整的解析与编译兼容性保证；**FlixEngine** 资源 `.pck` 作为特例提供只读分析（`-a`）与解包（`-x`）支持。
+- **兼容性范围**：对于 `siglus-ssu` 支持的生成路径（使用有效输入与受支持选项）所产出的 `.pck` 磁盘布局、元数据与载荷编码组合，本工具提供完整的解析与编译兼容性保证；**FlixEngine** 资源 `.pck` 作为只读特例，支持单文件分析（`-a`）与解包（`-x`）。
 
 ---
 
@@ -122,7 +122,7 @@ siglus-ssu [-h] [-V|--version] [--legacy] [--legacy-full] [--const-profile N] [-
 | `-V`, `--version`, `version` | 输出 `siglus-ssu <版本号>` 并退出（`siglus-ssu version` 以及 `--` 之前任意位置的 `-V`/`--version` 均生效）。 |
 | `--legacy` | 仅强制编译模式（`-c`）使用纯 Python 后端，底层 Rust 原生辅助函数（LZSS、XOR、反汇编等）保持启用。 |
 | `--legacy-full` | 禁用全部 Rust 原生加速（自动隐含 `--legacy`），全程使用纯 Python 实现。 |
-| `--const-profile N` | 选择引擎常量配置档案（`0`–`11`，默认 `0`）。详见 [第 4 节](#4-引擎常量配置档案--const-profile)。不可与 `-c --tmp` 同时使用；显式指定档案会关闭 `test` 模式的自动档案回退；`test --decompile` 要求必须显式指定该项。 |
+| `--const-profile N` | 选择引擎常量配置档案（`0`–`13`，默认 `0`）。详见 [第 4 节](#4-引擎常量配置档案--const-profile)。不可与 `-c --tmp` 同时使用；显式指定档案会关闭 `test` 模式的自动档案回退；`test --decompile` 要求必须显式指定该项。 |
 | `--string-xor-multiplier N` | 覆盖场景字符串表的逐索引 XOR 乘数（`0`..`0xFFFF`，接受十进制或 `0x` 十六进制）。档案 `3`、`5`、`8` 默认为 `0`，其余档案默认为 `0x7087`，详见 [下方说明](#--string-xor-multiplier-详解)。 |
 | `--` | 位于模式标记及必选子操作之后时，将其后的所有参数均按位置参数处理（例如 `siglus-ssu test -- --sample.pck`）。所有选项必须置于 `--` 之前；若某**选项的参数值**以 `-` 开头，请改用绝对路径或加 `./` 前缀。 |
 
@@ -231,10 +231,12 @@ SiglusEngine 的加密 `Scene.pck`（包头 `scn_data_exe_angou_mod != 0`）与�
 | `7` | `4` | `counter.wait_key` 返回表单改为 `void`；允许 `command` 外声明局部 `property`；`&&` 与 `\|\|` 同优先级左结合；Z 标签限 `#z0`–`#z99`（上限 100）。 | *Rurumi* / *Yamiiro*。 |
 | `8` | `5` | 类型编号改用 `frameaction=1212`、`intlistref=11`；允许 `command` 外声明局部 `property`；Z 标签限 `#z0`–`#z99`；调用 `global.wipe(key_skip=...)` 与 `global.mask_wipe(key_skip=...)` 时保留整型变量引用（其他整型表达式仍按值传递）。 | *Rewrite* 体验版。 |
 | `9` | `2` | 元素编号 `47` 定义为 `worldlist` 类型的 `global.world` 属性，取代 `global.msgbtn` 命令。 | *Rewrite Harvest festa!*。 |
-| `10` | `0` | 扩展 24 个移动端表单及 UI、触控、网络、商店与扩展资源接口（如 `global.sheet`、`global.touch`、`global.connect`、`global.appstore`、`global.googleplay`、`global.extend`，部分内部对象使用 `mobile_*` 占位名）；`global.message_box` 返回类型由 `void` 改为 `int` 并新增命名参数 `title_str`。 | *FlixEngine*（移动版 SiglusEngine）。 |
+| `10` | `0` | 扩展 24 个移动端表单及 UI、触控、网络、商店与扩展资源接口（如 `global.sheet`、`global.touch`、`global.connect`、`global.appstore`、`global.googleplay`、`global.extend`，部分内部对象使用 `mobile_*` 占位名）；`global.message_box` 返回类型由 `void` 改为 `int` 并新增命名参数 `title_str`。 | *FlixEngine*（移动版 SiglusEngine），*Little Busters! SS* 第 5 卷。 |
 | `11` | `0` | 允许空的全局 `#property` 声明，以保留名为 `U+0000` 的 `int` 属性槽位（反编译亦对应输出空 `#property`）。 | *星逢のプリズムギア*。 |
+| `12` | `10` | 省略 `CD_SEL_BLOCK_START` 和 `CD_SEL_BLOCK_END`，保留选择命令的表达式限制。 | *FlixEngine*，*Little Busters! SS* 第 1–3 卷。 |
+| `13` | `10` | 只生成 `CD_SEL_BLOCK_START`，保留选择命令的表达式限制。 | *FlixEngine*，*Little Busters! SS* 第 4 卷。 |
 
-> **自动识别建议**：对于内嵌了原始源码的 `.pck`，直接运行 `siglus-ssu test Scene.pck`（不传 `--const-profile`），工具会自动依次尝试 `0`–`11` 并在输出中报告成功匹配的档案编号。
+> **自动选择档案**　对于内嵌源码的 `.pck`，运行 `siglus-ssu test Scene.pck` 时省略 `--const-profile`，工具会依次尝试 `0`–`13`，并报告首个载荷一致的档案。同一个包可能匹配多个档案。
 
 ---
 
@@ -369,10 +371,11 @@ siglus-ssu -a --gei <Gameexe.dat> [Gameexe.dat_2] [--angou VALUE]
 
 #### 通用规则
 
-- 传入两个同类型文件时执行结构对比；传入两个不同类型文件时分别独立分析。
+- `-a` 双文件模式下，只要任一输入是 FlixEngine 资源 `.pck`，即返回 `2`，使用 `--payload` 时也一样。要查看资源包结构，请单独传入该文件。
+- 对于其他输入，`-a` 对同类型文件执行结构对比，对不同类型文件分别进行分析。
 - 任一文件分析失败均返回非零退出码。截断的 `.tcr` 在单文件分析和对比时均返回 `1`；`.gan` 分析和对比会去除 G00 资源名末尾 NUL 字节；`.gan`、`.cgm` 或 `.tcr` 任一输入无法完整解析则结构对比失败。
 - `--readall`、`--apply`、`--read-flags` 与 `--word` 均为独立子操作，彼此及对比修饰符均不可混用。
-- `.pck` 分析与对比表会包含 `ID` 列（读取内嵌 `.ss` 首行 `// #SCENE_SCRIPT_ID = NNNN`，支持 UTF-8、CP932 及带 BOM 的 UTF-16/UTF-32），并参与对比判定。
+- 分析或对比场景 `.pck` 时，如果 `-a` 在内嵌 `.ss` 的首行读到 `// #SCENE_SCRIPT_ID = NNNN`，表格会显示 `ID` 列。支持 UTF-8、CP932 及带 BOM 的 UTF-16/UTF-32。对比时会计入 ID 差异。
 - 分析 `config.sav` 或 `global.sav` 时会在同目录导出单行化转义字符串的 `<stem>.txt`（若已存在则保留不覆盖）。
 
 #### 专项选项说明
@@ -380,7 +383,7 @@ siglus-ssu -a --gei <Gameexe.dat> [Gameexe.dat_2] [--angou VALUE]
 | 选项 | 说明 |
 | :--- | :--- |
 | `--disam` | 在每个被分析的 `.dat` 同目录写入 `<scene>.dat.txt`；仅支持 1 个或 2 个场景 `.dat` 输入。 |
-| `--payload` | 规范化比对两个 `.pck` 或两个 `.dat` 的运行时语义载荷，计算开销较高（`.pck` 自动并行）。 |
+| `--payload` | 规范化比对两个场景 `.pck` 或两个 `.dat` 的运行时语义载荷，计算开销较高（`.pck` 自动并行）。 |
 | `--word` | 按内置固定 Unicode 码位范围统计 `.pck` 中各场景 `.dat` 与内嵌 `.ss` 的对话单元数，写出 UTF-8-BOM CRLF CSV（默认 `<pck_stem>.word.csv`；列：`type,path,status,dialogue_lines,dialogue_count,error`）。输出不可覆盖输入 PCK 或密钥文件。 |
 | `--readall` | 就地解锁 `read.sav` 的全部已读标记，或解锁 `global.sav` 中引擎管理的 `cg_table`、`bgm_table` 与 `chrkoe[*].look_flag`（不解锁 Steam 成就，也不改动无关的通用全局标志数组）。修改前自动创建不覆盖已有备份的 `.bak` 备份。 |
 | `--apply` | 读取与输入存档同目录的同名 `<stem>.txt`（例如 `global.sav` 对应 `global.txt`，支持 UTF-8（含或不含 BOM）或 CP932）并应用回 `global.sav`（修改前创建不覆盖 `.bak` 备份）。支持字段：`G[n]`、`Z[n]`、`cg_table[n]`、`bgm_table[n]`、`chrkoe[n].look_flag`（值接受 `true`/`false` 或整数），其余字段忽略；若同条目出现冲突值会在写入前报错中止。 |
@@ -858,7 +861,7 @@ siglus-ssu --const-profile N test --decompile [--serial] [--report-json FILE] <i
 
 #### 规则与结果状态
 
-- **默认（内嵌源码往返）模式**：未声明 OS 段的 `.pck` 记为 `SKIP`；声明了 OS 段但不可读或为空时记为 `FAIL`。未显式指定 `--const-profile` 时按 `0`–`11` 顺序自动尝试并在需要时以 `--charset utf8 --allow-invalid` 重试；显式指定 `--const-profile` 后仅测试该档案且无自动回退，仅此时允许附加 `--allow-invalid`（对内嵌源码启用 UTF-8 替换解码）。显式 `--string-xor-multiplier` 作用于所有尝试。
+- **默认（内嵌源码往返）模式**：未声明 OS 段的 `.pck` 记为 `SKIP`；声明了 OS 段但不可读或为空时记为 `FAIL`。未显式指定 `--const-profile` 时按 `0`–`13` 顺序自动尝试并在需要时以 `--charset utf8 --allow-invalid` 重试；显式指定 `--const-profile` 后仅测试该档案且无自动回退，仅此时允许附加 `--allow-invalid`（对内嵌源码启用 UTF-8 替换解码）。显式 `--string-xor-multiplier` 作用于所有尝试。
 - **`--decompile`（反编译往返）模式**：要求**显式指定 `--const-profile N`**（不接受 `--allow-invalid`）；使用 `--charset utf8 --no-lzss` 从反编译源码重编并检查载荷相等，成功固定记为 `PAYLOAD_SAME`。
 - **`--serial`**：在重编译阶段禁用并行场景编译（改用串行编译）。
 - **`--report-json FILE`**（或 `--report-json=FILE`）：输出 `{"decompile": bool, "results": [...]}` JSON（含 `path`、`status`、`detail`、`elapsed`、`timings`、`profile`、`allow_invalid`、`compile_backend`；失败或跳过项后三者为 `null`）。报告不得覆盖输入 `.pck` 或密钥文件。
@@ -887,7 +890,7 @@ siglus-ssu --const-profile N test --decompile [--serial] [--report-json FILE] <i
 
 ## 7. SiglusSS 语言规范
 
-本节为 `siglus-ssu` 两侧编译后端与 LSP 共同遵循的**定义级 SiglusSS 语言规范**。运行时内置表单（form）、系统元素编码、内置命令签名、`#z` 标签上限、默认字符串 XOR 乘数、选择命令限制及档案级语法开关均由所选 `--const-profile`（`0`–`11`）提供；完整定义见 [const.py](src/siglus_ssu/const.py)，档案差异见 [第 4 节](#4-引擎常量配置档案--const-profile)。
+本节为 `siglus-ssu` 两侧编译后端与 LSP 共同遵循的**定义级 SiglusSS 语言规范**。运行时内置表单（form）、系统元素编码、内置命令签名、`#z` 标签上限、默认字符串 XOR 乘数、选择命令限制及档案级语法开关均由所选 `--const-profile`（`0`–`13`）提供；完整定义见 [const.py](src/siglus_ssu/const.py)，档案差异见 [第 4 节](#4-引擎常量配置档案--const-profile)。
 
 ### 7.1 源文件、编码与预处理流程
 

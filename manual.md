@@ -13,7 +13,7 @@
 Its core design goal is a **definition-level compatible** compiler frontend and bytecode backend that reproduces official SiglusEngine script behavior as closely as possible while providing a complete toolchain for localization, script authoring, and asset verification.
 
 - **High performance with pure-Python fallback**: Includes pure safe Rust native acceleration extensions enabled automatically when available; if native acceleration is unavailable or `--legacy` / `--legacy-full` is passed, execution falls back seamlessly to a behaviorally aligned pure-Python implementation.
-- **Compatibility scope**: Full parsing and compilation guarantees cover combinations of on-disk `.pck` layout, metadata, and payload encodings that `siglus-ssu` can produce through supported generation paths using valid inputs and options; **FlixEngine** resource `.pck` archives are supported as a special read-only case for analysis (`-a`) and extraction (`-x`).
+- **Compatibility scope**: Full parsing and compilation guarantees cover combinations of on-disk `.pck` layout, metadata, and payload encodings that `siglus-ssu` can produce through supported generation paths using valid inputs and options; **FlixEngine** resource `.pck` archives are supported as a special read-only case for single-file analysis (`-a`) and extraction (`-x`).
 
 ---
 
@@ -122,7 +122,7 @@ Place global options before `--`, on either side of the mode flag. Both `--const
 | `-V`, `--version`, `version` | Print `siglus-ssu <version>` and exit (`siglus-ssu version` and `-V`/`--version` anywhere before `--` are accepted). |
 | `--legacy` | Force compile mode (`-c`) to use the pure-Python compiler backend while keeping low-level Rust helpers (LZSS, XOR, disassembly, etc.) enabled. |
 | `--legacy-full` | Disable all Rust native acceleration (implicitly enables `--legacy`) and run pure Python end-to-end. |
-| `--const-profile N` | Select the engine constant profile (`0`–`11`, default `0`). See [Section 4](#4-engine-constant-profiles---const-profile). Incompatible with `-c --tmp`; disables automatic profile fallback in `test`; mandatory for `test --decompile`. |
+| `--const-profile N` | Select the engine constant profile (`0`–`13`, default `0`). See [Section 4](#4-engine-constant-profiles---const-profile). Incompatible with `-c --tmp`; disables automatic profile fallback in `test`; mandatory for `test --decompile`. |
 | `--string-xor-multiplier N` | Override the per-index scene string table XOR multiplier (`0`..`0xFFFF`, decimal or `0x` hex). Defaults to `0` for profiles `3`, `5`, `8` and `0x7087` for all others; see [details below](#--string-xor-multiplier-details). |
 | `--` | After a mode (and any required sub-action), treat all subsequent arguments as positional (e.g., `siglus-ssu test -- --sample.pck`). All options must precede `--`; if an **option argument** starts with `-`, use an absolute path or prefix `./`. |
 
@@ -231,10 +231,12 @@ The table below lists **exact deltas** relative to each profile's reference prof
 | `7` | `4` | Changes `counter.wait_key` to `void`; allows call-local `property` outside `command`; places `&&` and `\|\|` at equal precedence (left-to-right); caps z-labels at `#z0`–`#z99` (limit 100). | *Rurumi* / *Yamiiro*. |
 | `8` | `5` | Uses type codes `frameaction=1212` and `intlistref=11`; allows call-local `property` outside `command`; caps z-labels at `#z0`–`#z99`; preserves integer variable references for `global.wipe(key_skip=...)` and `global.mask_wipe(key_skip=...)` (other integer expressions still pass by value). | *Rewrite* Trial. |
 | `9` | `2` | Assigns element code `47` to `global.world` property of form `worldlist`, replacing `global.msgbtn`. | *Rewrite Harvest festa!*. |
-| `10` | `0` | Adds 24 mobile forms plus UI, touch, network, store, and extended resource APIs (such as `global.sheet`, `global.touch`, `global.connect`, `global.appstore`, `global.googleplay`, `global.extend`; several internal objects use `mobile_*` placeholder names); changes `global.message_box` from `void` to `int` and adds named argument `title_str`. | *FlixEngine* (mobile SiglusEngine). |
+| `10` | `0` | Adds 24 mobile forms plus UI, touch, network, store, and extended resource APIs (such as `global.sheet`, `global.touch`, `global.connect`, `global.appstore`, `global.googleplay`, `global.extend`; several internal objects use `mobile_*` placeholder names); changes `global.message_box` from `void` to `int` and adds named argument `title_str`. | *FlixEngine* (mobile SiglusEngine), *Little Busters! SS* Vol. 5. |
 | `11` | `0` | Allows an empty global `#property` declaration to reserve an `int` property slot named `U+0000` (decompiler also emits an empty `#property`). | *星逢のプリズムギア*. |
+| `12` | `10` | Omits both `CD_SEL_BLOCK_START` and `CD_SEL_BLOCK_END`. Selection-command expression restrictions still apply. | *FlixEngine*, *Little Busters! SS* Vol. 1–3. |
+| `13` | `10` | Emits `CD_SEL_BLOCK_START` only. Selection-command expression restrictions still apply. | *FlixEngine*, *Little Busters! SS* Vol. 4. |
 
-> **Auto-detection tip**: For `.pck` archives containing embedded original sources, run `siglus-ssu test Scene.pck` without `--const-profile`; it tries profiles `0`–`11` automatically and prints the matching profile ID.
+> **Automatic profile selection** — For a `.pck` with embedded sources, run `siglus-ssu test Scene.pck` without `--const-profile`. It tries profiles `0`–`13` in order and reports the first one that reproduces the payload. Several profiles can match the same archive.
 
 ---
 
@@ -369,10 +371,11 @@ siglus-ssu -a --gei <Gameexe.dat> [Gameexe.dat_2] [--angou VALUE]
 
 #### General Rules
 
-- Two inputs of the same type run a structural comparison; two inputs of different types run standalone analysis for each.
+- Two-file `-a` returns `2` if either input is a FlixEngine resource `.pck`, including when `--payload` is set. Use `-a` with one file to inspect the archive.
+- For other inputs, `-a` compares files of the same type structurally and analyzes files of different types separately.
 - Any per-file failure returns non-zero. Truncated `.tcr` files return `1` in both single-file analysis and comparison; `.gan` inspection and comparison strip trailing NUL bytes from G00 asset names; failure to parse either input fails structural comparison for `.gan`, `.cgm`, or `.tcr`.
 - `--readall`, `--apply`, `--read-flags`, and `--word` are standalone sub-operations and cannot be combined with each other or with comparison modifiers.
-- `.pck` analysis and comparison tables include an `ID` column parsed from line 1 of embedded `.ss` sources (`// #SCENE_SCRIPT_ID = NNNN`, supporting UTF-8, CP932, and UTF-16/UTF-32 with BOM) and include `ID` mismatches in comparisons.
+- For scene `.pck` files, `-a` adds an `ID` column when it finds `// #SCENE_SCRIPT_ID = NNNN` on the first line of an embedded `.ss` file. It reads UTF-8, CP932, and BOM-marked UTF-16/UTF-32. Comparisons take ID differences into account.
 - Inspecting `config.sav` or `global.sav` exports a single-line escaped text dump `<stem>.txt` in the same directory if not already present (existing files are preserved).
 
 #### Mode-Specific Options
@@ -380,7 +383,7 @@ siglus-ssu -a --gei <Gameexe.dat> [Gameexe.dat_2] [--angou VALUE]
 | Option | Description |
 | :--- | :--- |
 | `--disam` | Write `<scene>.dat.txt` next to each analyzed `.dat`; valid only for 1 or 2 scene `.dat` inputs. |
-| `--payload` | Normalize and compare runtime scene semantics between two `.pck` or two `.dat` files; computationally expensive (automatically parallelized for `.pck`). |
+| `--payload` | Compare the normalized runtime payloads of two scene `.pck` files or two `.dat` files. This can be CPU-intensive. The tool processes `.pck` scenes in parallel. |
 | `--word` | Count dialogue units for every `.dat` and embedded `.ss` inside a `.pck` using fixed Unicode ranges and write UTF-8-BOM CRLF CSV (default `<pck_stem>.word.csv`; columns: `type,path,status,dialogue_lines,dialogue_count,error`). Must not overwrite the input PCK or key file. |
 | `--readall` | Unlock all read flags in `read.sav` in-place, or unlock engine-managed `cg_table`, `bgm_table`, and `chrkoe[*].look_flag` in `global.sav` (does not unlock Steam achievements or unrelated general global flag arrays). Creates a non-overwriting `.bak` backup first. |
 | `--apply` | Read same-directory `<stem>.txt` (e.g., `global.txt` for `global.sav`, supporting UTF-8 with or without BOM or CP932) and apply edits back to `global.sav` with a non-overwriting `.bak` backup. Supports `G[n]`, `Z[n]`, `cg_table[n]`, `bgm_table[n]`, and `chrkoe[n].look_flag` (`true`/`false` or integer); ignores other fields; aborts before writing if conflicting values appear for the same entry. |
@@ -858,7 +861,7 @@ siglus-ssu --const-profile N test --decompile [--serial] [--report-json FILE] <i
 
 #### Rules and Result Statuses
 
-- **Default (embedded-source round-trip)**: `.pck` archives without a declared OS section report `SKIP`; declared-but-unreadable/empty OS sections report `FAIL`. Without an explicit `--const-profile`, tries `0`–`11` sequentially and retries failed attempts with `--charset utf8 --allow-invalid`; an explicit `--const-profile` tests only that profile with no fallback and is required to enable `--allow-invalid` (UTF-8 replacement decoding on embedded sources). Explicit `--string-xor-multiplier` applies to all attempts.
+- **Default (embedded-source round-trip)**: `.pck` archives without a declared OS section report `SKIP`; declared-but-unreadable/empty OS sections report `FAIL`. Without an explicit `--const-profile`, tries `0`–`13` sequentially and retries failed attempts with `--charset utf8 --allow-invalid`; an explicit `--const-profile` tests only that profile with no fallback and is required to enable `--allow-invalid` (UTF-8 replacement decoding on embedded sources). Explicit `--string-xor-multiplier` applies to all attempts.
 - **`--decompile` round-trip**: Requires an **explicit `--const-profile N`** (disallows `--allow-invalid`); rebuilds decompiled sources with `--charset utf8 --no-lzss` and checks payload equivalence (`PAYLOAD_SAME` on success).
 - **`--serial`**: Disable parallel scene compilation during rebuild (compile scenes sequentially).
 - **`--report-json FILE`** (or `--report-json=FILE`): Writes `{"decompile": bool, "results": [...]}` JSON (`path`, `status`, `detail`, `elapsed`, `timings`, `profile`, `allow_invalid`, `compile_backend`; last three are `null` on failure/skip). Must not overwrite any input `.pck` or key file.
@@ -887,7 +890,7 @@ While faithfully matching official SiglusEngine behavior, `siglus-ssu` has the f
 
 ## 7. SiglusSS Language Specification
 
-This section defines the **definition-level SiglusSS specification** implemented identically by both `siglus-ssu` compiler backends and the LSP. Built-in forms, element codes, command signatures, `#z` limits, default string XOR multipliers, selection restrictions, and profile syntax flags come from the selected `--const-profile` (`0`–`11`); see [const.py](src/siglus_ssu/const.py) and [Section 4](#4-engine-constant-profiles---const-profile).
+This section defines the **definition-level SiglusSS specification** implemented identically by both `siglus-ssu` compiler backends and the LSP. Built-in forms, element codes, command signatures, `#z` limits, default string XOR multipliers, selection restrictions, and profile syntax flags come from the selected `--const-profile` (`0`–`13`); see [const.py](src/siglus_ssu/const.py) and [Section 4](#4-engine-constant-profiles---const-profile).
 
 ### 7.1 Source Files, Encoding, and Preprocessing
 

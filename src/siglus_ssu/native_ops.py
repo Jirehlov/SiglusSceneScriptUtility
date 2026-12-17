@@ -151,6 +151,7 @@ def _native_compile_constants_config():
             [int(parent), int(code)] for parent, code in C.READ_FLAG_COMMAND_CODES
         ],
         "selection_command_codes": selection_command_codes,
+        "selection_block": C.SELECTION_BLOCK,
         "allow_property_out_of_command": C.ALLOW_PROPERTY_OUT_OF_COMMAND,
         "allow_empty_global_property": C.ALLOW_EMPTY_GLOBAL_PROPERTY,
         "scene_string_xor_multiplier": _runtime._SCENE_STRING_XOR_MULTIPLIER,

@@ -148,9 +148,13 @@ impl<'a> BytecodeBuilder<'a> {
                             pending.push(CompileStep::Statements(statements));
                         }
                         self.write_line(node.line);
-                        if node.include_selection {
-                            self.push_u8(self.codes.cd.sel_block_start);
-                            pending.push(CompileStep::Byte(self.codes.cd.sel_block_end));
+                        if node.include_selection
+                            && let Some((start, end)) = self.codes.selection_block
+                        {
+                            self.push_u8(start);
+                            if let Some(end) = end {
+                                pending.push(CompileStep::Byte(end));
+                            }
                         }
                         pending.push(CompileStep::Node(node));
                     }

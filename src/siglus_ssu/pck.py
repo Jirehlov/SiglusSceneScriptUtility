@@ -67,7 +67,7 @@ from .path_policy import (
 MAX_SCENE_LIST = 2000
 
 
-def _parse_flix_pck(blob: bytes) -> dict:
+def parse_flix_pck(blob: bytes) -> dict:
     if (not blob) or len(blob) < 0x20:
         return {}
     ver, cnt, data_rel, idx_rel = struct.unpack_from("<4I", blob, 0)
@@ -134,7 +134,7 @@ def _parse_flix_pck(blob: bytes) -> dict:
 
 
 def looks_like_pck(blob):
-    return looks_like_siglus_pck(blob) or bool(_parse_flix_pck(blob))
+    return looks_like_siglus_pck(blob) or bool(parse_flix_pck(blob))
 
 
 def _read_pck_scene_directory(blob, header, input_pck):
@@ -1350,7 +1350,7 @@ def pck_word_count(
         sys.stderr.write(f"analyze: --word: {exc}\n")
         return 2
     blob = read_bytes(input_pck)
-    if _parse_flix_pck(blob) and (not looks_like_siglus_pck(blob)):
+    if parse_flix_pck(blob):
         print("unsupported --word input: flix .pck is not supported")
         return 1
     if not looks_like_siglus_pck(blob):
@@ -1474,8 +1474,8 @@ def pck_word_count(
 
 
 def pck(blob: bytes, input_pck: str = "", explicit_angou: str = "") -> int:
-    flix_info = _parse_flix_pck(blob)
-    if flix_info and (not looks_like_siglus_pck(blob)):
+    flix_info = parse_flix_pck(blob)
+    if flix_info:
         secs, meta = _flix_pck_sections(blob, flix_info)
         h = meta["header"]
         print("header:")
@@ -2278,8 +2278,8 @@ def extract_pck(
     ok_cnt = 0
     fail_cnt = 0
     dat = read_bytes(input_pck)
-    flix_info = _parse_flix_pck(dat)
-    if flix_info and (not looks_like_siglus_pck(dat)):
+    flix_info = parse_flix_pck(dat)
+    if flix_info:
         if dat_txt or decompile:
             option = "--decompile" if decompile else "--disam"
             sys.stderr.write(f"{option} is not supported for Flix .pck containers\n")

@@ -750,14 +750,14 @@ class BS:
         if not isinstance(sentense, dict):
             return False
         node_line = int(sentense.get("node_line", 0) or 0)
-        is_inc = bool(sentense.get("is_include_sel"))
+        block = C.SELECTION_BLOCK if sentense.get("is_include_sel") else None
         s._bs_write_cd_nl(node_line)
-        if is_inc:
-            s.out_scn["scn"].push_u8(C.CD_SEL_BLOCK_START)
+        if block is not None:
+            s.out_scn["scn"].push_u8(block[0])
         if not (yield (s.bs_sentence_sub, sentense)):
             return False
-        if is_inc:
-            s.out_scn["scn"].push_u8(C.CD_SEL_BLOCK_END)
+        if block is not None and block[1] is not None:
+            s.out_scn["scn"].push_u8(block[1])
         return True
 
     @iterative_method

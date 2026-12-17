@@ -393,6 +393,12 @@ def compare_files(
     b2 = read_bytes(p2)
     t1 = _detect_type(p1, b1)
     t2 = _detect_type(p2, b2)
+    for path, kind, blob in ((p1, t1, b1), (p2, t2, b2)):
+        if kind == "pck" and pck.parse_flix_pck(blob):
+            sys.stderr.write(
+                f"analyze: two-file comparison does not support Flix resource .pck files ({path})\n"
+            )
+            return 2
     if compare_payload and (t1 != t2 or t1 not in ("pck", "dat")):
         sys.stderr.write(
             "analyze: --payload requires two .pck files or two .dat files\n"

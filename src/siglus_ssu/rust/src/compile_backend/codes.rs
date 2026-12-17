@@ -168,8 +168,6 @@ code_table! {
     command => "CD_COMMAND",
     text => "CD_TEXT",
     name => "CD_NAME",
-    sel_block_start => "CD_SEL_BLOCK_START",
-    sel_block_end => "CD_SEL_BLOCK_END",
 }
 
 code_table! {
@@ -193,6 +191,7 @@ pub struct RuntimeCodes {
     pub form_bytecode: Vec<i32>,
     pub form_names: Vec<String>,
     pub selection_command_codes: HashSet<(i32, i32)>,
+    pub selection_block: Option<(i32, Option<i32>)>,
     pub message_block_command_codes: HashSet<(i32, i32)>,
     pub read_flag_command_codes: HashSet<(i32, i32)>,
     pub la: LexCodes,
@@ -220,6 +219,7 @@ impl RuntimeCodes {
             elm: ElementCodes::from_constants(constants)?,
             element_type: ElementTypeCodes::from_constants(constants)?,
             selection_command_codes: constants.selection_command_codes.iter().copied().collect(),
+            selection_block: constants.selection_block,
             message_block_command_codes: constants
                 .message_block_command_codes
                 .iter()
