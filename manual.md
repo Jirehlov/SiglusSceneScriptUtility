@@ -2,7 +2,7 @@
 
 > **CLI only:** This project supports only the `siglus-ssu` command-line interface, provides no support for direct Python module imports or calls, and accepts no responsibility for any resulting issues.
 
-**Version:** 0.5.10
+**Version:** 0.6.0
 
 **Repository:** [GitHub](https://github.com/Jirehlov/SiglusSceneScriptUtility)
 
@@ -1163,5 +1163,5 @@ siglus-ssu -c --dat-repack work/output_20260101_120000_000000000 out/Scene.pck
 
 ## 9. License
 
-- **Source code**: Dual-licensed under your choice of **Unlicense** or **BSD Zero Clause License (`0BSD`)**.
-- **Built-in fixed Unicode tables** (derived from Unicode Character Database 18.0.0): Licensed under the **Unicode License (`Unicode-3.0`)**.
+- The [source code license](LICENSE) lets you choose between the Unlicense and the BSD Zero Clause License (`0BSD`).
+- The fixed character tables derived from the Unicode Character Database 18.0.0 are covered by the [Unicode License (`Unicode-3.0`)](LICENSE-UNICODE).

@@ -2,7 +2,7 @@
 
 > **仅支持 CLI：** 本项目仅支持 `siglus-ssu` 命令行接口，不提供也不支持直接导入或调用 Python 模块，亦不对由此产生的任何问题负责。
 
-**版本：** 0.5.10
+**版本：** 0.6.0
 
 **仓库地址：** [GitHub](https://github.com/Jirehlov/SiglusSceneScriptUtility)
 
@@ -1163,5 +1163,5 @@ siglus-ssu -c --dat-repack work/output_20260101_120000_000000000 out/Scene.pck
 
 ## 9. 许可证
 
-- **源代码**：可在 **Unlicense** 或 **BSD Zero Clause License (`0BSD`)** 中任选其一使用。
-- **内置固定 Unicode 字符表**（源自 Unicode Character Database 18.0.0）：遵循 **Unicode License (`Unicode-3.0`)**。
+- [源代码许可](LICENSE)允许你在 Unlicense 和 BSD Zero Clause License（`0BSD`）之间任选其一。
+- 源自 Unicode Character Database 18.0.0 的内置固定字符表遵循 [Unicode License（`Unicode-3.0`）](LICENSE-UNICODE)。

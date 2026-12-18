@@ -3,6 +3,13 @@
 All notable changes to this project will be documented in this file.
 
 
+## [v0.6.0] - 2026-12-18
+
+- Celebrating the release of Summer Pockets Sunnyside Stories!
+- Added FlixEngine profiles `12` and `13` for scripts that omit both selection markers or emit only the start marker. FlixEngine resource archives support extraction and single-file analysis only.
+- Sped up G00 extraction with a new lossless PNG encoder and batched writes for multi-cut files. Without `--trim`, Type 0 and Type 2 PNGs can be larger because the encoder stores pixel data uncompressed and compresses long gaps between tiles.
+
+
 ## [v0.5.10] - 2026-12-08
 
 - In memory of Jun Maeda.

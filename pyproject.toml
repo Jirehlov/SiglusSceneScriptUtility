@@ -4,12 +4,12 @@ build-backend = "maturin"
 
 [project]
 name = "siglus-ssu"
-version = "0.5.10"
+version = "0.6.0"
 description = "SiglusEngine SceneScript Utility for compiling, extracting and analyzing scripts and other resource files."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "(Unlicense OR 0BSD) AND Unicode-3.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSE-UNICODE"]
 authors = [
     { name = "Jirehlov" }
 ]

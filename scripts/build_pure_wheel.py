@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import shutil
 import textwrap
@@ -29,11 +30,11 @@ for src in pkg_src.rglob("*"):
     dst = pkg_dst / rel
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)
-shutil.copy2(root / "README.md", temp / "README.md")
-shutil.copy2(root / "LICENSE", temp / "LICENSE")
+for name in ("README.md", *project["license-files"]):
+    shutil.copy2(root / name, temp / name)
 pyproject = (
     textwrap.dedent(
-        """
+        f"""
     [build-system]
     requires = ["setuptools>=84.0.0", "wheel>=0.48.0"]
     build-backend = "setuptools.build_meta"
@@ -43,9 +44,9 @@ pyproject = (
     description = "SiglusEngine SceneScript Utility for compiling, extracting and analyzing scripts and other resource files."
     readme = "README.md"
     requires-python = ">=3.12"
-    license = "{license}"
-    license-files = ["LICENSE"]
-    authors = [{ name = "Jirehlov" }]
+    license = {json.dumps(project["license"])}
+    license-files = {json.dumps(project["license-files"])}
+    authors = [{{ name = "Jirehlov" }}]
     dependencies = []
     [project.scripts]
     siglus-ssu = "siglus_ssu.__main__:main"
@@ -59,8 +60,5 @@ pyproject = (
     """
     ).strip()
     + "\n"
-)
-pyproject = pyproject.replace("{version}", version).replace(
-    "{license}", project["license"]
 )
 (temp / "pyproject.toml").write_text(pyproject, encoding="utf-8", newline="\r\n")

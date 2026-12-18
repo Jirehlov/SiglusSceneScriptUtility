@@ -8,7 +8,7 @@ See the **[English Manual](https://github.com/Jirehlov/SiglusSceneScriptUtility/
 
 ## License
 
-The source code is available under your choice of the **Unlicense** or the
-**BSD Zero Clause License (0BSD)**. The fixed character tables derived from the
-Unicode Character Database 18.0.0 are covered by the **Unicode License
-(Unicode-3.0)**. See [LICENSE](https://github.com/Jirehlov/SiglusSceneScriptUtility/blob/main/LICENSE).
+The [source code license](https://github.com/Jirehlov/SiglusSceneScriptUtility/blob/main/LICENSE)
+lets you choose between the **Unlicense** and the **BSD Zero Clause License (0BSD)**.
+The fixed character tables derived from the Unicode Character Database 18.0.0
+are covered by the [Unicode License (Unicode-3.0)](https://github.com/Jirehlov/SiglusSceneScriptUtility/blob/main/LICENSE-UNICODE).
