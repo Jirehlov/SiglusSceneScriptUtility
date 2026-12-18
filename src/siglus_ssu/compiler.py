@@ -54,7 +54,7 @@ from .common import (
     parse_integer,
     format_scene_name,
     merge_macro_stat_counts,
-    scene_string_xor_key,
+    xor_scene_string,
     split_end_of_options,
 )
 from .path_policy import (
@@ -504,10 +504,8 @@ def _scn_dat_str_pool(b, h, idx):
         q = p + ln_u16 * 2
         if p < 0 or q > len(b):
             raise ValueError("bad str_list range")
-        k = scene_string_xor_key(orig)
-        mask = k.to_bytes(2, "little") * ln_u16
-        value = int.from_bytes(b[p:q], "little") ^ int.from_bytes(mask, "little")
-        out.append(value.to_bytes(q - p, "little").decode("utf-16le", "surrogatepass"))
+        raw = xor_scene_string(b[p:q], orig)
+        out.append(raw.decode("utf-16le", "surrogatepass"))
     return out
 
 
@@ -1457,12 +1455,6 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
             "scene_files": 0,
             "compiled_scene_files": 0,
             "full_compile_stats": False,
-            "macro_counts": None,
-            "read_flags": None,
-            "read_flags_scenes": None,
-            "top5_read_flags_scenes": None,
-            "source_stats": None,
-            "binary_size_stats": None,
         }
     )
     source_fingerprints = []
@@ -1505,10 +1497,8 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
         "stats": stats,
     }
     stats["angou_content"] = None if a.check else angou_content
-    full_compile_stats = (
-        collect_statistics
-        and not (a.check or a.gei or a.dat_repack or a.tmp_dir or test_shuffle)
-        and bool(ss)
+    full_compile_stats = collect_statistics and not (
+        a.check or a.gei or a.dat_repack or a.tmp_dir or test_shuffle
     )
     native_rc = None
     if use_native:
@@ -1543,17 +1533,12 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
         stats["backend"] = "rust"
         _print_summary(ctx, ok=native_rc == 0)
         return native_rc
-    from .BS import compile_all, empty_source_stat_counts, set_shuffle_seed
+    from .BS import compile_all, set_shuffle_seed
     from .GEI import write_gameexe_dat
     from .linker import command_link_errors, link_pack
 
     ok = False
     seed_report = None
-    compile_stats = {
-        "scene_macro_counts": empty_macro_stat_counts(),
-        "used_global_macros": set(),
-        "source_stats": empty_source_stat_counts(),
-    }
     stage = "GEI"
     tmp_auto = not (a.check or a.gei or tmp)
     try:
@@ -1612,43 +1597,44 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
             stats["scene_files"] = len(ss)
             stats["compiled_scene_files"] = len(compile_list)
             stats["full_compile_stats"] = full_compile_stats
-            if compile_list:
-                stage = "compile"
-                if test_shuffle:
-                    seed_rows = _compile_shuffle_chain(
-                        ctx,
-                        compile_list,
-                        test_dir,
-                        output_paths,
-                        input_paths,
-                        test_seed0,
-                        report=bool(test_shuffle_csv_path),
-                    )
-                    if test_shuffle_csv_path:
-                        seed_report = (test_shuffle_csv_path, seed_rows)
-                else:
-                    set_shuffle_seed(initial_seed)
-                    compile_stats = compile_all(
-                        ctx,
-                        compile_list,
-                        max_workers=a.max_workers,
-                        parallel=(not force_serial_compile),
-                        shuffle_seeds=shuffle_seeds,
-                    )
-            if full_compile_stats:
-                stage = "statistics"
-                stats["macro_counts"] = _collect_macro_stats(ctx, compile_stats)
-                stats["source_stats"] = _finalize_source_stats(ctx, compile_stats)
-            stage = "link"
-            if a.check:
-                ia_data = ctx["ia_data"]
-                names = [command["name"] for command in ia_data["commands"].values()]
-                errors = command_link_errors(
-                    names[: ia_data["inc_command_cnt"]], compile_stats["command_ids"]
+            stage = "compile"
+            if test_shuffle:
+                seed_rows = _compile_shuffle_chain(
+                    ctx,
+                    compile_list,
+                    test_dir,
+                    output_paths,
+                    input_paths,
+                    test_seed0,
+                    report=bool(test_shuffle_csv_path),
                 )
-                if errors:
-                    raise RuntimeError(errors[0][1])
-            else:
+                if test_shuffle_csv_path:
+                    seed_report = (test_shuffle_csv_path, seed_rows)
+            elif compile_list:
+                set_shuffle_seed(initial_seed)
+                compile_stats = compile_all(
+                    ctx,
+                    compile_list,
+                    max_workers=a.max_workers,
+                    parallel=(not force_serial_compile),
+                    shuffle_seeds=shuffle_seeds,
+                )
+                if full_compile_stats:
+                    stage = "statistics"
+                    stats["macro_counts"] = _collect_macro_stats(ctx, compile_stats)
+                    stats["source_stats"] = _finalize_source_stats(ctx, compile_stats)
+                if a.check:
+                    stage = "link"
+                    ia_data = ctx["ia_data"]
+                    names = [c["name"] for c in ia_data["commands"].values()]
+                    errors = command_link_errors(
+                        names[: ia_data["inc_command_cnt"]],
+                        compile_stats["command_ids"],
+                    )
+                    if errors:
+                        raise RuntimeError(errors[0][1])
+            if not a.check:
+                stage = "link"
                 link_pack(ctx)
         if pending_digests is not None:
             stage = "compile cache"

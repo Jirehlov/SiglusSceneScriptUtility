@@ -847,7 +847,8 @@ def _process_dat(
         eprint(f"textmap: {fname}: no changes to apply", errors="replace")
         return 0
     try:
-        out_bytes_plain = BS.build_scn_dat({"str_list": updated_list}, out_scn)
+        out_scn["str_list"] = updated_list
+        out_bytes_plain = BS.build_scn_dat(out_scn)
     except Exception:
         eprint(f"textmap: {fname}: rebuild failed", errors="replace")
         return 1

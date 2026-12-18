@@ -80,9 +80,7 @@ def _load_scene_data(ctx, scn_names, lzss_mode):
     return dat_list, lzss_list
 
 
-def _set_scene_stats(ctx, scn_names, dat_list, lzss_list, lzss_mode):
-    stats = ctx["stats"]
-    collect_read_flags = stats["full_compile_stats"]
+def _set_scene_stats(stats, scn_names, dat_list, lzss_list, lzss_mode):
     total_dat = 0
     total_scn = 0
     total_lzss = 0
@@ -97,11 +95,10 @@ def _set_scene_stats(ctx, scn_names, dat_list, lzss_list, lzss_mode):
         total_scn += header["scn_size"]
         total_lzss += len(lzss_list[i]) if lzss_mode else 0
         dat_rows.append({"name": name, "dat_bytes": dat_size})
-        if collect_read_flags:
-            count = header["read_flag_cnt"]
-            read_flags += count
-            if count > 0:
-                read_flag_rows.append((name, count))
+        count = header["read_flag_cnt"]
+        read_flags += count
+        if count > 0:
+            read_flag_rows.append((name, count))
     top_dat_scenes = nsmallest(
         5,
         dat_rows,
@@ -114,14 +111,13 @@ def _set_scene_stats(ctx, scn_names, dat_list, lzss_list, lzss_mode):
         "lzss_ratio": total_lzss / total_dat if total_dat and lzss_mode else None,
         "top_dat_scenes": top_dat_scenes,
     }
-    if collect_read_flags:
-        stats["read_flags"] = read_flags
-        stats["read_flags_scenes"] = len(read_flag_rows)
-        stats["top5_read_flags_scenes"] = nsmallest(
-            5,
-            read_flag_rows,
-            key=lambda item: (-item[1], ascii_lower(item[0]), item[0]),
-        )
+    stats["read_flags"] = read_flags
+    stats["read_flags_scenes"] = len(read_flag_rows)
+    stats["top5_read_flags_scenes"] = nsmallest(
+        5,
+        read_flag_rows,
+        key=lambda item: (-item[1], ascii_lower(item[0]), item[0]),
+    )
 
 
 def _build_index_list_for_strings(strs):
@@ -276,7 +272,8 @@ def link_pack(ctx):
         os.path.splitext(os.path.basename(scene))[0] for scene in ctx["scn_list"]
     ]
     dat_list, lzss_list = _load_scene_data(ctx, scn_names, lzss_mode)
-    _set_scene_stats(ctx, scn_names, dat_list, lzss_list, lzss_mode)
+    if ctx["stats"]["full_compile_stats"]:
+        _set_scene_stats(ctx["stats"], scn_names, dat_list, lzss_list, lzss_mode)
     scn_name_list = [ascii_lower(nm) for nm in scn_names]
     inc_prop_name_list = [p["name"] for p in inc_props]
     inc_cmd_name_list = [c["name"] for c in inc_cmds]

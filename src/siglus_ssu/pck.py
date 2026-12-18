@@ -909,13 +909,12 @@ def _pck_add_forwarded_dialogues(program, rows, read_scene):
         shared = {}
         for scope in pending:
             number, start, _ = scope
-            for command, pc in program.scenes[number].commands.items():
-                if pc == start:
-                    code = C.create_elm_code(C.ELM_OWNER_USER_CMD, 0, command)
-                    patterns = (
-                        shared if command < program.global_commands else local[number]
-                    )
-                    patterns[command] = prefix + struct.pack("<i", code), scope
+            for command in program.commands_at(number, start):
+                code = C.create_elm_code(C.ELM_OWNER_USER_CMD, 0, command)
+                patterns = (
+                    shared if command < program.global_commands else local[number]
+                )
+                patterns[command] = prefix + struct.pack("<i", code), scope
         pending = set()
         if shared or local or history:
             for number, row in enumerate(rows):

@@ -221,7 +221,7 @@ def _compile_one_process(
     ss_path: str,
     display_name: str,
     source_text: str,
-) -> tuple[str, str | None, dict, set[str], dict, list[str], tuple[int, ...]]:
+) -> tuple[str, str | None, dict, list[str]]:
     fname = os.path.basename(ss_path)
     warnings = []
     try:
@@ -249,17 +249,10 @@ def _compile_one_process(
             log=False,
             record_time=False,
         )
-        return (
-            display_name,
-            None,
-            res["scene_macro_counts"],
-            res["used_global_macros"],
-            res["source_stats"],
-            warnings,
-            res.get("command_ids", ()),
-        )
+        del res["out_scn"]
+        return display_name, None, res, warnings
     except Exception as e:
-        return (display_name, str(e), {}, set(), {}, warnings, ())
+        return display_name, str(e), {}, warnings
 
 
 def parallel_compile(
@@ -267,12 +260,7 @@ def parallel_compile(
     ss_files: list[str],
     max_workers: int | None = None,
 ) -> dict:
-    from .BS import (
-        empty_macro_stat_counts,
-        empty_source_stat_counts,
-        merge_macro_stat_counts,
-        merge_source_stat_counts,
-    )
+    from .BS import merge_compile_stats
     from .common import format_scene_name
 
     workers = get_max_workers(max_workers)
@@ -287,9 +275,7 @@ def parallel_compile(
         os.makedirs(os.path.join(tmp_path, "bs"), exist_ok=True)
     completed = 0
     total = len(ss_files)
-    scene_macro_counts = empty_macro_stat_counts()
-    used_global_macros = set()
-    source_stats = empty_source_stat_counts()
+    stats = {"command_ids": []} if check else {}
     scene_command_ids = {}
     print(f"[PARALLEL] Compiling {total} files with {workers} processes...")
     with process_pool(
@@ -317,15 +303,7 @@ def parallel_compile(
         while futures:
             done, futures = wait(futures, return_when=FIRST_COMPLETED)
             for future in done:
-                (
-                    display_name,
-                    error,
-                    macro_counts,
-                    scene_used_global_macros,
-                    scene_source_stats,
-                    warnings,
-                    command_ids,
-                ) = future.result()
+                display_name, error, res, warnings = future.result()
                 for warning in warnings:
                     sys.stderr.write(warning)
                 completed += 1
@@ -335,30 +313,20 @@ def parallel_compile(
                     print(f"  [{completed}/{total}] FAIL: {display_name}")
                     print(f"  ERROR in {display_name}: {error}")
                     raise RuntimeError(str(error))
-                merge_macro_stat_counts(scene_macro_counts, macro_counts)
-                merge_source_stat_counts(source_stats, scene_source_stats)
-                used_global_macros.update(scene_used_global_macros)
-                if command_ids:
+                if "stats" in res:
+                    merge_compile_stats(stats, res["stats"])
+                if command_ids := res.get("command_ids"):
                     scene_command_ids[display_name] = command_ids
                 print(f"  [{completed}/{total}] OK: {display_name}")
             futures.update(islice(tasks, len(done)))
     print(f"[PARALLEL] Compilation complete: {total} files")
-    return {
-        "scene_macro_counts": scene_macro_counts,
-        "used_global_macros": used_global_macros,
-        "source_stats": source_stats,
-        "command_ids": (
-            [
-                command_id
-                for path in ss_files
-                for command_id in scene_command_ids.get(
-                    format_scene_name(path, ctx), ()
-                )
-            ]
-            if scene_command_ids
-            else []
-        ),
-    }
+    if scene_command_ids:
+        stats["command_ids"] = [
+            command_id
+            for path in ss_files
+            for command_id in scene_command_ids.get(format_scene_name(path, ctx), ())
+        ]
+    return stats
 
 
 def _lzss_compress_task(

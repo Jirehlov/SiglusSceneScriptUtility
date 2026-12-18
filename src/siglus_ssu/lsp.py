@@ -1401,9 +1401,8 @@ def _analyze_ss_document(
     result.mad = mad
     if mode != "index":
         bs = BS()
-        bsd: dict[str, Any] = {}
         read_flag_atoms = [] if read_flags else None
-        if not bs.compile(iad, lad, mad, bsd, read_flag_atoms=read_flag_atoms):
+        if not bs.compile(iad, lad, mad, read_flag_atoms=read_flag_atoms):
             result.diagnostics.append(
                 SourceDiagnostic(
                     path=abs_path,
@@ -2846,7 +2845,7 @@ def definition_locations_for_occurrences(
 
 
 TEXT_DOCUMENT_SYNC_FULL = 1
-LSP_INDEX_CACHE_VERSION = 45
+LSP_INDEX_CACHE_VERSION = 46
 _SCENE_LOCAL_PREFIXES = (
     "label:",
     "cmdlocal:",
@@ -4435,11 +4434,6 @@ class SSLanguageServer:
             return
         cache_key = _lsp_index_cache_key(directory, inputs)
         cache_path = _lsp_index_cache_path(cache_key)
-        cached = (
-            entry.cached_occurrence_digests
-            if entry.occurrence_cache_path == cache_path
-            else {}
-        )
         cache_name = cache(_cache_file_name_from_path)
         name_by_path = {path: cache_name(path) for path in paths}
         document_diagnostics = {}
@@ -4533,6 +4527,11 @@ class SSLanguageServer:
                     "(name TEXT PRIMARY KEY, digest TEXT, data BLOB) WITHOUT ROWID"
                 )
                 disk_digests = dict(db.execute("SELECT name, digest FROM occurrences"))
+                reuse = entry.occurrence_cache_path == cache_path and all(
+                    disk_digests.get(name) == digest
+                    for name, digest in inputs["inc"].items()
+                )
+                cached = entry.cached_occurrence_digests if reuse else {}
                 for path in paths:
                     name = name_by_path[path]
                     digest = entry.file_digests[path]

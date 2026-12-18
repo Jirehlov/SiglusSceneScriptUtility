@@ -94,23 +94,16 @@ def de_xor(b: bytes) -> bytes:
 
 
 def _parse_simple_g00(d: bytes):
-    if not d:
-        raise ValueError("empty")
     if len(d) < 5:
         raise ValueError("g00 short")
-    t = d[0]
-    if t not in (0, 1, 3):
-        raise ValueError(f"unsupported simple g00 type: {t}")
     w, h = struct.unpack_from("<HH", d, 1)
-    return t, w, h, d[5:]
+    return w, h, d[5:]
 
 
 def _decode_simple_g00_bgra(t: int, pay: bytes, w: int, h: int) -> bytes:
     if t == 0:
         return lzss32(pay)
-    if t == 1:
-        return type1_bgra(lzss(pay), w, h)
-    raise ValueError(f"type {t} has no BGRA payload")
+    return type1_bgra(lzss(pay), w, h)
 
 
 def type1_bgra(unp: bytes, w: int, h: int) -> bytes:
@@ -260,7 +253,7 @@ def _decode_g00_main_layer(path, cut_index, type2_archives, reuse):
             raise ValueError("empty")
         type_id = data[0]
         if type_id in _SIMPLE_G00_TYPES:
-            _, w, h, payload = _parse_simple_g00(data)
+            w, h, payload = _parse_simple_g00(data)
             return _simple_to_pil(type_id, payload, w, h), (0, 0)
         if type_id != 2:
             raise ValueError(f"unsupported type for merge: {type_id}")
@@ -285,15 +278,10 @@ def _decode_g00_main_layer(path, cut_index, type2_archives, reuse):
 
 
 def merge_g00_files(g00_paths, output_dir=None, trim: bool = False):
-    if len(g00_paths) < 2:
-        raise ValueError("need >=2 input g00")
     specs = [_parse_g00_spec(x) for x in g00_paths]
     ps = [str(path) for path, _, _ in specs]
     remaining = Counter(ps)
     validate_input_paths(remaining, allow_same_file=True)
-    for path in remaining:
-        if not Path(path).is_file():
-            raise ValueError(f"missing file: {path}")
     need_pil()
     type2_archives = {}
     for index, (path, (_, cut, _)) in enumerate(zip(ps, specs, strict=True)):
@@ -343,22 +331,13 @@ def _encode_simple(t, pay, w, h, trim):
 
 def _type2_extract_meta(ci: int, blk: bytes, outer_rects, dst_name: str):
     hdr = _type2_cut_header(blk)
-    ox0 = oy0 = 0
-    ox1 = hdr["canvas"][0] - 1
-    oy1 = hdr["canvas"][1] - 1
-    if 0 <= ci < len(outer_rects):
-        ox0, oy0, ox1, oy1, _ocx, _ocy = outer_rects[ci]
+    ox0, oy0, ox1, oy1, _, _ = outer_rects[ci]
     return {
         "index": ci,
         "source": dst_name,
         "center": hdr["center"],
         "canvas": hdr["canvas"],
-        "canvas_rect": {
-            "x0": int(ox0),
-            "y0": int(oy0),
-            "x1": int(ox1),
-            "y1": int(oy1),
-        },
+        "canvas_rect": {"x0": ox0, "y0": oy0, "x1": ox1, "y1": oy1},
     }
 
 
@@ -367,23 +346,23 @@ def extract_outputs(path, out, trim):
     if not d:
         raise ValueError("empty")
     pre = path.stem
-    if d[0] in _SIMPLE_G00_TYPES:
-        t, w, h, pay = _parse_simple_g00(d)
+    t = d[0]
+    if t in _SIMPLE_G00_TYPES:
+        w, h, pay = _parse_simple_g00(d)
         dst = out / f"{pre}{_SIMPLE_EXT[t]}"
         parts = () if dst.is_file() else _encode_simple(t, pay, w, h, trim)
         yield dst, parts, None
         return
-    if d[0] != 2:
+    if t != 2:
         raise ValueError("unknown type")
     need_pil()
     canvas_w, canvas_h, cut_cnt, comp_off, unp, cuts = _type2_unp_and_cuts(d)
     outer_rects = list(struct.iter_unpack("<6i", memoryview(d)[9:comp_off]))
     del d
-    single = cut_cnt == 1 and len(cuts) == 1 and cuts[0][0] == 0
     layout_path = out / f"{pre}.type2.json"
     cuts_meta = None if trim or layout_path.is_file() else [None] * cut_cnt
     for ci, o, s in cuts:
-        dst = out / (f"{pre}.png" if single else f"{pre}_cut{ci:03d}.png")
+        dst = out / (f"{pre}.png" if cut_cnt == 1 else f"{pre}_cut{ci:03d}.png")
         exists = dst.is_file()
         if exists and cuts_meta is None:
             yield dst, (), None
@@ -455,7 +434,7 @@ def analyze_one(p: str):
     print("Size:", len(d))
     print("Type:", t)
     if t in _SIMPLE_G00_TYPES:
-        _t, w, h, pay = _parse_simple_g00(d)
+        w, h, pay = _parse_simple_g00(d)
         _analyze_simple(t, pay, w, h)
         return
     if t != 2:
@@ -465,13 +444,11 @@ def analyze_one(p: str):
     print("CutCnt:", cut_cnt)
     arc, org = struct.unpack_from("<II", d, comp_off)
     print(f"LZSS: arc={arc} org={org}")
-    table_cnt = struct.unpack_from("<I", unp, 0)[0] if len(unp) >= 4 else 0
-    print("CutTableCnt:", table_cnt, "ValidCuts:", len(cuts))
-    for ci, o, s in cuts[:50]:
-        blk = unp[o : o + s]
-        if len(blk) < C.G00_CUT_SZ:
-            continue
-        ct, cc, x, y, dx, dy, cx, cy, cw, ch = struct.unpack_from("<B x H 8i", blk, 0)
+    print("CutTableCnt:", cut_cnt, "ValidCuts:", len(cuts))
+    for ci, offset, _ in cuts[:50]:
+        ct, cc, x, y, dx, dy, cx, cy, cw, ch = struct.unpack_from(
+            "<B x H 8i", unp, offset
+        )
         print(
             f"  Cut{ci:03d}: cut={cw}x{ch} disp=({x},{y},{dx},{dy}) center=({cx},{cy}) chips={cc} type={ct}"
         )
@@ -514,9 +491,8 @@ def _validate_extract_outputs(files):
             names = [f"{pre}{_SIMPLE_EXT[t]}"]
         elif t == 2:
             _w, _h, cut_cnt, _off, _unp, cuts = _type2_unp_and_cuts(data)
-            single = cut_cnt == 1 and len(cuts) == 1 and cuts[0][0] == 0
             names = [
-                f"{pre}.png" if single else f"{pre}_cut{ci:03d}.png"
+                f"{pre}.png" if cut_cnt == 1 else f"{pre}_cut{ci:03d}.png"
                 for ci, _o, _s in cuts
             ]
         else:
@@ -589,9 +565,6 @@ def _load_type3_jpeg(path: Path):
 
 
 def _force_bgra_opaque(bgra: bytes):
-    if not bgra:
-        return bgra, False
-    bgra = bytes(bgra)
     pixels = len(bgra) // 4
     if bgra[3::4].count(255) == pixels:
         return bgra, False
@@ -609,8 +582,6 @@ def _load_type0_image_bgra(p: Path):
 
 
 def _cut_chips(blk: bytes):
-    if len(blk) < C.G00_CUT_SZ:
-        raise ValueError("cut block short")
     _, chip_count, _, _, _, _, _, _, cw, ch = struct.unpack_from("<B x H 8i", blk, 0)
     if not (0 < cw <= 0xFFFF and 0 < ch <= 0xFFFF):
         raise ValueError("invalid cut canvas dimensions")
@@ -645,13 +616,8 @@ def _render_cut_canvas(blk: bytes):
 
 
 def _type2_cut_header(blk: bytes):
-    if len(blk) < C.G00_CUT_SZ:
-        raise ValueError("cut block short")
     cx, cy, cw, ch = struct.unpack_from("<4i", blk, 20)
-    return {
-        "center": (int(cx), int(cy)),
-        "canvas": (int(cw), int(ch)),
-    }
+    return {"center": (cx, cy), "canvas": (cw, ch)}
 
 
 def _type2_layout_json(canvas_w: int, canvas_h: int, cuts_meta):
@@ -708,9 +674,7 @@ def _resolve_create_out(inp: Path, out_arg, base_name: str):
     if outp.exists() and outp.is_dir():
         return outp / f"{base_name}.g00"
     if ascii_lower(outp.suffix) == ".g00" or (outp.exists() and outp.is_file()):
-        out_dir = outp.parent
-        if out_dir:
-            out_dir.mkdir(parents=True, exist_ok=True)
+        outp.parent.mkdir(parents=True, exist_ok=True)
         return outp
     outp.mkdir(parents=True, exist_ok=True)
     return outp / f"{base_name}.g00"
@@ -739,8 +703,6 @@ def _crop_bgra(bgra: bytes, full_w: int, x0: int, y0: int, w: int, h: int) -> by
 def _official_type2_tile_type_view(
     bgra: bytes, full_w: int, px: int, py: int, tw: int, th: int
 ) -> int:
-    if tw <= 0 or th <= 0:
-        return 2
     start = (py * full_w + px) * 4
     if bgra[start + 3] == 255:
         opaque_row = b"\xff" * tw
@@ -943,8 +905,7 @@ def _layout_base_name(p: Path) -> str:
 def _find_layout_sidecar(inp_p: Path):
     candidates = []
     for suf in _LAYOUT_SIDECAR_SUFFIXES:
-        if suf.startswith(".") and inp_p.suffix:
-            candidates.append(inp_p.with_suffix(inp_p.suffix + suf))
+        candidates.append(inp_p.with_suffix(inp_p.suffix + suf))
         candidates.append(inp_p.with_suffix(suf))
     paths = find_named_paths(inp_p.parent, (path.name for path in candidates))
     for candidate in candidates:
@@ -1392,15 +1353,15 @@ def _print_create_report(
     out_path: Path,
     t: int,
     new_bytes: bytes,
-    source: Path | None = None,
-    layout: Path | None = None,
+    source: Path | None,
+    layout: Path | None,
 ):
-    desc = _G00_TYPE_DESC.get(t, f"type{t}")
+    desc = _G00_TYPE_DESC[t]
     print(f"[*] create={out_path}")
     print(f"    Type: {t} ({desc})")
     if layout is not None:
         print(f"    Layout: {layout}")
-    elif source is not None:
+    else:
         print(f"    Source: {source}")
     print(f"    Result: created ({len(new_bytes)} bytes)")
 

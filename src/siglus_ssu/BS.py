@@ -12,6 +12,7 @@ from .LA import la_analize
 from .SA import SA, statement_blocks
 from .MA import MA
 from .common import (
+    I32_PAIR_STRUCT,
     ascii_lower,
     build_empty_ia_data,
     build_operator_render_tables,
@@ -28,7 +29,8 @@ from .common import (
     write_text,
     write_bytes,
     read_scn_header,
-    scene_string_xor_key,
+    pack_i32_pairs,
+    xor_scene_string,
 )
 from .path_policy import read_directory, resolve_read_path
 
@@ -154,11 +156,17 @@ def empty_source_stat_counts():
     }
     counts["strings"]["top_scenes"] = []
     counts["expressions"].update((key, Counter()) for key in _OPERATOR_COUNTERS)
-    counts.update(statements=Counter(), _unique_strings=set(), _unique_speakers=set())
+    counts.update(statements=Counter(), _unique_speakers=set())
     return counts
 
 
-def merge_source_stat_counts(dst, src):
+def merge_compile_stats(total, scene):
+    if "source_stats" not in total:
+        total.update(scene)
+        return
+    merge_macro_stat_counts(total["scene_macro_counts"], scene["scene_macro_counts"])
+    total["used_global_macros"].update(scene["used_global_macros"])
+    dst, src = total["source_stats"], scene["source_stats"]
     for section, keys in _SOURCE_COUNTERS.items():
         target, incoming = dst[section], src[section]
         for key in keys:
@@ -368,7 +376,7 @@ def _collect_tree_stats(root, stats, operator_tables):
     return label_refs, z_refs
 
 
-def collect_scene_source_stats(nm, pcad, plad, psad, pbsd, dat_bytes):
+def collect_scene_source_stats(nm, pcad, plad, psad, pbsd):
     stats = empty_source_stat_counts()
     pre = pcad["preprocess_stats"]
     out_pre = stats["preprocess"]
@@ -383,7 +391,8 @@ def collect_scene_source_stats(nm, pcad, plad, psad, pbsd, dat_bytes):
     directives["scene_inc_properties"] = pre["scene_inc_properties"]
     directives["scene_inc_commands"] = pre["scene_inc_commands"]
     strings = plad["str_list"]
-    utf16_units = sum(len(x.encode("utf-16le", "surrogatepass")) // 2 for x in strings)
+    header = read_scn_header(pbsd["out_scn"])
+    utf16_units = (header["scn_ofs"] - header["str_list_ofs"]) // 2
     stats["strings"]["entries"] = len(strings)
     stats["strings"]["utf16_units"] = utf16_units
     stats["strings"]["top_scenes"].append(
@@ -402,7 +411,6 @@ def collect_scene_source_stats(nm, pcad, plad, psad, pbsd, dat_bytes):
     labels["unused"] = len(label_defs - label_refs)
     labels["z_defs"] = len(z_defs)
     labels["z_unused"] = len(z_defs - {0} - z_refs)
-    header = read_scn_header(dat_bytes)
     labels["generated"] = max(0, header["label_cnt"] - len(plad["label_list"]))
     stats["expressions"]["default_arg_fills"] = pbsd["default_arg_fills"]
     return stats
@@ -502,31 +510,6 @@ def get_shuffle_seed():
     return _MSR.x
 
 
-def _u16(t):
-    b = t.encode("utf-16le", "surrogatepass")
-    return [b[i] | (b[i + 1] << 8) for i in range(0, len(b), 2)]
-
-
-def _w_idx(b, a):
-    for o, s in a:
-        b.extend(struct.pack("<ii", int(o), int(s)))
-
-
-def _w_utf16_raw(b, s):
-    if s:
-        b.extend(s.encode("utf-16le", "surrogatepass"))
-
-
-def _mk_index_list(strings):
-    idx = []
-    ofs = 0
-    for s in strings:
-        n = len(s.encode("utf-16le", "surrogatepass")) // 2
-        idx.append((ofs, n))
-        ofs += n
-    return idx
-
-
 class BinaryStream:
     __slots__ = ("buf",)
 
@@ -543,7 +526,7 @@ class BinaryStream:
         s.buf.extend(struct.pack("<i", int(v)))
 
 
-def build_scn_dat(plad, out_scn):
+def build_scn_dat(out_scn):
     b = bytearray(C.SCN_HDR_SIZE)
     h = {"header_size": C.SCN_HDR_SIZE}
 
@@ -551,31 +534,32 @@ def build_scn_dat(plad, out_scn):
         h[ok] = ofs
         h[ck] = cnt
 
-    sl = (plad or {}).get("str_list") or []
-    n = len(sl)
-    order = out_scn["str_sort_index"]
-    idx_src = out_scn.get("str_index_list")
-    use_idx = isinstance(idx_src, (list, tuple)) and len(idx_src) == n
-    u16_map = {}
-    if use_idx:
-        idx = idx_src
-        for orig in order:
-            u16_map[orig] = _u16(sl[orig])
-    else:
-        idx = [(0, 0)] * n
-        ofs = 0
-        for orig in order:
-            u = _u16(sl[orig])
-            u16_map[orig] = u
-            idx[orig] = (ofs, len(u))
-            ofs += len(u)
-    sec("str_index_list_ofs", "str_index_cnt", len(b), n)
-    _w_idx(b, idx)
-    sec("str_list_ofs", "str_cnt", len(b), n)
-    for orig in order:
-        k = scene_string_xor_key(orig)
-        for w in u16_map[orig]:
-            b.extend(struct.pack("<H", w ^ k))
+    def write_strings(name, order=None):
+        strings = out_scn[f"{name}_list"]
+        count = len(strings)
+        index_ofs = len(b)
+        sec(f"{name}_index_list_ofs", f"{name}_index_cnt", index_ofs, count)
+        indices = out_scn.get(f"{name}_index_list") if order is None else None
+        reuse = indices is not None and len(indices) == count
+        if reuse:
+            b.extend(pack_i32_pairs(indices))
+        else:
+            b.extend(bytes(count * I32_PAIR_STRUCT.size))
+        data_ofs = len(b)
+        sec(f"{name}_list_ofs", f"{name}_cnt", data_ofs, count)
+        positions = range(count) if order is None else order
+        for i in positions:
+            raw = strings[i].encode("utf-16le", "surrogatepass")
+            if not reuse:
+                I32_PAIR_STRUCT.pack_into(
+                    b,
+                    index_ofs + i * I32_PAIR_STRUCT.size,
+                    (len(b) - data_ofs) // 2,
+                    len(raw) // 2,
+                )
+            b.extend(raw if order is None else xor_scene_string(raw, i))
+
+    write_strings("str", out_scn["str_sort_index"])
     scn = out_scn.get("scn_bytes") or b""
     sec("scn_ofs", "scn_size", len(b), len(scn))
     b.extend(scn)
@@ -603,57 +587,13 @@ def build_scn_dat(plad, out_scn):
         else:
             write_i32_le(b, _fc(it[0]))
             write_i32_le(b, int(it[1]))
-    scn_prop_name_list = out_scn.get("scn_prop_name_list") or []
-    scn_prop_name_index_list = out_scn.get("scn_prop_name_index_list") or []
-    if len(scn_prop_name_index_list) != len(scn_prop_name_list):
-        scn_prop_name_index_list = _mk_index_list(scn_prop_name_list)
-    sec(
-        "scn_prop_name_index_list_ofs",
-        "scn_prop_name_index_cnt",
-        len(b),
-        len(scn_prop_name_index_list),
-    )
-    _w_idx(b, scn_prop_name_index_list)
-    sec("scn_prop_name_list_ofs", "scn_prop_name_cnt", len(b), len(scn_prop_name_list))
-    for s0 in scn_prop_name_list:
-        _w_utf16_raw(b, s0)
+    write_strings("scn_prop_name")
     scn_cmd_list = out_scn.get("scn_cmd_list") or []
     sec("scn_cmd_list_ofs", "scn_cmd_cnt", len(b), len(scn_cmd_list))
     for it in scn_cmd_list:
         write_i32_le(b, int((it.get("offset", 0) if isinstance(it, dict) else it) or 0))
-    scn_cmd_name_list = out_scn.get("scn_cmd_name_list") or []
-    scn_cmd_name_index_list = out_scn.get("scn_cmd_name_index_list") or []
-    if len(scn_cmd_name_index_list) != len(scn_cmd_name_list):
-        scn_cmd_name_index_list = _mk_index_list(scn_cmd_name_list)
-    sec(
-        "scn_cmd_name_index_list_ofs",
-        "scn_cmd_name_index_cnt",
-        len(b),
-        len(scn_cmd_name_index_list),
-    )
-    _w_idx(b, scn_cmd_name_index_list)
-    sec("scn_cmd_name_list_ofs", "scn_cmd_name_cnt", len(b), len(scn_cmd_name_list))
-    for s0 in scn_cmd_name_list:
-        _w_utf16_raw(b, s0)
-    call_prop_name_list = out_scn.get("call_prop_name_list") or []
-    call_prop_name_index_list = out_scn.get("call_prop_name_index_list") or []
-    if len(call_prop_name_index_list) != len(call_prop_name_list):
-        call_prop_name_index_list = _mk_index_list(call_prop_name_list)
-    sec(
-        "call_prop_name_index_list_ofs",
-        "call_prop_name_index_cnt",
-        len(b),
-        len(call_prop_name_index_list),
-    )
-    _w_idx(b, call_prop_name_index_list)
-    sec(
-        "call_prop_name_list_ofs",
-        "call_prop_name_cnt",
-        len(b),
-        len(call_prop_name_list),
-    )
-    for s0 in call_prop_name_list:
-        _w_utf16_raw(b, s0)
+    write_strings("scn_cmd_name")
+    write_strings("call_prop_name")
     namae_list = out_scn.get("namae_list") or []
     sec("namae_list_ofs", "namae_cnt", len(b), len(namae_list))
     write_i32_le_array(b, namae_list)
@@ -1216,12 +1156,11 @@ class BS:
         s.bs_push_msg_block()
         if not s.bs_literal(name.get("name")):
             return False
-        opt = int(((name.get("name") or {}).get("atom") or {}).get("opt", 0) or 0)
         s.out_scn["scn"].push_u8(C.CD_NAME)
-        name_text = s.out_scn["str_list"][opt]
-        if name_text not in s.namae_seen:
-            s.namae_seen.add(name_text)
-            s.out_scn["namae_list"].append(opt)
+        if s.namae_by_text is not None:
+            opt = int(((name.get("name") or {}).get("atom") or {}).get("opt", 0) or 0)
+            index = s.out_scn["str_sort_index"][opt]
+            s.namae_by_text.setdefault(s.out_scn["str_list"][index], opt)
         return True
 
     def bs_eof(s):
@@ -1504,76 +1443,45 @@ class BS:
         s.out_scn["scn"].push_i32(0)
         s.out_scn["scn"].push_i32(_fc(C.FM_VOID))
 
-    def compile(s, piad, plad, psad, pbsd, *, read_flag_atoms=None):
+    def compile(s, piad, plad, psad, pbsd=None, *, read_flag_atoms=None):
         s.clear_error()
         s.read_flag_atoms = read_flag_atoms
         try:
             s.m_piad = piad
             s.loop_label = []
             s.cur_read_flag_no = 0
-            s.namae_seen = set()
+            s.namae_by_text = {} if pbsd is not None else None
             out_scn = {
                 "scn": BinaryStream(),
+                "label_list": [0] * len(plad["label_list"]),
+                "z_label_list": [0] * C.TNM_Z_LABEL_CNT,
                 "cmd_label_list": [],
-                "namae_list": [],
+                "scn_cmd_list": [0] * len(piad["commands"]),
                 "read_flag_list": [],
                 "default_arg_fills": 0,
             }
-            sl = plad.get("str_list") or []
-            str_cnt = len(sl)
-            str_sort_index = list(range(str_cnt))
-            _MSR.shuffle(str_sort_index)
-            out_scn["str_sort_index"] = str_sort_index
-            ofs = 0
-            str_index_list = [(0, 0)] * str_cnt
-            out_scn["str_list"] = [sl[i] for i in str_sort_index]
-            for orig in str_sort_index:
-                ln = len(sl[orig].encode("utf-16le", "surrogatepass")) // 2
-                str_index_list[orig] = (ofs, ln)
-                ofs += ln
-            out_scn["str_index_list"] = str_index_list
-            out_scn["label_list"] = [0] * len(plad.get("label_list") or [])
-            out_scn["z_label_list"] = [0] * C.TNM_Z_LABEL_CNT
-            user_props = piad["property_list"]
-            user_cmds = piad["commands"].values()
-            out_scn["scn_prop_list"] = [
-                {"form": p.get("form", C.FM_INT), "size": int(p.get("size", 0) or 0)}
-                for p in user_props
-            ]
-            out_scn["scn_prop_name_list"] = [p.get("name", "") for p in user_props]
-            ofs = 0
-            idx = []
-            for nm in out_scn["scn_prop_name_list"]:
-                ln = len(nm.encode("utf-16le", "surrogatepass")) // 2
-                idx.append((ofs, ln))
-                ofs += ln
-            out_scn["scn_prop_name_index_list"] = idx
-            out_scn["scn_cmd_list"] = [0] * len(user_cmds)
-            out_scn["scn_cmd_name_list"] = [c.get("name", "") for c in user_cmds]
-            ofs = 0
-            idx = []
-            for nm in out_scn["scn_cmd_name_list"]:
-                ln = len(nm.encode("utf-16le", "surrogatepass")) // 2
-                idx.append((ofs, ln))
-                ofs += ln
-            out_scn["scn_cmd_name_index_list"] = idx
-            out_scn["call_prop_name_list"] = psad.get("call_prop_name_list") or []
-            ofs = 0
-            idx = []
-            for nm in out_scn["call_prop_name_list"]:
-                ln = len(nm.encode("utf-16le", "surrogatepass")) // 2
-                idx.append((ofs, ln))
-                ofs += ln
-            out_scn["call_prop_name_index_list"] = idx
+            if pbsd is not None:
+                out_scn["str_list"] = plad["str_list"]
+                order = list(range(len(plad["str_list"])))
+                _MSR.shuffle(order)
+                out_scn["str_sort_index"] = order
             s.out_scn = out_scn
             if not s.bs_ss(psad["root"]):
                 return 0
+            if pbsd is None:
+                return 1
+            out_scn["scn_prop_list"] = piad["property_list"]
+            out_scn["scn_prop_name_list"] = [p["name"] for p in piad["property_list"]]
+            out_scn["scn_cmd_name_list"] = [
+                c["name"] for c in piad["commands"].values()
+            ]
+            out_scn["call_prop_name_list"] = psad.get("call_prop_name_list") or []
+            out_scn["namae_list"] = s.namae_by_text.values()
             out_scn["scn_bytes"] = out_scn["scn"].buf
-            out = build_scn_dat(plad, out_scn)
+            pbsd["out_scn"] = build_scn_dat(out_scn)
         except Exception:
             return 0
-        pbsd["out_scn"] = out
-        pbsd["default_arg_fills"] = int(out_scn.get("default_arg_fills", 0) or 0)
+        pbsd["default_arg_fills"] = out_scn["default_arg_fills"]
         return 1
 
 
@@ -1699,28 +1607,16 @@ def compile_one_pipeline(
         raise RuntimeError(fmt_err(bs.get_error_code(), bs.get_error_line()))
     if record_time:
         record_stage_time(ctx, "BS", time.time() - t)
+    result = {"out_scn": bsd["out_scn"]}
     if dat_only:
-        return {"out_scn": bsd["out_scn"]}
+        return result
     if ctx["stats"]["full_compile_stats"]:
         scene_macro_counts, used_global_macros = summarize_scene_macro_stats(iad)
-        source_stats = collect_scene_source_stats(
-            nm,
-            pcad,
-            lad,
-            mad,
-            bsd,
-            bsd["out_scn"],
-        )
-    else:
-        scene_macro_counts = empty_macro_stat_counts()
-        used_global_macros = set()
-        source_stats = empty_source_stat_counts()
-    result = {
-        "scene_macro_counts": scene_macro_counts,
-        "used_global_macros": used_global_macros,
-        "source_stats": source_stats,
-        "out_scn": bsd["out_scn"],
-    }
+        result["stats"] = {
+            "scene_macro_counts": scene_macro_counts,
+            "used_global_macros": used_global_macros,
+            "source_stats": collect_scene_source_stats(nm, pcad, lad, mad, bsd),
+        }
     if ctx.get("check"):
         if count := base["inc_command_cnt"]:
             from .linker import _parse_cmd_labels
@@ -1760,10 +1656,7 @@ def compile_all(ctx, only, max_workers=None, parallel=True, *, shuffle_seeds=Non
         and not is_native_available()
         and (gil_enabled is None or gil_enabled())
     )
-    scene_macro_counts = empty_macro_stat_counts()
-    used_global_macros = set()
-    source_stats = empty_source_stat_counts()
-    command_ids = []
+    stats = {"command_ids": []} if ctx["check"] else {}
     executor_context = process_pool(pack_workers) if pipeline else nullcontext()
     with executor_context as executor:
         futures = {}
@@ -1772,10 +1665,10 @@ def compile_all(ctx, only, max_workers=None, parallel=True, *, shuffle_seeds=Non
             res = compile_one_pipeline(ctx, p, record_time=True)
             if shuffle_seeds is not None:
                 shuffle_seeds[ascii_lower(os.path.basename(p))] = get_shuffle_seed()
-            merge_macro_stat_counts(scene_macro_counts, res["scene_macro_counts"])
-            used_global_macros.update(res["used_global_macros"])
-            merge_source_stat_counts(source_stats, res["source_stats"])
-            command_ids.extend(res.get("command_ids", ()))
+            if "stats" in res:
+                merge_compile_stats(stats, res["stats"])
+            if "command_ids" in res:
+                stats["command_ids"].extend(res["command_ids"])
             if executor is not None:
                 nm = os.path.splitext(os.path.basename(p))[0]
                 lz_path = os.path.join(ctx["tmp_path"], "bs", nm + ".lzss")
@@ -1795,12 +1688,7 @@ def compile_all(ctx, only, max_workers=None, parallel=True, *, shuffle_seeds=Non
                 compressed[nm] = (futures[future], lz)
             ctx["compressed_scenes"] = compressed
             set_stage_time(ctx, "LZSS", time.time() - lzss_started)
-    return {
-        "scene_macro_counts": scene_macro_counts,
-        "used_global_macros": used_global_macros,
-        "source_stats": source_stats,
-        "command_ids": command_ids,
-    }
+    return stats
 
 
 BS.get_error_line = get_error_line

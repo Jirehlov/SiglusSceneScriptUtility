@@ -120,7 +120,7 @@ siglus-ssu [-h] [-V|--version] [--legacy] [--legacy-full] [--const-profile N] [-
 | :--- | :--- |
 | `-h`, `--help`, `help` | 打印全局帮助信息并退出（`siglus-ssu help`、紧跟模式后的 `help` 如 `siglus-ssu -c help`，以及 `--` 之前任意位置的 `-h`/`--help` 均生效）。 |
 | `-V`, `--version`, `version` | 输出 `siglus-ssu <版本号>` 并退出（`siglus-ssu version` 以及 `--` 之前任意位置的 `-V`/`--version` 均生效）。 |
-| `--legacy` | 仅强制编译模式（`-c`）使用纯 Python 后端，底层 Rust 原生辅助函数（LZSS、XOR、反汇编等）保持启用。 |
+| `--legacy` | `-c` 编译和 `test` 重编译均使用 Python 编译器。LZSS、XOR 和反汇编等 Rust 辅助功能仍可用。 |
 | `--legacy-full` | 禁用全部 Rust 原生加速（自动隐含 `--legacy`），全程使用纯 Python 实现。 |
 | `--const-profile N` | 选择引擎常量配置档案（`0`–`13`，默认 `0`）。详见 [第 4 节](#4-引擎常量配置档案--const-profile)。不可与 `-c --tmp` 同时使用；显式指定档案会关闭 `test` 模式的自动档案回退；`test --decompile` 要求必须显式指定该项。 |
 | `--string-xor-multiplier N` | 覆盖场景字符串表的逐索引 XOR 乘数（`0`..`0xFFFF`，接受十进制或 `0x` 十六进制）。档案 `3`、`5`、`8` 默认为 `0`，其余档案默认为 `0x7087`，详见 [下方说明](#--string-xor-multiplier-详解)。 |
@@ -171,7 +171,7 @@ SiglusEngine 的加密 `Scene.pck`（包头 `scn_data_exe_angou_mod != 0`）与�
 
 - **场景数据**：`明文 .dat` → LZSS 压缩 → 内置简单 XOR 密钥循环 XOR → `exe_el` 循环 XOR（若启用加密）。
 - **`Gameexe.dat`**：UTF-16LE 文本 → LZSS 压缩 → 内置配置 XOR 密钥循环 XOR → `exe_el` 循环 XOR（当包头加密模式非 0）。
-- **`exe_el` 派生**：使用 `暗号.dat` 或 `angou=<text>` 时，取第一行文本并按 **CP932** 编码（至少需 8 字节，保留首行末尾空格），与引擎内置密钥模板异或生成 16 字节 `exe_el`。（CP932 派生与官方差异见 [第 6 节](#6-与官方工具的刻意差异与兼容性说明)。）
+- **`exe_el` 派生**使用 `暗号.dat` 或 `angou=<text>` 的首行文本，保留行尾空格。按 **CP932** 编码时跳过无法表示的字符，编码后至少需要 8 字节。工具将这些字节与引擎内置密钥模板异或，生成 16 字节的 `exe_el`。与官方 Windows 转换的差异见[第 6 节](#6-与官方工具的刻意差异与兼容性说明)。
 
 ### `--angou VALUE` 使用规范
 
@@ -262,12 +262,12 @@ siglus-ssu -c --test-shuffle [seed0] [--set-shuffle SEED] [--csv <seed_csv>] [--
 | `<input_dir>` | 非 `--gei` / `--dat-repack` 模式下至少需包含 1 个带场景名的 `.ss`，可选放置 `.inc`、`Gameexe.ini`、`暗号.dat`（优先查找 `.siglus-ssu-keys/暗号.dat`）与 `key.txt`。 |
 | `<output_pck\|output_dir>` | 若为已存在目录或路径以 `/`、`\` 结尾，则在其中生成 `Scene.pck`；其他路径按精确输出文件名写出。输出路径不能为空且不可指向输入文件。 |
 | `--check` | 检查所选 `.ss` / `.inc` 源码、全局 `#command` 链接（要求每个已声明的全局命令在目录内**恰有 1 处实现**）以及存在时的 `Gameexe.ini`；仅在内存中生成场景字节码，不写出任何文件或缓存。仅接收 `<input_dir>`；不可与 `--tmp`、`--debug`、`--dat-repack`、`--gei`、`--test-shuffle`、`--csv` 同用。 |
-| `--debug` | 保留临时目录 `tmp_YYYYMMDD_HHMMSS_*`，其中包含 `_source_hashes.json`，写入加密的 `Gameexe.dat` 时还会生成 `EXE_ANGOU.h`。编译场景时也保留 `inc/*.txt`、`ca/*.txt`、`bs/*.dat` 和 `bs/*.lzss`。使用 `--gei` 时只记录所选 INI 的哈希值，未找到 INI 时不创建调试目录。不可与 `--tmp` 同用。 |
+| `--debug` | 保留临时目录 `tmp_YYYYMMDD_HHMMSS_*`，其中包含 `_source_hashes.json`，写入加密的 `Gameexe.dat` 时还会生成 `EXE_ANGOU.h`。编译场景时保留 `inc/*.txt`、`ca/*.txt` 和 `bs/*.dat`，启用场景压缩时还保留 `bs/*.lzss`。使用 `--gei` 时只记录所选 INI 的哈希值，未找到 INI 时不创建调试目录。不可与 `--tmp` 同用。 |
 | `--charset ENC` | 强制所有文本输入使用指定编码（Python 文本编码 ASCII 名）；`shift-jis` 等别名统一映射为 Windows CP932。未指定时逐文件自动识别 UTF-8（含 BOM 与 CJK 启发式）、CP932 及带 BOM 的 UTF-16 / UTF-32；BOM、换行与 DOS EOF 规范化见 [7.1 节](#71-源文件编码与预处理流程)。 |
 | `--allow-invalid` | 使用所选或 BOM 检测出的编码解码时将非法字节替换为 `U+FFFD`。在未指定 `--charset` 且无 UTF-16/32 BOM 的自动模式下，**仅当严格 UTF-8 与 CP932 均解码失败时**才回退为带替换的 UTF-8。 |
 | `--no-os` | 不嵌入原始源码（OS）段，不改变场景加密与压缩设置。 |
-| `--dat-repack` | 直接重打包 `<input_dir>` 中已有的 `.dat` 场景文件（跳过 `.ss` 编译）。自动跳过非场景的 `Gameexe.dat` 与 `暗号.dat`；存在无效场景 `.dat` 时中止发布。同目录 `.inc` 提供包级命令/属性元数据（无 `.inc` 会警告）。模式选项仅支持 `--no-os`、`--no-lzss`、`--charset`、`--allow-invalid` 及全局选项。有效 `key.txt` 优先级高于 `暗号.dat`。 |
-| `--no-angou` | 禁用 LZSS 压缩、外层 XOR 加密与 OS 段嵌入（不关闭场景字符串 XOR）。不可与 `--tmp` 同用。 |
+| `--dat-repack` | 直接重打包 `<input_dir>` 中的场景 `.dat` 文件。跳过 `.ss` 编译，但启用 OS 段时仍会嵌入同目录的 `.ss`。自动跳过非场景的 `Gameexe.dat` 与 `暗号.dat`，存在无效场景 `.dat` 时中止发布。同目录 `.inc` 提供包级命令和属性元数据，缺少 `.inc` 时发出警告。仅可搭配 `--no-os`、`--no-lzss`、`--charset`、`--allow-invalid` 及全局选项。有效的 `key.txt` 优先于 `暗号.dat`。 |
+| `--no-angou` | 直接打包明文场景 `.dat`，禁用场景 LZSS、外层 XOR 与 OS 段嵌入。场景字符串 XOR 设置仍生效。`Gameexe.dat` 的非空载荷仍经 LZSS 压缩并用内置配置密钥做 XOR，省略 `exe_el` 层。不可与 `--tmp` 同用。 |
 | `--no-lzss` | 官方“简易链接（easy link）”模式：禁用场景 LZSS 压缩并省略 OS 段，保留外层脚本加密。不可与 `--tmp` 同用。 |
 | `--serial` | 串行编译 `.ss` 场景脚本，打包阶段仍可多线程执行。优先级高于 `--max-workers`。 |
 | `--max-workers N` | 将并行**场景编译**限制为正整数 `N` 个工作线程（打包/链接阶段独立使用默认线程数 `max(1, min(CPU // 2, 16))`）。省略时编译与打包阶段均使用默认值，且在 Rust 后端预打包阶段并发共享两组池；Python 后端在 Windows 上限为 `61`。 |
@@ -280,7 +280,7 @@ siglus-ssu -c --test-shuffle [seed0] [--set-shuffle SEED] [--csv <seed_csv>] [--
 #### 统计输出与注意事项
 
 - **Compiling Stats**：结束时输出各阶段耗时（编译与压缩阶段计时可能重叠）、`inc_files`、`scene_files`（总场景数）、`compiled_scene_files`（本次实际重建数），并在完整编译时输出预处理、语句、表达式、字符串、宏使用、已读标记及二进制体积统计，若使用了 `暗号.dat` 还会输出摘要。
-- **重现 `--test-shuffle` 结果**：将输出中首条场景报告的 `initial_seed` 传给 `--set-shuffle` 即可复现匹配整包的种子链。
+- **重现 `--test-shuffle` 结果**时，将匹配成功时打印的 `seed` 传给 `--set-shuffle` 即可。使用 `--csv` 时，首条数据行的 `initial_seed` 也会记录该值。
 - **场景名大小写规范**：运行时 `.pck` 场景名表遵循官方编译器仅折叠 ASCII 字母小写的行为，非 ASCII 字符（如全角 `ＥＤ`）保持原样；嵌入 OS 段的原始文件名完整保留原拼写。
 
 #### 示例
@@ -325,7 +325,7 @@ siglus-ssu -x --gei <Gameexe.dat|input_dir> [output_dir] [--angou VALUE]
 | `<input_dir>` | 配合 `--disam` 时扫描直接下层 `.dat`（自动跳过非场景 `.dat`）；配合 `--gei` 时按固定大小写映射查找 `Gameexe.dat`（见 [第 2 节](#路径大小写策略写入安全与锁目录)）。 |
 | `[output_dir]` | 基础输出目录；省略时默认为输入文件所在目录（输入为目录时默认为该目录自身）。 |
 | `--disam` | 额外生成 `<scene>.dat.txt`（UTF-8 CRLF），涵盖包头、索引表、`pack_context`、解异或 `str_list`、`namae_list`、`read_flag_list`、标签、`uncovered_bytes` 与完整字节码反汇编。不可与 `--gei` 同用。 |
-| `--decompile` | 仅限完整的 Siglus `.pck` 输入（不可用于单 `.dat` 或目录，也不支持 Flix `.pck`）。在 `<解包目录>/decompiled/` 下从字节码与包元数据重构 `<scene>.ss` 与共享 `__decompiled.inc`（不读取内嵌 OS 源码；若反汇编不完整则失败）。说话人名直接以 `【】` 写出并在必要时加引号（如 `【"Alice"】`）。可与 `--disam` 合用同时输出 `.dat.txt`。 |
+| `--decompile` | 输入须为完整的场景 `.pck`，包括 FlixEngine 场景包。单个 `.dat`、目录与 FlixEngine 资源包均不支持。工具根据字节码和包元数据在 `<解包目录>/decompiled/` 下重构 `<scene>.ss` 与共享的 `__decompiled.inc`。重构无需内嵌源码，密钥可来自 OS 段。反汇编不完整时操作失败。说话人名直接以 `【】` 写出，必要时加引号（如 `【"Alice"】`）。与 `--disam` 合用时还会输出 `.dat.txt`。 |
 | `--gei` | 将 `Gameexe.dat` 还原为 UTF-8 CRLF 编码的 `Gameexe.ini`；若目标文件已存在，自动递增命名 `Gameexe_1.ini`、`Gameexe_2.ini` 等以免覆盖。 |
 | `--angou VALUE` | 指定[解密密钥源](#3-加密密钥机制与---angou)；显式密钥文件也会与其他选中输入做大小写冲突检测。 |
 
@@ -639,14 +639,14 @@ siglus-ssu -g --c [--type N] [--refer <ref_g00|ref_dir>] <input_png|input_jpeg|i
 
 #### 参数与规则详解
 
-- **`--x`**：提取单文件或目录直接下层的 `.g00`（**非递归**）；跳过已存在的目标 PNG/JPEG/JSON；启用 `--trim` 时裁掉透明边缘或**左上角背景色**（亦适用于 Type 3 JPEG），且不写出 `.type2.json`。未启用 `--trim` 的 Type 3 会校验主 JPEG 标记后直接写出原 JPEG 字节。
+- **`--x`** 提取单个文件或目录直接下层的 `.g00`，保留已存在的 PNG、JPEG 和 JSON 文件。为 Type 2 补写缺失的 `.type2.json` 时，工具会解码复用的 PNG，核对尺寸是否与对应 Cut 的画布一致。PNG 损坏或尺寸不符时不会写出布局。`--trim` 会裁掉透明边缘或左上角背景色边缘（也适用于 Type 3 JPEG），并省略布局文件。未启用 `--trim` 的 Type 3 会校验主 JPEG 标记后直接写出原 JPEG 字节。
   - 每行 `[*]` 表示工作进程刚领取的输入文件。多个进程可并行解码，同一时间只写出一个文件。所有待写文件处理完毕后才显示 `Done` 汇总。
   - 提取时先在输出目录暂存每个文件，由系统安排写盘。突然断电可能导致刚提取的文件丢失或不完整。请删除损坏的文件后重新提取。
 - **`--m`**：传入至少 2 个 `.g00`（支持 `:cutNNN` 后缀选中 Type 2 指定 Cut，如 `sprite.g00:cut002`），按 Cut 中心点 `center` 对齐 Alpha 合成至单个 `<层1>+<层2>+....png`。`--o`（别名 `-o`、`--output`、`--output-dir`）默认当前目录；`--trim` 裁掉合成结果透明/背景边缘。
 - **`--c`（全新创建与参考更新）**：
   - `--type N`（别名 `--t N`）：在创建模式指定目标类型（`0`、`2`、`3`），或在 `--refer` 更新模式校验参考文件类型。
-  - **创建模式（无 `--refer`）**：PNG 默认 Type 0，JPEG 默认 Type 3；`--type 2` 可接受单张 PNG（自动搜索侧车布局 `.g00.json` / `.g00.jsonc` / `.type2.json` / `.type2.jsonc` / `.json` / `.jsonc`，未找到则建单 Cut）或 `.json`/`.jsonc` 布局文件；目录输入非递归，传 `--type 2` 时若存在布局文件则优先处理布局，否则处理图片；拒绝 `_cut###` 文件名；省略输出路径时写出到输入文件旁。
-  - **更新模式（`--refer <ref_g00|ref_dir>`）**：目录输入须传参考目录，单文件输入可传参考文件或目录（按固定大小写映射查找，见 [第 2 节](#路径大小写策略写入安全与锁目录)）；省略输出路径时**就地更新参考文件**（锁目录见第 2 节）。多 Cut 使用 `<basename>_cut###.png` 匹配对应 Cut；已有输出目录即使名以 `.g00` 结尾也按目录处理；输出不得覆盖输入、布局及其他输出参考；像素完全未变且原地输出时跳过重写。
+  - **创建模式（无 `--refer`）**默认将 PNG 编为 Type 0，JPEG 编为 Type 3。`--type 2` 接受 PNG、JPEG 或 `.json`/`.jsonc` 布局文件。传入单张图片时，工具会自动查找 `.g00.json`、`.g00.jsonc`、`.type2.json`、`.type2.jsonc`、`.json` 或 `.jsonc` 侧车布局，找不到时创建单个 Cut。传入目录时仅处理直接下层文件，指定 `--type 2` 时优先处理布局文件。直接用图片创建时拒绝 `_cut###` 后缀。省略输出路径时写到输入文件旁。
+  - **更新模式（`--refer <ref_g00|ref_dir>`）**下，目录输入须传参考目录，单张图片可传参考文件或目录。在目录中查找参考文件时使用[固定大小写映射](#路径大小写策略写入安全与锁目录)。使用 `<basename>_cut###.png` 指定要更新的 Cut。已有输出目录即使名以 `.g00` 结尾也按目录处理。输出不得覆盖输入图片及其他目标的参考文件。省略输出路径时**就地更新参考文件**。就地更新时，Type 0–2 按像素判断是否改动，Type 3 按 JPEG 字节判断，内容相同则跳过重写。
 
 #### Type 2 布局 JSON / JSONC 规范
 
@@ -671,7 +671,7 @@ siglus-ssu -g --c [--type N] [--refer <ref_g00|ref_dir>] <input_png|input_jpeg|i
 - `type`：可选，若出现必须为 `2`。
 - `canvas`：必填，支持 `{"width": w, "height": h}` 或 `[w, h]`。
 - `defaults`（可选）与顶层 `default_source` / `default_center`：`center` 支持 `{"x": x, "y": y}` 或 `[x, y]`（默认 `(0, 0)`）。
-- `cuts[]`：`null` 表示空槽位；每个对象支持可选 `index`、`source`（相对布局路径，`/` 与 `\` 均可；省略则取 `default_source` 或同源 PNG）、可选 `center`（缺省取 `default_center`）、可选 `source_rect`（别名 `crop` / `rect`，缺省取整张图片）及可选 `canvas_rect`（别名 `target_rect`，缺省同 `source_rect`）。矩形支持 `{"x","y","w","h"}`、`{"x0","y0","x1","y1"}` 或 `[x,y,w,h]`，且 `source_rect` 与 `canvas_rect` 宽高必须一致。
+- `cuts[]` 中的 `null` 表示空槽位。每个对象可指定 `index`、`source`（相对布局路径，`/` 与 `\` 均可）、`center`（缺省取 `default_center`）、`source_rect`（别名 `crop` 和 `rect`，缺省取整张图片）及 `canvas_rect`（别名 `target_rect`，缺省同 `source_rect`）。省略 `source` 时使用配置的默认图片（`default_source` 或 `defaults.source`），或自动匹配到该侧车布局的输入图片。两个矩形的宽高必须一致，支持 `{"x","y","w","h"}`、`{"x0","y0","x1","y1"}`（含右下端点）或 `[x,y,w,h]`。
 
 #### 示例
 

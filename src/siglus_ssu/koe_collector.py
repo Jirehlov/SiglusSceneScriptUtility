@@ -5,7 +5,7 @@ import re
 from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict, defaultdict, deque, namedtuple
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from itertools import chain, product
 
 from . import const as C
@@ -2090,6 +2090,11 @@ class _Operands:
         )
 
 
+def _has_entry_in_range(entries, start, end):
+    index = bisect_left(entries, start)
+    return index < len(entries) and entries[index] < end
+
+
 class _ScriptScene:
     def __init__(self, bundle, blob, root, *, dialogue=False):
         self.z_labels = bundle["z_label_list"]
@@ -2107,14 +2112,14 @@ class _ScriptScene:
         reader = _Operands(bundle, blob, dialogue=dialogue)
         ops, offsets = reader.ops, reader.offsets
         labels = bundle["label_list"]
-        gosubs = set()
+        non_command_entries = {0, *self.z_labels}
         for opcode in (C.CD_GOSUB, C.CD_GOSUBSTR):
             token = bytes((opcode,))
             i = ops.find(token)
             while i >= 0:
-                gosubs.add(labels[reader.integer_at(offsets[i])])
+                non_command_entries.add(labels[reader.integer_at(offsets[i])])
                 i = ops.find(token, i + 1)
-        starts = set(self.z_labels) | self.ranges.keys() | gosubs | {0}
+        starts = non_command_entries | self.ranges.keys()
         targets = starts | set(labels)
         boundaries = iter(
             sorted(
@@ -2164,7 +2169,7 @@ class _ScriptScene:
         self.object_writes = set()
         self.local_writes = {}
         if dialogue:
-            self.non_command_entries = set(self.z_labels) | gosubs | {0}
+            self.non_command_entries = sorted(non_command_entries)
             self.bytecode = reader.data, ops, offsets
             self.dialogue_sites = {}
             self.name_keys = {
@@ -2392,7 +2397,7 @@ class _ScriptScene:
             )
         self.record_points = defaultdict(list)
         if history_texts:
-            command_starts = sorted(self.ranges)
+            command_starts = self.command_starts
             for i in history_texts:
                 end = bisect_left(command_starts, self.pcs[i])
                 if end and self.pcs[i] < self.ranges[command_starts[end - 1]]:
@@ -2426,6 +2431,10 @@ class _ScriptScene:
                 (j,) = previous
                 if j < i and self.events[j].effect.kind not in _FACT_CHECKPOINTS:
                     self.fact_points[i] = self.fact_points[j]
+
+    @cached_property
+    def command_starts(self):
+        return sorted(self.ranges)
 
     def index(self, pc):
         return bisect_left(self.pcs, pc)
@@ -3042,6 +3051,7 @@ class _ScriptProgram:
             self._return_tails = {}
             self.forwarded = defaultdict(set)
             self.forwarded_slots = defaultdict(dict)
+            self._commands_by_start = {}
             self.history_entries = {}
             self.name_keys = set()
             self._history_aliases = {}
@@ -3279,7 +3289,7 @@ class _ScriptProgram:
         if scene is None:
             return
         string_form = C.resolve_form_code(C.FM_STR)
-        starts = sorted(scene.ranges)
+        starts = scene.command_starts
         for slot, pc in positions:
             i = scene.dialogue_sites.get(pc)
             if i is None or scene.events[i].effect.args[0] is None:
@@ -3296,22 +3306,32 @@ class _ScriptProgram:
                 self.forwarded[scope].add(pc)
                 self.forwarded_slots[scope][pc] = slot
 
+    def commands_at(self, sn, start):
+        by_start = self._commands_by_start.get(sn)
+        if by_start is None:
+            by_start = defaultdict(list)
+            for command, pc in self.scenes[sn].commands.items():
+                by_start[pc].append(command)
+            self._commands_by_start[sn] = by_start
+        return by_start.get(start, ())
+
     def direct_dialogue_scopes(self):
         forms = C.resolve_form_code(C.FM_INT), C.resolve_form_code(C.FM_STR)
         for scope in self.forwarded_slots:
             sn, start, end = scope
             scene = self.scenes[sn]
-            first, last = scene.index(start), scene.index(end)
             if (
-                start in scene.commands.values()
-                and all(p.form in forms for p in scene.parameters[start])
-                and not any(start <= pc < end for pc in scene.non_command_entries)
-                and not any(start < pc < end for pc in scene.ranges)
-                and all(
-                    first <= pred < last
-                    for i in range(first, last)
-                    for pred in scene.predecessors[i]
-                )
+                not self.commands_at(sn, start)
+                or not all(p.form in forms for p in scene.parameters[start])
+                or _has_entry_in_range(scene.non_command_entries, start, end)
+                or _has_entry_in_range(scene.command_starts, start + 1, end)
+            ):
+                continue
+            first, last = scene.index(start), scene.index(end)
+            if all(
+                first <= pred < last
+                for i in range(first, last)
+                for pred in scene.predecessors[i]
             ):
                 yield (
                     scope,
@@ -3359,13 +3379,12 @@ class _ScriptProgram:
         if not history or not scene.object_creates or not scene.message_timing:
             return
         labels = sorted((set(scene.z_labels) - {0}) | scene.ranges.keys())
+        dialogue_sites = sorted(scene.dialogue_sites)
         candidates = []
         timed_renderers = set()
         for start, end in zip(labels, (*labels[1:], scene.pcs[-1] + 1)):
             first, stop = scene.index(start), scene.index(end)
-            if stop - first > 256 or any(
-                start <= pc < end for pc in scene.dialogue_sites
-            ):
+            if stop - first > 256 or _has_entry_in_range(dialogue_sites, start, end):
                 continue
             pairs = [
                 (i, scene.events[i].effect.args[0])
@@ -3676,7 +3695,7 @@ class _ScriptProgram:
         if scene is None or not scene.parameters:
             return set()
         scopes = set()
-        starts = sorted(scene.ranges)
+        starts = scene.command_starts
         for i in scene.reachable - scene.reference_calls:
             ins = scene.events[i]
             effect = ins.effect

@@ -153,8 +153,13 @@ def iterative_method(function):
     return run
 
 
-def scene_string_xor_key(index):
-    return (_runtime._SCENE_STRING_XOR_MULTIPLIER * index) & 0xFFFF
+def xor_scene_string(raw, index):
+    key = (_runtime._SCENE_STRING_XOR_MULTIPLIER * index) & 0xFFFF
+    if not key or not raw:
+        return bytes(raw)
+    mask = key.to_bytes(2, "little") * (len(raw) // 2)
+    value = int.from_bytes(raw, "little") ^ int.from_bytes(mask, "little")
+    return value.to_bytes(len(raw), "little")
 
 
 def empty_macro_stat_counts():

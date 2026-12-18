@@ -593,7 +593,6 @@ fn set_extra_stats(
     }
     if let Some(binary_stats) = &result.binary_size_stats {
         let binary = PyDict::new(py);
-        binary.set_item("lzss_mode", binary_stats.lzss_mode)?;
         binary.set_item("dat_bytes", binary_stats.dat_bytes)?;
         binary.set_item("scn_bytes", binary_stats.scn_bytes)?;
         binary.set_item("lzss_bytes", binary_stats.lzss_bytes)?;

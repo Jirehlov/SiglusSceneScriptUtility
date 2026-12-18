@@ -41,7 +41,7 @@ from .common import (
     write_status,
     write_disam_totals,
     format_exe_el_source,
-    scene_string_xor_key,
+    xor_scene_string,
 )
 
 
@@ -64,10 +64,8 @@ def decode_xor_utf16le_strings(dat, idx_pairs, blob_ofs, blob_end, *, indices=No
         if b > blob_end:
             out.append("")
             continue
-        key = scene_string_xor_key(si)
         try:
-            mask = int.from_bytes(key.to_bytes(2, "little") * ln, "little")
-            raw = (int.from_bytes(dat[a:b], "little") ^ mask).to_bytes(ln * 2, "little")
+            raw = xor_scene_string(dat[a:b], si)
             out.append(raw.decode("utf-16le", "surrogatepass"))
         except (UnicodeDecodeError, ValueError):
             out.append("")
