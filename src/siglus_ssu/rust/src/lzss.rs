@@ -314,6 +314,26 @@ pub fn pack(src: &[u8], suppress_empty_tail_group: bool) -> Result<Vec<u8>, Stri
     Ok(pack_buf)
 }
 
+pub(super) fn copy_match(out: &mut [u8], pos: usize, off: usize, len: usize) {
+    let start = pos - off;
+    if off >= len {
+        out.copy_within(start..start + 16, pos);
+        if len > 16 {
+            out.copy_within(start + 16..start + len, pos + 16);
+        }
+    } else if off == 1 {
+        let b = out[start];
+        out[pos..pos + len].fill(b);
+    } else {
+        let mut copied = 0;
+        while copied < len {
+            let take = (off + copied).min(len - copied);
+            out.copy_within(start..start + take, pos + copied);
+            copied += take;
+        }
+    }
+}
+
 pub fn unpack(src: &[u8], require_complete: bool) -> Result<Vec<u8>, String> {
     if src.is_empty() {
         return Ok(Vec::new());
@@ -323,67 +343,52 @@ pub fn unpack(src: &[u8], require_complete: bool) -> Result<Vec<u8>, String> {
     }
 
     let org = u32::from_le_bytes([src[4], src[5], src[6], src[7]]) as usize;
-    if org == 0 {
-        return Ok(Vec::new());
-    }
-
-    let mut out = Vec::with_capacity(org.min(src.len().saturating_mul(4)).min(1 << 20));
+    let chunk = src.len().saturating_mul(4).min(1 << 20);
+    let mut out = Vec::new();
+    let mut pos = 0;
     let mut si = 8;
 
-    while out.len() < org {
-        if si >= src.len() {
-            return Err("lzss eof".to_string());
-        }
-        let mut fl = src[si];
+    while pos < org {
+        let mut fl = *src.get(si).ok_or("lzss eof")?;
         si += 1;
-
+        if out.len() - pos < 8 * LOOK_AHEAD {
+            out.resize(pos + chunk.min(org - pos) + 8 * LOOK_AHEAD, 0);
+        }
         for bit in 0..8 {
-            if out.len() >= org {
-                break;
-            }
-
             if fl & 1 != 0 {
-                if si >= src.len() {
-                    return Err("lzss eof".to_string());
-                }
-                out.push(src[si]);
+                out[pos] = *src.get(si).ok_or("lzss eof")?;
                 si += 1;
+                pos += 1;
             } else {
-                if si + 2 > src.len() {
-                    return Err("lzss eof".to_string());
-                }
-                let tok = (src[si] as usize) | ((src[si + 1] as usize) << 8);
+                let token = src[si..].first_chunk::<2>().ok_or("lzss eof")?;
                 si += 2;
-                let off = tok >> 4;
-                let ln = (tok & 0xF) + 2;
+                let tok = usize::from(u16::from_le_bytes(*token));
+                let off = tok >> LENGTH_BITS;
+                let len = (tok & 0xf) + 2;
                 if off == 0 {
                     return Err("lzss off0".to_string());
                 }
-                if off > out.len() {
+                if off > pos {
                     return Err("lzss back".to_string());
                 }
-                let start = out.len() - off;
-                if require_complete && ln > org - out.len() {
+                if require_complete && len > org - pos {
                     return Err("lzss match exceeds output size".into());
                 }
-                let count = ln.min(org - out.len());
-                let mut copied = off.min(count);
-                out.extend_from_within(start..start + copied);
-                while copied < count {
-                    let take = copied.min(count - copied);
-                    out.extend_from_within(start..start + take);
-                    copied += take;
-                }
+                copy_match(&mut out, pos, off, len);
+                pos += len;
             }
             fl >>= 1;
-            if require_complete
-                && out.len() == org
-                && (fl != 0 || (si != src.len() && !(bit == 7 && src[si..] == [0])))
-            {
-                return Err("lzss trailing data".into());
+            if pos >= org {
+                if require_complete
+                    && (fl != 0 || (si != src.len() && !(bit == 7 && src[si..] == [0])))
+                {
+                    return Err("lzss trailing data".into());
+                }
+                break;
             }
         }
     }
 
+    out.truncate(org);
     Ok(out)
 }

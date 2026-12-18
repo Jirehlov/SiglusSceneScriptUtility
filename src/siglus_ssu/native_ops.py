@@ -4,6 +4,7 @@ import os
 import re
 import struct
 import math
+import zlib
 
 import siglus_ssu as _runtime
 from . import const as C
@@ -804,6 +805,98 @@ def palette_bgra(palette, indices: bytes) -> bytes:
     if _USE_NATIVE and not _runtime._LEGACY_FULL:
         return native_accel.palette_bgra(palette, indices)
     return _py_palette_bgra(palette, indices)
+
+
+@lru_cache(maxsize=512)
+def _png_blank_block(size):
+    encoder = zlib.compressobj(1, wbits=-15, strategy=zlib.Z_RLE)
+    return encoder.compress(bytes(size)) + encoder.flush(zlib.Z_SYNC_FLUSH)
+
+
+def _png_blank(size):
+    limit = 1024 * 1024
+    if size <= limit:
+        return _png_blank_block(size)
+    count, tail = divmod(size, limit)
+    blocks = _png_blank_block(limit) * count
+    return blocks + _png_blank_block(tail) if tail else blocks
+
+
+def _py_png_idat(data, width, height, chips):
+    events = {}
+    for index, (_, y, _, h, _) in enumerate(chips):
+        events.setdefault(y, []).append(index)
+        events.setdefault(y + h, []).append(index)
+
+    output = bytearray(b"\x78\x01")
+    pending = bytearray()
+    checksum = 1
+
+    def flush(final):
+        nonlocal checksum
+        while len(pending) >= 65535 or (final and pending):
+            size = min(len(pending), 65535)
+            block = pending[:size]
+            del pending[:size]
+            output.extend(struct.pack("<BHH", 0, size, 65535 - size))
+            output.extend(block)
+            checksum = zlib.adler32(block, checksum)
+
+    def gap(size):
+        nonlocal checksum
+        if size <= 12:
+            pending.extend(bytes(size))
+        else:
+            flush(True)
+            output.extend(_png_blank(size))
+            a = checksum & 0xFFFF
+            b = ((checksum >> 16) + size * a) % 65521
+            checksum = (b << 16) | a
+
+    pitch = width * 4 + 1
+    line = bytearray(width * 4)
+    view = memoryview(data)
+    cursor = 0
+    active = set()
+    sources = []
+    spans = []
+    for y in range(height):
+        if y in events:
+            active.symmetric_difference_update(events[y])
+            sources = [chips[i] for i in sorted(active)]
+            spans = sorted((x * 4, w * 4) for x, _, w, _, _ in sources)
+        if not sources:
+            continue
+        for x, top, w, _, offset in sources:
+            length = w * 4
+            pos = offset + (y - top) * length
+            line[x * 4 : x * 4 + length] = view[pos : pos + length]
+        line[::4], line[2::4] = line[2::4], line[::4]
+        base = y * pitch + 1
+        for x, length in spans:
+            start = max(base + x, cursor)
+            end = base + x + length
+            if start < end:
+                gap(start - cursor)
+                pending.extend(line[start - base : end - base])
+                flush(False)
+                cursor = end
+    gap(pitch * height - cursor)
+    flush(True)
+    output.extend(b"\x01\x00\x00\xff\xff")
+    output.extend(struct.pack(">I", checksum))
+    return output
+
+
+def png_idat(data: bytes, width: int, height: int, chips):
+    if is_native_available():
+        try:
+            result = native_accel.png_idat(data, width, height, chips, _png_blank)
+            if isinstance(result, bytes) and result:
+                return result
+        except Exception:
+            pass
+    return _py_png_idat(data, width, height, chips)
 
 
 def _shuffle_parameters(count):

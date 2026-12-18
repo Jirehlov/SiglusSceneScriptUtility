@@ -3,6 +3,7 @@ mod disam;
 mod lzss;
 mod lzss32;
 mod nwa;
+mod png;
 mod smd5;
 mod tile;
 mod xor;
@@ -34,7 +35,9 @@ fn lzss_pack(
 
 #[pyfunction(signature = (data, require_complete=false))]
 fn lzss_unpack(py: Python<'_>, data: &[u8], require_complete: bool) -> PyResult<Py<PyBytes>> {
-    let result = lzss::unpack(data, require_complete).map_err(PyValueError::new_err)?;
+    let result = py
+        .detach(move || lzss::unpack(data, require_complete))
+        .map_err(PyValueError::new_err)?;
     Ok(PyBytes::new(py, &result).into())
 }
 
@@ -46,7 +49,9 @@ fn lzss32_pack(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyBytes>> {
 
 #[pyfunction]
 fn lzss32_unpack(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyBytes>> {
-    let result = lzss32::unpack(data).map_err(PyValueError::new_err)?;
+    let result = py
+        .detach(move || lzss32::unpack(data))
+        .map_err(PyValueError::new_err)?;
     Ok(PyBytes::new(py, &result).into())
 }
 
@@ -240,6 +245,17 @@ fn find_rand_skip(
         }
         (earliest < PERIOD).then(|| start_skip + earliest)
     }))
+}
+
+#[pyfunction]
+fn png_idat<'py>(
+    data: &[u8],
+    width: u16,
+    height: u16,
+    chips: Vec<png::Chip>,
+    blank: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    catch_native_panic(|| png::encode(data, width, height, &chips, blank))
 }
 
 #[pyfunction]
@@ -676,6 +692,7 @@ fn native_accel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(find_shuffle_chain_seed, m)?)?;
     m.add_function(wrap_pyfunction!(find_rand_skip, m)?)?;
     m.add_function(wrap_pyfunction!(palette_bgra, m)?)?;
+    m.add_function(wrap_pyfunction!(png_idat, m)?)?;
     m.add_function(wrap_pyfunction!(read_compile_sources, m)?)?;
     m.add_function(wrap_pyfunction!(compile_project, m)?)?;
     m.add_function(wrap_pyfunction!(lsp_build_project, m)?)?;

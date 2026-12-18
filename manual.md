@@ -617,6 +617,8 @@ siglus-ssu -m --apply extracted/chapter1.dat
 
 Inspects, extracts, merges, creates, and updates `.g00` image files. Requires `pillow` (see [Section 1](#optional-dependencies-and-external-tools)) for everything except `-g --a` inspection and Type 3 JPEG extraction without `--trim`.
 
+When extracting Type 0 and Type 2 without `--trim`, the encoder writes the stored pixels as uncompressed RGBA data in the PNG and compresses long gaps between Type 2 tiles. This preserves all color and alpha values. The combined PNG size can be close to the G00 payload size before LZSS compression. Headers, overlapping tiles and cuts that share data can affect the size. If Rust encoding is unavailable or fails, Python uses the same method.
+
 #### Supported Types
 
 | Type | Description | Extracted Output | Create / Update Support |
@@ -638,6 +640,8 @@ siglus-ssu -g --c [--type N] [--refer <ref_g00|ref_dir>] <input_png|input_jpeg|i
 #### Parameters and Rules
 
 - **`--x`**: Extracts one file or immediate `.g00` files in a directory (**non-recursive**); skips existing PNG/JPEG/JSON targets; `--trim` crops transparent or **top-left background** borders (including Type 3 JPEGs) and suppresses `.type2.json`. Untrimmed Type 3 validates main JPEG markers and writes original JPEG bytes verbatim.
+  - Each `[*]` line shows which input a worker has picked up. Workers can decode files in parallel while writing one output at a time. The `Done` summary appears after all pending writes finish.
+  - Extraction stages each file in the output directory and lets the OS schedule disk writes. A power loss can leave recent outputs missing or incomplete. Delete any damaged files before extracting again.
 - **`--m`**: Alpha-composites 2 or more `.g00` layers (accepts `:cutNNN` cut selector on Type 2, e.g. `sprite.g00:cut002`) aligned by `center` into `<layer1>+<layer2>+....png`. `--o` (`-o`, `--output`, `--output-dir`) defaults to CWD; `--trim` crops transparent/background borders of the merged result.
 - **`--c` (Create and Reference Update)**:
   - `--type N` (`--t N`): Selects output type (`0`, `2`, `3`) on create, or verifies the reference type on `--refer` update.

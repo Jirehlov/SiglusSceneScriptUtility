@@ -5,7 +5,6 @@ import sys
 from contextlib import contextmanager, nullcontext, suppress
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from itertools import islice
-from queue import SimpleQueue
 import siglus_ssu as _runtime
 from . import const as C
 from .native_ops import (
@@ -475,44 +474,86 @@ def parallel_source_encrypt(sources):
     return chunks
 
 
-def parallel_g00_extract(g00_files, out_dir, trim=False):
-    from .g00 import extract_one
+_G00_WORK = None
 
-    workers = get_max_workers(None)
+
+def _init_g00_worker(files, cursor, writer):
+    global _G00_WORK
+    _G00_WORK = files, cursor, writer
+
+
+def _extract_g00_worker(out_dir, trim, work=None):
+    from .g00 import extract_outputs, publish_output
+
+    files, cursor, writer = _G00_WORK if work is None else work
+
+    def next_batch(outputs=None):
+        if outputs is None:
+            with cursor.get_lock():
+                i = cursor.value
+                if i >= len(files):
+                    return None
+                cursor.value = i + 1
+                path = files[i]
+                print(f"[*] {path}", flush=True)
+            outputs = extract_outputs(path, out_dir, trim)
+
+        batch = []
+        size = 0
+        try:
+            for dst, parts, check in outputs:
+                batch.append((dst, parts, check))
+                size += sum(map(len, parts))
+                if size >= 8 * 1024 * 1024 or len(batch) >= 16:
+                    return batch, outputs, None
+        except Exception as exc:
+            return batch, None, str(exc)
+        return batch, None, None
+
     ok = sk = bad = 0
-    files = iter(g00_files)
-    destination = str(out_dir)
-    completed = SimpleQueue()
-    with process_pool(workers) as executor:
-
-        def submit(path):
-            print(f"[*] {path}")
-            future = executor.submit(
-                extract_one, str(path), destination, trim=bool(trim)
-            )
-            future.add_done_callback(completed.put)
-
-        pending = 0
-        for path in islice(files, workers):
-            submit(path)
-            pending += 1
-        while pending:
-            future = completed.get()
+    total = wrote = 0
+    with ThreadPoolExecutor(max_workers=1) as encoder:
+        pending = encoder.submit(next_batch)
+        while (result := pending.result()) is not None:
+            batch, outputs, error = result
+            pending = encoder.submit(next_batch, outputs)
             try:
-                status, _, _ = future.result()
-                if status == "skip":
-                    sk += 1
-                else:
-                    ok += 1
+                total += len(batch)
+                for dst, parts, check in batch:
+                    wrote += publish_output(dst, parts, check, writer)
             except Exception as exc:
-                bad += 1
-                print(f"[!] {exc}", file=sys.stderr)
-            path = next(files, None)
-            if path is None:
-                pending -= 1
+                error = str(exc)
+                if outputs is not None:
+                    pending.result()
+                    outputs.close()
+                    pending = encoder.submit(next_batch)
             else:
-                submit(path)
+                if outputs is not None:
+                    continue
+            if error is not None:
+                print(f"[!] {error}", file=sys.stderr)
+                bad += 1
+            elif total and not wrote:
+                sk += 1
+            else:
+                ok += 1
+            total = wrote = 0
     return ok, sk, bad
+
+
+def parallel_g00_extract(g00_files, out_dir, trim=False):
+    import multiprocessing
+
+    workers = min(len(g00_files), get_max_workers())
+    work = g00_files, multiprocessing.Value("Q", 0), multiprocessing.Lock()
+    if workers == 1:
+        return _extract_g00_worker(out_dir, trim, work)
+    with process_pool(workers, initializer=_init_g00_worker, initargs=work) as executor:
+        futures = [
+            executor.submit(_extract_g00_worker, out_dir, trim) for _ in range(workers)
+        ]
+        counts = [task.result() for task in as_completed(futures)]
+    return tuple(map(sum, zip(*counts)))
 
 
 def _prepare_shuffle_targets(scene_indexes):

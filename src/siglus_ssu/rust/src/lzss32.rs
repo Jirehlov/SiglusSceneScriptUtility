@@ -256,54 +256,41 @@ pub fn unpack(src: &[u8]) -> Result<Vec<u8>, String> {
     if src.len() < 8 {
         return Err("lzss32 short".to_string());
     }
-    let org = u32::from_le_bytes(
-        src[4..8]
-            .try_into()
-            .map_err(|_| "lzss32 short".to_string())?,
-    ) as usize;
-    let mut p = 8usize;
+    let org = u32::from_le_bytes([src[4], src[5], src[6], src[7]]) as usize;
+    let chunk = src.len().saturating_mul(4).min(1 << 20);
     let mut out = Vec::new();
-    while out.len() < org {
-        if p >= src.len() {
-            return Err("lzss32 eof".to_string());
-        }
-        let mut flags = src[p];
+    let mut pos = 0;
+    let mut p = 8;
+    while pos < org {
+        let mut flags = *src.get(p).ok_or("lzss32 eof")?;
         p += 1;
+        if out.len() - pos < 8 * LOOK_AHEAD * 4 {
+            out.resize(pos + chunk.min(org - pos) + 8 * LOOK_AHEAD * 4, 0);
+        }
         for _ in 0..8 {
-            if out.len() >= org {
-                break;
-            }
-            if (flags & 1) != 0 {
-                if p + 3 > src.len() {
-                    return Err("lzss32 eof".to_string());
-                }
-                out.push(src[p]);
-                out.push(src[p + 1]);
-                out.push(src[p + 2]);
-                out.push(255);
+            if flags & 1 != 0 {
+                let &[b, g, r] = src[p..].first_chunk::<3>().ok_or("lzss32 eof")?;
+                out[pos..pos + 4].copy_from_slice(&[b, g, r, 255]);
                 p += 3;
+                pos += 4;
             } else {
-                if p + 2 > src.len() {
-                    return Err("lzss32 eof".to_string());
-                }
-                let token = u16::from_le_bytes([src[p], src[p + 1]]);
+                let token = src[p..].first_chunk::<2>().ok_or("lzss32 eof")?;
                 p += 2;
-                let off = ((token >> 4) as usize) * 4;
-                let ln = ((token & 15) as usize + 1) * 4;
+                let tok = usize::from(u16::from_le_bytes(*token));
+                let off = (tok >> LENGTH_BITS) * 4;
+                let len = ((tok & 15) + 1) * 4;
                 if off == 0 {
                     return Err("lzss32 off0".to_string());
                 }
-                if off > out.len() {
+                if off > pos {
                     return Err("lzss32 back".to_string());
                 }
-                let start = out.len() - off;
-                for i in 0..ln {
-                    if out.len() >= org {
-                        break;
-                    }
-                    let b = out[start + i];
-                    out.push(b);
-                }
+                super::lzss::copy_match(&mut out, pos, off, len);
+                pos += len;
+            }
+            if pos >= org {
+                out.truncate(if flags & 1 != 0 { pos } else { org });
+                return Ok(out);
             }
             flags >>= 1;
         }

@@ -13,6 +13,7 @@ from .native_ops import (
     lzss32_unpack as lzss32,
     xor_cycle_inplace,
     palette_bgra,
+    png_idat,
 )
 from .common import (
     directory_lock,
@@ -125,12 +126,35 @@ def type1_bgra(unp: bytes, w: int, h: int) -> bytes:
     return palette_bgra(pal, idx)
 
 
-def _write_png_bgra(bgra: bytes, w: int, h: int, output, trim: bool):
+class _PngParts(list):
+    def write(self, data):
+        self.append(data)
+        return len(data)
+
+
+def _png_parts(data, width, height, chips):
+    need_pil()
+    from PIL import PngImagePlugin
+
+    idat = png_idat(data, width, height, chips)
+    parts = _PngParts([b"\x89PNG\r\n\x1a\n"])
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    PngImagePlugin.putchunk(parts, b"IHDR", header)
+    chunk_size = 16 * 1024 * 1024
+    for offset in range(0, len(idat), chunk_size):
+        PngImagePlugin.putchunk(parts, b"IDAT", idat[offset : offset + chunk_size])
+    PngImagePlugin.putchunk(parts, b"IEND")
+    return parts
+
+
+def _encode_png_bgra(bgra: bytes, w: int, h: int, trim: bool):
     need_pil()
     img = Image.frombytes("RGBA", (w, h), bgra, "raw", "BGRA")
     if trim:
         img, _cropped = _trim_image_edges(img)
+    output = BytesIO()
     img.save(output, "PNG")
+    return (output.getvalue(),)
 
 
 def _type2_unp_and_cuts(d: bytes):
@@ -298,48 +322,23 @@ def merge_g00_files(g00_paths, output_dir=None, trim: bool = False):
     return out_path
 
 
-def _extract_cut_png(blk: bytes, path: Path, trim: bool) -> bool:
-    if path.is_file():
-        return False
-    canvas, width, height = _render_cut_canvas(blk)
-    try:
-        with open_atomic_output(path, exclusive=True) as output:
-            _write_png_bgra(canvas, width, height, output, trim)
-    except FileExistsError:
-        if not path.is_file():
-            raise
-        return False
-    return True
-
-
-def _extract_simple(pre: str, d: bytes, out: Path, trim: bool = False):
-    t, w, h, pay = _parse_simple_g00(d)
-    dst = out / f"{pre}{_SIMPLE_EXT[t]}"
-    if dst.is_file():
-        return ("skip", 0, 1)
-    try:
-        with open_atomic_output(dst, exclusive=True) as output:
-            if t == 3:
-                jpeg = _decode_type3_jpeg(pay)
-                if trim:
-                    need_pil()
-                    with Image.open(BytesIO(jpeg), formats=["JPEG"]) as img:
-                        image, cropped = _trim_image_edges(img)
-                        if cropped:
-                            image.save(output, "JPEG")
-                        else:
-                            output.write(jpeg)
-                else:
-                    output.write(jpeg)
-            else:
-                _write_png_bgra(
-                    _decode_simple_g00_bgra(t, pay, w, h), w, h, output, trim
-                )
-    except FileExistsError:
-        if not dst.is_file():
-            raise
-        return ("skip", 0, 1)
-    return ("ok", 1, 0)
+def _encode_simple(t, pay, w, h, trim):
+    if t == 3:
+        jpeg = _decode_type3_jpeg(pay)
+        if not trim:
+            return (jpeg,)
+        need_pil()
+        with Image.open(BytesIO(jpeg), formats=["JPEG"]) as img:
+            image, cropped = _trim_image_edges(img)
+            if not cropped:
+                return (jpeg,)
+            output = BytesIO()
+            image.save(output, "JPEG")
+            return (output.getvalue(),)
+    bgra = _decode_simple_g00_bgra(t, pay, w, h)
+    if t == 0 and not trim and w and h and len(bgra) == w * h * 4:
+        return _png_parts(bgra, w, h, [(0, 0, w, h, 0)])
+    return _encode_png_bgra(bgra, w, h, trim)
 
 
 def _type2_extract_meta(ci: int, blk: bytes, outer_rects, dst_name: str):
@@ -363,54 +362,78 @@ def _type2_extract_meta(ci: int, blk: bytes, outer_rects, dst_name: str):
     }
 
 
-def extract_one(path_s: str, out_s: str, trim: bool = False):
-    p = Path(resolve_read_path(path_s, kind="file"))
-    out = Path(out_s)
-    d = read_bytes(p)
+def extract_outputs(path, out, trim):
+    d = read_bytes(resolve_read_path(path, kind="file"))
     if not d:
         raise ValueError("empty")
-    t = d[0]
-    pre = p.stem
-    if t in _SIMPLE_G00_TYPES:
-        return _extract_simple(pre, d, out, trim=trim)
-    if t != 2:
+    pre = path.stem
+    if d[0] in _SIMPLE_G00_TYPES:
+        t, w, h, pay = _parse_simple_g00(d)
+        dst = out / f"{pre}{_SIMPLE_EXT[t]}"
+        parts = () if dst.is_file() else _encode_simple(t, pay, w, h, trim)
+        yield dst, parts, None
+        return
+    if d[0] != 2:
         raise ValueError("unknown type")
     need_pil()
     canvas_w, canvas_h, cut_cnt, comp_off, unp, cuts = _type2_unp_and_cuts(d)
     outer_rects = list(struct.iter_unpack("<6i", memoryview(d)[9:comp_off]))
+    del d
     single = cut_cnt == 1 and len(cuts) == 1 and cuts[0][0] == 0
     layout_path = out / f"{pre}.type2.json"
-    have_layout = not trim and layout_path.is_file()
-    cuts_meta = None if trim or have_layout else [None] * max(int(cut_cnt), 0)
-    wrote, sk = 0, int(have_layout)
+    cuts_meta = None if trim or layout_path.is_file() else [None] * cut_cnt
     for ci, o, s in cuts:
         dst = out / (f"{pre}.png" if single else f"{pre}_cut{ci:03d}.png")
+        exists = dst.is_file()
+        if exists and cuts_meta is None:
+            yield dst, (), None
+            continue
         block = unp[o : o + s]
-        created = _extract_cut_png(block, dst, trim)
-        wrote += created
-        sk += not created
+        check = None
         if cuts_meta is not None:
             meta = _type2_extract_meta(ci, block, outer_rects, dst.name)
-            if not created:
-                with Image.open(dst, formats=["PNG"]) as image:
-                    if image.size != meta["canvas"]:
-                        raise ValueError(
-                            f"cannot write {layout_path.name}: existing PNG {dst} "
-                            f"has size {image.size}, expected {meta['canvas']}. "
-                            "Use a separate output directory for untrimmed extraction."
-                        )
-                    image.load()
             cuts_meta[ci] = meta
-    if cuts_meta is not None:
-        try:
-            _dump_type2_layout_json(layout_path, canvas_w, canvas_h, cuts_meta)
-        except FileExistsError:
-            if not layout_path.is_file():
-                raise
-            sk += 1
+            check = layout_path, meta["canvas"]
+        if exists:
+            yield dst, (), check
+        elif trim:
+            yield dst, _encode_png_bgra(*_render_cut_canvas(block), trim), None
         else:
-            wrote += 1
-    return ("skip", 0, sk) if wrote == 0 and sk > 0 else ("ok", wrote, sk)
+            yield dst, _png_parts(block, *_cut_chips(block)), check
+    if not trim:
+        parts = ()
+        if cuts_meta is not None:
+            parts = (_type2_layout_json(canvas_w, canvas_h, cuts_meta),)
+        yield layout_path, parts, None
+
+
+def publish_output(dst, parts, check, writer):
+    if parts:
+        mode = "w" if isinstance(parts[0], str) else "wb"
+        encoding = "utf-8" if mode == "w" else None
+        try:
+            with (
+                writer,
+                open_atomic_output(
+                    dst, mode, exclusive=True, sync=False, encoding=encoding
+                ) as output,
+            ):
+                output.writelines(parts)
+            return True
+        except FileExistsError:
+            if not dst.is_file():
+                raise
+    if check is not None:
+        layout_path, canvas = check
+        with Image.open(dst, formats=["PNG"]) as image:
+            if image.size != canvas:
+                raise ValueError(
+                    f"cannot write {layout_path.name}: existing PNG {dst} "
+                    f"has size {image.size}, expected {canvas}. "
+                    "Use a separate output directory for untrimmed extraction."
+                )
+            image.load()
+    return False
 
 
 def _analyze_simple(t: int, pay: bytes, w: int, h: int):
@@ -585,34 +608,39 @@ def _load_type0_image_bgra(p: Path):
     return bgra, w, h
 
 
-def _render_cut_canvas(blk: bytes):
+def _cut_chips(blk: bytes):
     if len(blk) < C.G00_CUT_SZ:
         raise ValueError("cut block short")
     _, chip_count, _, _, _, _, _, _, cw, ch = struct.unpack_from("<B x H 8i", blk, 0)
     if not (0 < cw <= 0xFFFF and 0 < ch <= 0xFFFF):
         raise ValueError("invalid cut canvas dimensions")
-    view = memoryview(blk)
     chips = []
     pos = C.G00_CUT_SZ
     for _ in range(chip_count):
-        if pos + C.G00_CHIP_SZ > len(view):
+        if pos + C.G00_CHIP_SZ > len(blk):
             raise ValueError("cut block chip header short")
-        px, py, _ctype, xl, yl = struct.unpack_from("<HHB x HH", view, pos)
+        px, py, _ctype, xl, yl = struct.unpack_from("<HHB x HH", blk, pos)
         if xl == 0 or yl == 0 or px + xl > cw or py + yl > ch:
             raise ValueError("chip out of bounds")
         pos += C.G00_CHIP_SZ
         end = pos + xl * yl * 4
-        if end > len(view):
+        if end > len(blk):
             raise ValueError("cut block chip data short")
-        chips.append((px, py, xl, yl, view[pos:end]))
+        chips.append((px, py, xl, yl, pos))
         pos = end
+    return cw, ch, chips
+
+
+def _render_cut_canvas(blk: bytes):
+    cw, ch, chips = _cut_chips(blk)
+    view = memoryview(blk)
     canvas = bytearray(cw * ch * 4)
-    for px, py, xl, yl, chip in chips:
+    for px, py, xl, yl, offset in chips:
         row_bytes = xl * 4
         for ry in range(yl):
-            so = ry * row_bytes
+            so = offset + ry * row_bytes
             do = ((py + ry) * cw + px) * 4
-            canvas[do : do + row_bytes] = chip[so : so + row_bytes]
+            canvas[do : do + row_bytes] = view[so : so + row_bytes]
     return bytes(canvas), cw, ch
 
 
@@ -626,7 +654,7 @@ def _type2_cut_header(blk: bytes):
     }
 
 
-def _dump_type2_layout_json(out_path: Path, canvas_w: int, canvas_h: int, cuts_meta):
+def _type2_layout_json(canvas_w: int, canvas_h: int, cuts_meta):
     payload = {
         "type": 2,
         "canvas": {"width": int(canvas_w), "height": int(canvas_h)},
@@ -655,9 +683,7 @@ def _dump_type2_layout_json(out_path: Path, canvas_w: int, canvas_h: int, cuts_m
         if payload.get("default_center") != {"x": int(cx), "y": int(cy)}:
             entry["center"] = {"x": int(cx), "y": int(cy)}
         payload["cuts"].append(entry)
-    with open_atomic_output(out_path, "w", exclusive=True, encoding="utf-8") as output:
-        json.dump(payload, output, ensure_ascii=False, indent=2)
-        output.write("\n")
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
 
 def _resolve_refer_base(refer_arg, base_name: str):
