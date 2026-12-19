@@ -122,7 +122,7 @@ siglus-ssu [-h] [-V|--version] [--legacy] [--legacy-full] [--const-profile N] [-
 | `-V`, `--version`, `version` | 输出 `siglus-ssu <版本号>` 并退出（`siglus-ssu version` 以及 `--` 之前任意位置的 `-V`/`--version` 均生效）。 |
 | `--legacy` | `-c` 编译和 `test` 重编译均使用 Python 编译器。LZSS、XOR 和反汇编等 Rust 辅助功能仍可用。 |
 | `--legacy-full` | 禁用全部 Rust 原生加速（自动隐含 `--legacy`），全程使用纯 Python 实现。 |
-| `--const-profile N` | 选择引擎常量配置档案（`0`–`13`，默认 `0`）。详见 [第 4 节](#4-引擎常量配置档案--const-profile)。不可与 `-c --tmp` 同时使用；显式指定档案会关闭 `test` 模式的自动档案回退；`test --decompile` 要求必须显式指定该项。 |
+| `--const-profile N` | 选择引擎常量配置档案（`0`–`14`，默认 `0`）。详见 [第 4 节](#4-引擎常量配置档案--const-profile)。不可与 `-c --tmp` 同时使用；显式指定档案会关闭 `test` 模式的自动档案回退；`test --decompile` 要求必须显式指定该项。 |
 | `--string-xor-multiplier N` | 覆盖场景字符串表的逐索引 XOR 乘数（`0`..`0xFFFF`，接受十进制或 `0x` 十六进制）。档案 `3`、`5`、`8` 默认为 `0`，其余档案默认为 `0x7087`，详见 [下方说明](#--string-xor-multiplier-详解)。 |
 | `--` | 位于模式标记及必选子操作之后时，将其后的所有参数均按位置参数处理（例如 `siglus-ssu test -- --sample.pck`）。所有选项必须置于 `--` 之前；若某**选项的参数值**以 `-` 开头，请改用绝对路径或加 `./` 前缀。 |
 
@@ -231,12 +231,19 @@ SiglusEngine 的加密 `Scene.pck`（包头 `scn_data_exe_angou_mod != 0`）与�
 | `7` | `4` | `counter.wait_key` 返回表单改为 `void`；允许 `command` 外声明局部 `property`；`&&` 与 `\|\|` 同优先级左结合；Z 标签限 `#z0`–`#z99`（上限 100）。 | *Rurumi* / *Yamiiro*。 |
 | `8` | `5` | 类型编号改用 `frameaction=1212`、`intlistref=11`；允许 `command` 外声明局部 `property`；Z 标签限 `#z0`–`#z99`；调用 `global.wipe(key_skip=...)` 与 `global.mask_wipe(key_skip=...)` 时保留整型变量引用（其他整型表达式仍按值传递）。 | *Rewrite* 体验版。 |
 | `9` | `2` | 元素编号 `47` 定义为 `worldlist` 类型的 `global.world` 属性，取代 `global.msgbtn` 命令。 | *Rewrite Harvest festa!*。 |
-| `10` | `0` | 扩展 24 个移动端表单及 UI、触控、网络、商店与扩展资源接口（如 `global.sheet`、`global.touch`、`global.connect`、`global.appstore`、`global.googleplay`、`global.extend`，部分内部对象使用 `mobile_*` 占位名）；`global.message_box` 返回类型由 `void` 改为 `int` 并新增命名参数 `title_str`。 | *FlixEngine*（移动版 SiglusEngine），*Little Busters! SS* 第 5 卷。 |
+| `10` | `14` | 将 `googleplay.check_item_in_hand` 及其 `_result`、`_status`、`_error_msg` 成员改为 `check_item_in_hand_v2` 系列，编号不变。新增 `acknowledge_item`、`acknowledge_item_status` 和 `acknowledge_item_error_msg`。保留选择块的起止标记。 | *FlixEngine*，*LOOPERS*、*Summer Pockets*、*LUNARiA* 和 *Summer Pockets REFLECTION BLUE* 安卓版。 |
 | `11` | `0` | 允许空的全局 `#property` 声明，以保留名为 `U+0000` 的 `int` 属性槽位（反编译亦对应输出空 `#property`）。 | *星逢のプリズムギア*。 |
-| `12` | `10` | 省略 `CD_SEL_BLOCK_START` 和 `CD_SEL_BLOCK_END`，保留选择命令的表达式限制。 | *FlixEngine*，*Little Busters! SS* 第 1–3 卷。 |
-| `13` | `10` | 只生成 `CD_SEL_BLOCK_START`，保留选择命令的表达式限制。 | *FlixEngine*，*Little Busters! SS* 第 4 卷。 |
+| `12` | `14` | 省略 `CD_SEL_BLOCK_START` 和 `CD_SEL_BLOCK_END`，保留选择命令的表达式限制。 | *FlixEngine*，*Little Busters! SS* 第 1–3 卷、*planetarian* iOS 1.0.0–1.0.1（日语）。 |
+| `13` | `14` | 只生成 `CD_SEL_BLOCK_START`，保留选择命令的表达式限制。 | *FlixEngine*，*Little Busters! SS* 第 4 卷、*planetarian* iOS 1.0.2（日英双语）。 |
+| `14` | `0` | 新增 64 个移动端表单和下文列出的 FlixEngine 共用接口。使用 `googleplay.check_item_in_hand` 及其 `_result`、`_status`、`_error_msg` 成员。同时生成 `CD_SEL_BLOCK_START` 和 `CD_SEL_BLOCK_END`。 | *FlixEngine*，*Little Busters! SS* 第 5 卷、*planetarian* iOS 1.0.3（日英双语）、*Angel Beats! -Operation Wars-* iOS 下载器、*Rewrite Ignis Memoria* 安卓版和 *Summer Pockets REFLECTION BLUE* iOS 版。 |
 
-> **自动选择档案**　对于内嵌源码的 `.pck`，运行 `siglus-ssu test Scene.pck` 时省略 `--const-profile`，工具会依次尝试 `0`–`13`，并报告首个载荷一致的档案。同一个包可能匹配多个档案。
+**如何选择 FlixEngine 档案**　根据脚本和字节码推测，档案的演进顺序为 `12 → 13 → 14 → 10`。档案编号由工具定义，官方引擎版本号仍未知。选择块标记可区分前三个阶段。起止标记齐全时，可查看源码中的 Google Play 命令名，或查找 `acknowledge_item` 调用。仅凭四个查询编号无法区分 `14` 与 `10`。没有选择或计费调用的脚本可能匹配多个档案。
+
+除上述计费差异外，四个档案共用已观察到的界面、触控、动画、映射表、JSON、网络、商店和资源接口。`mobile_*` 表单名和数值编号是工具内部的占位定义。共用接口表不能证明各接口首次出现的版本。移动端的定义优先于同名或同编号的桌面端定义。例如，`system` 编号 `0x11` 用于查询 Android 应用版本号，`get_calendar` 和 `get_unix_time` 改用移动端编号，`message_box` 返回 `int` 并接受 `title_str`、`ok_str`、`cancel_str` 和 `is_cancel` 命名参数。
+
+*Rewrite Ignis Memoria* 安卓版的启动器和主包均可使用 `--const-profile 14 test --decompile` 验证。两者的内嵌源码均引用了包中缺失的构建定义。
+
+> **自动选择档案**　对于内嵌源码的 `.pck`，运行 `siglus-ssu test Scene.pck` 时省略 `--const-profile`，工具会依次尝试 `0`–`14`，并报告首个载荷一致的档案。同一个包可能匹配多个档案。
 
 ---
 
@@ -463,6 +470,7 @@ siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 
 #### 支持的 LSP 能力
 
+- 初始化响应中的 `capabilities.experimental.siglusConstProfile` 给出 `--const-profile` 解析后的编号，使用服务器默认配置时为 `null`。
 - **位置编码协商**：`utf-8`、`utf-16`、`utf-32`。
 - **文档与工作区同步**：全量文档同步（`didOpen`/`didChange`/`didSave`/`didClose`，含未保存缓冲区与同目录 `.inc`），以及 `workspace/didChangeWatchedFiles`。客户端支持动态注册时，服务器会请求客户端监视 `.ss` 和 `.inc` 文件。外部变更不会覆盖编辑器中已打开的缓冲区。
 - **推送与拉取诊断**：`textDocument/publishDiagnostics` 与 `textDocument/diagnostic`；基于当前文档所在目录的 `.ss` 与 `.inc` 检查链接状态，在打开/保存/关闭未保存文件或编辑时自动刷新或复用缓存。
@@ -476,7 +484,8 @@ siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 
 - **位置映射原则**：标记索引在每个场景从 `0` 开始；映射区间精确指向产生该标记的文本、命令或宏展开调用点，多个标记可共享同一源码区间。
 - **`siglus/readFlags`**：传入 `textDocument.uri` 查询该文档已读状态；可选传入上次 `mappingId` 与 `saveRevision` 实现增量缓存（映射不变且存档变动时仅通过 `states` 返回 Base64 编码的状态字节数组，每条标记 1 字节；未变时省略区间与 `states`；传入 `verifySave: true` 强制重新校验磁盘存档）。`status` 取值包括 `notConfigured`、`unsupportedDocument`、`documentUnavailable`、`saveUnavailable`、`analysisError`、`missingScene`、`countMismatch`、`matched`。若按 ASCII 大小写折叠后有多条记录匹配场景名，服务器会对该场景返回 `saveUnavailable` 并拒绝修改其已读标记。
-- **`siglus/setReadFlag` / `siglus/setReadFlags`**：接受打开文档的 `{ uri, version }`、`mappingId`、目标状态布尔值 `read` 以及单个 `index` 或非空 `indices` 数组。服务端会验证映射、批量去重并在写回前校验原 `read.sav` 未变化，成功返回更新后的 `readCount` / `unreadCount`、`previousRevision` 与 `saveRevision`（版本或映射失效时返回 `sourceChanged`，写回失败返回 `writeFailed`）。
+- **`siglus/setReadFlag` 和 `siglus/setReadFlags`** 接受打开文档的 `{ uri, version }`、`mappingId`、目标状态布尔值 `read`，以及单个 `index` 或非空 `indices` 数组。服务器会验证源码映射、对索引去重，并在原子写回前再次校验 `read.sav`。成功时返回 `readCount`、`unreadCount`、`previousRevision` 和 `saveRevision`。源码版本或映射失效时返回 `sourceChanged`，写回失败时返回 `writeFailed`。
+- 当 `experimental.siglusReadFlags.checkSaveRevision` 为真时，两种写请求都可以传入 `siglus/readFlags` 返回的 `saveRevision` 字符串。如果源码映射和标记数量仍匹配，但重新读取的存档版本与传入值不同，服务器返回 `saveChanged`。省略 `saveRevision` 可跳过这次比较。无论是否传入该字段，如果替换文件前的最终校验发现存档自重新读取后又发生了变化，服务器返回 `writeFailed`。两种冲突均不会覆盖存档。
 
 #### 客户端配置示例
 
@@ -865,7 +874,7 @@ siglus-ssu --const-profile N test --decompile [--serial] [--report-json FILE] <i
 
 #### 规则与结果状态
 
-- **默认（内嵌源码往返）模式**：未声明 OS 段的 `.pck` 记为 `SKIP`；声明了 OS 段但不可读或为空时记为 `FAIL`。未显式指定 `--const-profile` 时按 `0`–`13` 顺序自动尝试并在需要时以 `--charset utf8 --allow-invalid` 重试；显式指定 `--const-profile` 后仅测试该档案且无自动回退，仅此时允许附加 `--allow-invalid`（对内嵌源码启用 UTF-8 替换解码）。显式 `--string-xor-multiplier` 作用于所有尝试。
+- **默认（内嵌源码往返）模式**：未声明 OS 段的 `.pck` 记为 `SKIP`；声明了 OS 段但不可读或为空时记为 `FAIL`。未显式指定 `--const-profile` 时按 `0`–`14` 顺序自动尝试并在需要时以 `--charset utf8 --allow-invalid` 重试；显式指定 `--const-profile` 后仅测试该档案且无自动回退，仅此时允许附加 `--allow-invalid`（对内嵌源码启用 UTF-8 替换解码）。显式 `--string-xor-multiplier` 作用于所有尝试。
 - **`--decompile`（反编译往返）模式**：要求**显式指定 `--const-profile N`**（不接受 `--allow-invalid`）；使用 `--charset utf8 --no-lzss` 从反编译源码重编并检查载荷相等，成功固定记为 `PAYLOAD_SAME`。
 - **`--serial`**：在重编译阶段禁用并行场景编译（改用串行编译）。
 - **`--report-json FILE`**（或 `--report-json=FILE`）：输出 `{"decompile": bool, "results": [...]}` JSON（含 `path`、`status`、`detail`、`elapsed`、`timings`、`profile`、`allow_invalid`、`compile_backend`；失败或跳过项后三者为 `null`）。报告不得覆盖输入 `.pck` 或密钥文件。
@@ -894,7 +903,7 @@ siglus-ssu --const-profile N test --decompile [--serial] [--report-json FILE] <i
 
 ## 7. SiglusSS 语言规范
 
-本节为 `siglus-ssu` 两侧编译后端与 LSP 共同遵循的**定义级 SiglusSS 语言规范**。运行时内置表单（form）、系统元素编码、内置命令签名、`#z` 标签上限、默认字符串 XOR 乘数、选择命令限制及档案级语法开关均由所选 `--const-profile`（`0`–`13`）提供；完整定义见 [const.py](src/siglus_ssu/const.py)，档案差异见 [第 4 节](#4-引擎常量配置档案--const-profile)。
+本节为 `siglus-ssu` 两侧编译后端与 LSP 共同遵循的**定义级 SiglusSS 语言规范**。运行时内置表单（form）、系统元素编码、内置命令签名、`#z` 标签上限、默认字符串 XOR 乘数、选择命令限制及档案级语法开关均由所选 `--const-profile`（`0`–`14`）提供；完整定义见 [const.py](src/siglus_ssu/const.py)，档案差异见 [第 4 节](#4-引擎常量配置档案--const-profile)。
 
 ### 7.1 源文件、编码与预处理流程
 
@@ -1056,7 +1065,7 @@ arg            ::= [identifier "="] expr
 | `7` | `>`、`>=`、`<`、`<=` |
 | `8` | `<<`、`>>`、`>>>` |
 | `9` | `+`、`-` |
-| `10` | `*`、`/`、`%` |
+| `10` | `14` | 将 `googleplay.check_item_in_hand` 及其 `_result`、`_status`、`_error_msg` 成员改为 `check_item_in_hand_v2` 系列，编号不变。新增 `acknowledge_item`、`acknowledge_item_status` 和 `acknowledge_item_error_msg`。保留选择块的起止标记。 | *FlixEngine*，*LOOPERS*、*Summer Pockets*、*LUNARiA* 和 *Summer Pockets REFLECTION BLUE* 安卓版。 |
 
 赋值运算符（`=` 及 11 种复合赋值）：
 

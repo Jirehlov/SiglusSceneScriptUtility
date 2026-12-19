@@ -2932,10 +2932,8 @@ def scene_script_id(text: str) -> int | None:
     return int(digits)
 
 
-def format_scene_name(file_path, ctx=None):
+def format_scene_name(file_path, ctx):
     name = os.path.basename(str(file_path or ""))
-    if not isinstance(ctx, dict):
-        return name
     ssid_map = ctx.get("scn_ssid_map", {})
     key = ascii_lower(name)
     if key not in ssid_map:
@@ -2945,7 +2943,7 @@ def format_scene_name(file_path, ctx=None):
     return f"{tag} {name}"
 
 
-def log_stage(stage, file_path, ctx=None):
+def log_stage(stage, file_path, ctx):
     name = format_scene_name(file_path, ctx) if file_path else ""
     print(f"{stage}: {name}")
 

@@ -731,28 +731,45 @@ def _build_project_context(
     )
 
 
+_UTF16_SURROGATE_OR_ASTRAL = re.compile(r"[\ud800-\udfff\U00010000-\U0010ffff]")
+
+
+def _columns_are_codepoints(text: str, position_encoding: str, end: int) -> bool:
+    return (
+        position_encoding == POSITION_ENCODING_UTF32
+        or text.isascii()
+        or (
+            position_encoding == POSITION_ENCODING_UTF16
+            and _UTF16_SURROGATE_OR_ASTRAL.search(text, 0, end) is None
+        )
+    )
+
+
 def _encoding_units(text: str, position_encoding: str) -> int:
     if position_encoding == POSITION_ENCODING_UTF8:
         return len(text.encode("utf-8"))
-    if position_encoding == POSITION_ENCODING_UTF16:
-        return len(text.encode("utf-16-le")) // 2
-    return len(text)
+    return len(text.encode("utf-16-le")) // 2
 
 
 def _char_to_lsp_character(
     line_text: str, character: int, position_encoding: str
 ) -> int:
     idx = max(0, min(len(line_text), int(character or 0)))
+    if _columns_are_codepoints(line_text, position_encoding, idx):
+        return idx
     return _encoding_units(line_text[:idx], position_encoding)
 
 
 def _line_lsp_positions(
     line_text: str, columns: Iterable[int], position_encoding: str
 ) -> dict[int, int]:
+    length = len(line_text)
+    if _columns_are_codepoints(line_text, position_encoding, length):
+        return {column: max(0, min(length, column)) for column in columns}
     positions = {}
     previous = units = 0
     for column in sorted(set(columns)):
-        point = max(0, min(len(line_text), column))
+        point = max(0, min(length, column))
         units += _encoding_units(line_text[previous:point], position_encoding)
         positions[column] = units
         previous = point
@@ -763,8 +780,9 @@ def _lsp_character_to_char(
     line_text: str, character: int, position_encoding: str
 ) -> int:
     target = max(0, int(character or 0))
-    if position_encoding == POSITION_ENCODING_UTF32:
-        return min(target, len(line_text))
+    end = min(target, len(line_text))
+    if _columns_are_codepoints(line_text, position_encoding, end):
+        return end
     current = 0
     for index, ch in enumerate(line_text):
         next_current = current + _encoding_units(ch, position_encoding)
@@ -868,7 +886,7 @@ def _line_range(
     text: str, line_no: int, position_encoding: str = POSITION_ENCODING_UTF16
 ) -> dict[str, Any]:
     lines = _split_lines_cached(text)
-    idx = max(0, min(len(lines) - 1, line_no - 1 if lines else 0))
+    idx = max(0, min(len(lines) - 1, line_no - 1))
     width = _char_to_lsp_character(lines[idx], len(lines[idx]), position_encoding)
     return {
         "start": {"line": idx, "character": 0},
@@ -1794,36 +1812,6 @@ def _definition_renamable(record: DefinitionRecord) -> bool:
     )
 
 
-def _append_definition_location(
-    locations: list[dict[str, Any]],
-    seen: set[tuple[str, int, int, int]],
-    record: DefinitionRecord,
-    fallback_path: str,
-    *,
-    text_for_path: Any,
-    uri_for_path: Any,
-    current_path: str = "",
-    current_text: str = "",
-    position_encoding: str = POSITION_ENCODING_UTF16,
-) -> None:
-    path = os.path.abspath(record.path or fallback_path)
-    marker = (path, int(record.line or 1), int(record.start_char), int(record.end_char))
-    if marker in seen:
-        return
-    seen.add(marker)
-    text = (
-        current_text
-        if current_path and _path_identity(path) == _path_identity(current_path)
-        else text_for_path(path)
-    )
-    locations.append(
-        {
-            "uri": uri_for_path(path),
-            "range": _definition_range(text, record, position_encoding),
-        }
-    )
-
-
 def _collect_occurrences(result: AnalysisResult) -> list[SymbolOccurrence]:
     from . import const as C
 
@@ -2166,14 +2154,11 @@ def _occurrences_at_column(
 
 def semantic_tokens_for_result(
     result: AnalysisResult,
-    unused_macro_symbol_ids: set[str] | None = None,
-    position_encoding: str = POSITION_ENCODING_UTF16,
+    unused_macro_symbol_ids: set[str],
+    position_encoding: str,
 ) -> list[int]:
     candidates: list[tuple[int, int, int, int, int, int, int]] = []
     order = 0
-    unused_macro_symbol_ids = (
-        unused_macro_symbol_ids if isinstance(unused_macro_symbol_ids, set) else set()
-    )
     identity = _path_identity(result.path)
 
     def modifiers_for(symbol_id: str, kind: str, declaration: bool) -> int:
@@ -2691,8 +2676,8 @@ def hover_for_position(
     result: AnalysisResult,
     line: int,
     character: int,
-    position_encoding: str = POSITION_ENCODING_UTF16,
-    get_link_entry: Callable[[], DirectoryLinkDiagnosticsEntry] | None = None,
+    position_encoding: str,
+    get_link_entry: Callable[[], DirectoryLinkDiagnosticsEntry],
 ) -> dict[str, Any] | None:
     token, rng, token_kind, occurrences = _token_range_kind_at_position(
         result, line, character, position_encoding
@@ -2757,34 +2742,33 @@ def _definition_records(
 def _cursor_definitions(
     result: AnalysisResult,
     occurrences: tuple[SymbolOccurrence, ...],
-    get_link_entry: Callable[[], DirectoryLinkDiagnosticsEntry] | None,
+    get_link_entry: Callable[[], DirectoryLinkDiagnosticsEntry],
     *,
     hover: bool = False,
 ) -> Iterable[DefinitionRecord]:
     for occurrence in occurrences:
         symbol = occurrence.symbol_id
-        if get_link_entry is not None:
-            if not hover and symbol.startswith("cmd:"):
-                commands = list(get_link_entry().command_records(symbol))
-                if commands:
-                    yield from commands
-                    continue
-            if symbol.startswith(
-                _SCENE_LOCAL_PREFIXES
-            ) and result.path.lower().endswith(".inc"):
-                for item in get_link_entry().occurrences_for(symbol):
-                    if item.definition:
-                        yield DefinitionRecord(
-                            item.name,
-                            item.path,
-                            item.line + 1,
-                            item.kind,
-                            symbol,
-                            scope="scene-local",
-                            start_char=item.start_char,
-                            end_char=item.end_char,
-                        )
+        if not hover and symbol.startswith("cmd:"):
+            commands = list(get_link_entry().command_records(symbol))
+            if commands:
+                yield from commands
                 continue
+        if symbol.startswith(_SCENE_LOCAL_PREFIXES) and result.path.lower().endswith(
+            ".inc"
+        ):
+            for item in get_link_entry().occurrences_for(symbol):
+                if item.definition:
+                    yield DefinitionRecord(
+                        item.name,
+                        item.path,
+                        item.line + 1,
+                        item.kind,
+                        symbol,
+                        scope="scene-local",
+                        start_char=item.start_char,
+                        end_char=item.end_char,
+                    )
+            continue
         yield from _definition_records(result, symbol)
         if hover:
             yield from _builtin_symbols().get(symbol, ())
@@ -2792,27 +2776,36 @@ def _cursor_definitions(
 
 def _definition_locations(
     records: Iterable[DefinitionRecord],
-    fallback_path: str,
+    current_path: str,
+    current_text: str,
     position_encoding: str,
     text_for_path: Callable[[str], str],
     uri_for_path: Callable[[str], str],
-    *,
-    current_path: str = "",
-    current_text: str = "",
 ) -> list[dict[str, Any]]:
     locations = []
     seen = set()
+    current_identity = _path_identity(current_path)
     for record in records:
-        _append_definition_location(
-            locations,
-            seen,
-            record,
-            fallback_path,
-            current_path=current_path,
-            current_text=current_text,
-            position_encoding=position_encoding,
-            text_for_path=text_for_path,
-            uri_for_path=uri_for_path,
+        path = os.path.abspath(record.path or current_path)
+        marker = (
+            path,
+            int(record.line or 1),
+            int(record.start_char),
+            int(record.end_char),
+        )
+        if marker in seen:
+            continue
+        seen.add(marker)
+        text = (
+            current_text
+            if _path_identity(path) == current_identity
+            else text_for_path(path)
+        )
+        locations.append(
+            {
+                "uri": uri_for_path(path),
+                "range": _definition_range(text, record, position_encoding),
+            }
         )
     return locations
 
@@ -2836,11 +2829,10 @@ def definition_locations_for_occurrences(
     return _definition_locations(
         _cursor_definitions(result, occurrences, get_link_entry),
         result.path,
+        result.text,
         position_encoding,
         definition_text,
         uri_for_path,
-        current_path=result.path,
-        current_text=result.text,
     )
 
 
@@ -3905,13 +3897,7 @@ class SSLanguageServer:
             if kind == "begin":
                 self.current_work_done_started = True
                 self.current_work_done_finished = False
-                percentage = value.get("percentage")
-                if isinstance(percentage, (int, float)) and not isinstance(
-                    percentage, bool
-                ):
-                    self.current_work_done_percentage = min(
-                        100, max(0, int(percentage))
-                    )
+                self.current_work_done_percentage = value["percentage"]
             elif kind == "end":
                 self.current_work_done_finished = True
         self.write_message(
@@ -3923,10 +3909,7 @@ class SSLanguageServer:
         )
 
     def begin_work_done_progress(
-        self,
-        title: str,
-        message: str = "",
-        percentage: int = 0,
+        self, title: str, message: str, percentage: int
     ) -> bool:
         self.raise_if_request_cancelled()
         token = self.current_work_done_token
@@ -3936,20 +3919,19 @@ class SSLanguageServer:
         if self.current_work_done_started:
             self.report_work_done_progress(message, percentage)
             return True
-        value: dict[str, Any] = {
-            "kind": "begin",
-            "title": title,
-            "cancellable": True,
-            "percentage": percentage,
-        }
-        if message:
-            value["message"] = message
-        self.send_progress(token, value)
+        self.send_progress(
+            token,
+            {
+                "kind": "begin",
+                "title": title,
+                "cancellable": True,
+                "percentage": percentage,
+                "message": message,
+            },
+        )
         return True
 
-    def report_work_done_progress(
-        self, message: str = "", percentage: int | None = None
-    ) -> None:
+    def report_work_done_progress(self, message: str, percentage: int) -> None:
         self.raise_if_request_cancelled()
         token = self.current_work_done_token
         if (
@@ -3958,16 +3940,11 @@ class SSLanguageServer:
             or self.current_work_done_finished
         ):
             return
-        value: dict[str, Any] = {"kind": "report"}
-        if message:
-            value["message"] = message
-        if percentage is not None:
-            percentage = min(
-                100, max(self.current_work_done_percentage, int(percentage))
-            )
-            self.current_work_done_percentage = percentage
-            value["percentage"] = percentage
-        self.send_progress(token, value)
+        percentage = min(100, max(self.current_work_done_percentage, percentage))
+        self.current_work_done_percentage = percentage
+        self.send_progress(
+            token, {"kind": "report", "message": message, "percentage": percentage}
+        )
 
     def begin_scan_progress(self, total: int) -> ScanProgressState | None:
         token = self.current_work_done_token
@@ -5485,11 +5462,13 @@ class SSLanguageServer:
                 "semanticTokensProvider": semantic_tokens_provider,
                 "documentSymbolProvider": document_symbol_provider,
                 "experimental": {
+                    "siglusConstProfile": self.const_profile,
                     "siglusReadFlags": {
                         "version": 1,
                         "setReadFlag": True,
                         "setReadFlags": True,
-                    }
+                        "checkSaveRevision": True,
+                    },
                 },
             },
             "serverInfo": {
@@ -5958,6 +5937,7 @@ class SSLanguageServer:
         indices = params.get("indices") if batch else [params.get("index")]
         read = params.get("read")
         mapping = params.get("mappingId")
+        revision = params.get("saveRevision")
         if (
             not isinstance(indices, list)
             or not indices
@@ -5965,12 +5945,13 @@ class SSLanguageServer:
             or type(read) is not bool
             or type(version) is not int
             or not isinstance(mapping, str)
+            or ("saveRevision" in params and not isinstance(revision, str))
         ):
             index_field = "a nonempty indices array" if batch else "an index"
             self.respond_error(
                 msg_id,
                 JSONRPC_INVALID_PARAMS,
-                f"Expected a document version, mappingId, {index_field} and read state.",
+                f"Expected a document version, mappingId, {index_field}, read state and optional string saveRevision.",
             )
             return
         doc = self.document_for_uri(uri)
@@ -5981,6 +5962,8 @@ class SSLanguageServer:
         if report["status"] == "matched":
             if mapping != report["mappingId"] or max(indices) >= report["flagCount"]:
                 report["status"] = "sourceChanged"
+            elif revision is not None and revision != report["saveRevision"]:
+                report["status"] = "saveChanged"
             else:
                 snapshot = self.read_sav_cache
                 assert snapshot is not None
@@ -6034,11 +6017,10 @@ class SSLanguageServer:
                 defs = _definition_locations(
                     records,
                     doc.path,
+                    doc.text,
                     self.position_encoding,
                     text_for_path,
                     self.uri_for_path,
-                    current_path=doc.path,
-                    current_text=doc.text,
                 )
                 self.report_work_done_progress("Definition ready.", 95)
                 self.respond(msg_id, result=defs)

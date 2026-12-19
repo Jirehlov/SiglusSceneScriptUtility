@@ -122,7 +122,7 @@ Place global options before `--`, on either side of the mode flag. Both `--const
 | `-V`, `--version`, `version` | Print `siglus-ssu <version>` and exit (`siglus-ssu version` and `-V`/`--version` anywhere before `--` are accepted). |
 | `--legacy` | Use the Python compiler for `-c` and for recompilation during `test`. Rust helpers for LZSS, XOR and disassembly remain available. |
 | `--legacy-full` | Disable all Rust native acceleration (implicitly enables `--legacy`) and run pure Python end-to-end. |
-| `--const-profile N` | Select the engine constant profile (`0`–`13`, default `0`). See [Section 4](#4-engine-constant-profiles---const-profile). Incompatible with `-c --tmp`; disables automatic profile fallback in `test`; mandatory for `test --decompile`. |
+| `--const-profile N` | Select the engine constant profile (`0`–`14`, default `0`). See [Section 4](#4-engine-constant-profiles---const-profile). Incompatible with `-c --tmp`; disables automatic profile fallback in `test`; mandatory for `test --decompile`. |
 | `--string-xor-multiplier N` | Override the per-index scene string table XOR multiplier (`0`..`0xFFFF`, decimal or `0x` hex). Defaults to `0` for profiles `3`, `5`, `8` and `0x7087` for all others; see [details below](#--string-xor-multiplier-details). |
 | `--` | After a mode (and any required sub-action), treat all subsequent arguments as positional (e.g., `siglus-ssu test -- --sample.pck`). All options must precede `--`; if an **option argument** starts with `-`, use an absolute path or prefix `./`. |
 
@@ -217,9 +217,9 @@ Different SiglusEngine builds vary in built-in forms, element codes, command sig
 
 > **Baseline Profile `2` (Official Engine `1.1.137.0`)**: Scene-string XOR multiplier `0x7087`; call-local `property` allowed only inside `command`; `&&` binds tighter than `||`; z-labels `#z0`–`#z999`; inserts message block before `global.ruby`; assigns read flag for `global.koe`; emits selection blocks and enforces selection-command expression restrictions for `global.sel`, `global.sel_cancel`, `global.selmsg`, `global.selmsg_cancel`, and `global.sel_image`; uses `keylist.clear`, `keylist.next`, `keylist.wait`, `keylist.wait_force`.
 
-The table below lists **exact deltas** relative to each profile's reference profile (complete definitions live in [const.py](src/siglus_ssu/const.py)):
+The table summarizes changes from each reference profile. See [const.py](src/siglus_ssu/const.py) for the full definitions.
 
-| Profile `N` | Reference | Exact Differences from Reference | Engine / Game Examples |
+| Profile `N` | Reference | Differences from Reference | Engine / Game Examples |
 | :---: | :---: | :--- | :--- |
 | `0` | `1` | Adds `syscom.msg_back_get_chr_no`, `syscom.msg_back_get_koe_no`, `syscom.msg_back_get_message`, `syscom.msg_back_get_name`. | Modern SiglusEngine; **default profile**. |
 | `1` | `2` | Adds forms `joypad=1530`, `joystick=1540`, `joytrigger=1550`, `keyboard=1560` along with keyboard/gamepad input, button-query, and gamepad-mode interfaces; renames `keylist.clear`, `keylist.next`, `keylist.wait`, `keylist.wait_force` to `__clear`, `__next`, `__wait`, `__wait_force` on the same type. | Official engine `1.1.140.4`. |
@@ -231,12 +231,19 @@ The table below lists **exact deltas** relative to each profile's reference prof
 | `7` | `4` | Changes `counter.wait_key` to `void`; allows call-local `property` outside `command`; places `&&` and `\|\|` at equal precedence (left-to-right); caps z-labels at `#z0`–`#z99` (limit 100). | *Rurumi* / *Yamiiro*. |
 | `8` | `5` | Uses type codes `frameaction=1212` and `intlistref=11`; allows call-local `property` outside `command`; caps z-labels at `#z0`–`#z99`; preserves integer variable references for `global.wipe(key_skip=...)` and `global.mask_wipe(key_skip=...)` (other integer expressions still pass by value). | *Rewrite* Trial. |
 | `9` | `2` | Assigns element code `47` to `global.world` property of form `worldlist`, replacing `global.msgbtn`. | *Rewrite Harvest festa!*. |
-| `10` | `0` | Adds 24 mobile forms plus UI, touch, network, store, and extended resource APIs (such as `global.sheet`, `global.touch`, `global.connect`, `global.appstore`, `global.googleplay`, `global.extend`; several internal objects use `mobile_*` placeholder names); changes `global.message_box` from `void` to `int` and adds named argument `title_str`. | *FlixEngine* (mobile SiglusEngine), *Little Busters! SS* Vol. 5. |
+| `10` | `14` | Uses `googleplay.check_item_in_hand_v2` and its `_result`, `_status`, and `_error_msg` members at the same codes as the earlier names. Adds `acknowledge_item`, `acknowledge_item_status`, and `acknowledge_item_error_msg`. Keeps both selection markers. | *FlixEngine*, *LOOPERS*, *Summer Pockets*, *LUNARiA*, and *Summer Pockets REFLECTION BLUE* for Android. |
 | `11` | `0` | Allows an empty global `#property` declaration to reserve an `int` property slot named `U+0000` (decompiler also emits an empty `#property`). | *星逢のプリズムギア*. |
-| `12` | `10` | Omits both `CD_SEL_BLOCK_START` and `CD_SEL_BLOCK_END`. Selection-command expression restrictions still apply. | *FlixEngine*, *Little Busters! SS* Vol. 1–3. |
-| `13` | `10` | Emits `CD_SEL_BLOCK_START` only. Selection-command expression restrictions still apply. | *FlixEngine*, *Little Busters! SS* Vol. 4. |
+| `12` | `14` | Omits both `CD_SEL_BLOCK_START` and `CD_SEL_BLOCK_END`. Selection-command expression restrictions still apply. | *FlixEngine*, *Little Busters! SS* Vol. 1–3, *planetarian* for iOS 1.0.0–1.0.1 (Japanese). |
+| `13` | `14` | Emits `CD_SEL_BLOCK_START` only. Selection-command expression restrictions still apply. | *FlixEngine*, *Little Busters! SS* Vol. 4, *planetarian* for iOS 1.0.2 (Japanese and English). |
+| `14` | `0` | Adds 64 mobile forms and the shared FlixEngine interfaces described below. Uses `googleplay.check_item_in_hand` and its `_result`, `_status`, and `_error_msg` members. Emits both `CD_SEL_BLOCK_START` and `CD_SEL_BLOCK_END`. | *FlixEngine*, *Little Busters! SS* Vol. 5, *planetarian* for iOS 1.0.3 (Japanese and English), the *Angel Beats! -Operation Wars-* iOS downloader, *Rewrite Ignis Memoria* for Android, and *Summer Pockets REFLECTION BLUE* for iOS. |
 
-> **Automatic profile selection** — For a `.pck` with embedded sources, run `siglus-ssu test Scene.pck` without `--const-profile`. It tries profiles `0`–`13` in order and reports the first one that reproduces the payload. Several profiles can match the same archive.
+**Choosing a FlixEngine profile.** The sequence `12 → 13 → 14 → 10` is inferred from scripts and bytecode. The utility assigns these profile numbers. Official engine version numbers are unknown. Selection markers distinguish the first three stages. With both markers, check the Google Play command names in the source or look for an `acknowledge_item` call. The four query codes alone cannot distinguish `14` from `10`. Scripts without selection or billing calls can match several profiles.
+
+All four profiles share the observed UI, touch, animation, map, JSON, network, store, and resource interfaces outside those billing differences. The `mobile_*` form names and numeric IDs are internal placeholders. Shared definitions do not establish when an interface first shipped. Mobile definitions take precedence over desktop names and codes. For example, `system` code `0x11` queries the Android app version code, `get_calendar` and `get_unix_time` move to mobile codes, and `message_box` returns `int` and accepts `title_str`, `ok_str`, `cancel_str`, and `is_cancel`.
+
+For the *Rewrite Ignis Memoria* Android launcher and main archive, use `--const-profile 14 test --decompile`. Their embedded sources refer to missing build definitions.
+
+> **Automatic profile selection** — For a `.pck` with embedded sources, run `siglus-ssu test Scene.pck` without `--const-profile`. It tries profiles `0`–`14` in order and reports the first one that reproduces the payload. Several profiles can match the same archive.
 
 ---
 
@@ -463,6 +470,7 @@ siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 
 #### Supported LSP Capabilities
 
+- The initialization response reports the resolved `--const-profile` number in `capabilities.experimental.siglusConstProfile`, or `null` when the server uses its default.
 - **Position encoding negotiation**: `utf-8`, `utf-16`, `utf-32`.
 - **Document and workspace sync**: Full text sync (`didOpen`/`didChange`/`didSave`/`didClose`, including unsaved buffers and sibling `.inc` files) and `workspace/didChangeWatchedFiles`. When the client supports dynamic registration, the server asks it to watch `.ss` and `.inc` files. External changes leave open editor buffers intact.
 - **Push and pull diagnostics**: `textDocument/publishDiagnostics` and `textDocument/diagnostic`, checking linking across sibling `.ss` and `.inc` files and refreshing or reusing cached workspace diagnostics on open/save/close and unsaved edits.
@@ -476,7 +484,8 @@ siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 
 - **Range mapping**: Flag indices start at `0` per scene; ranges point precisely to the text, call, or macro call site generating each flag, and multiple flags may share one source range.
 - **`siglus/readFlags`**: Takes `textDocument.uri`; optionally accepts `mappingId` and `saveRevision` for incremental updates (returns only a Base64-encoded `states` byte array—1 byte per flag—when mapping is unchanged and save changed, omits ranges and `states` when neither changed, or forces disk re-read with `verifySave: true`). `status` values: `notConfigured`, `unsupportedDocument`, `documentUnavailable`, `saveUnavailable`, `analysisError`, `missingScene`, `countMismatch`, `matched`. If multiple entries match the scene name after ASCII case folding, the server returns `saveUnavailable` for that scene and refuses to change its flags.
-- **`siglus/setReadFlag` / `siglus/setReadFlags`**: Accepts an open `{ uri, version }`, `mappingId`, boolean `read`, and `index` or non-empty `indices` array. Verifies mapping, deduplicates batch indices, re-checks `read.sav` before atomic write, and returns updated `readCount` / `unreadCount`, `previousRevision`, and `saveRevision` (`sourceChanged` if stale or mismatching; `writeFailed` on write error).
+- **`siglus/setReadFlag` and `siglus/setReadFlags`** accept an open document’s `{ uri, version }`, `mappingId`, boolean `read`, and `index` or a nonempty `indices` array. The server checks the source mapping, deduplicates indices and checks `read.sav` again before the atomic write. It returns `readCount`, `unreadCount`, `previousRevision` and `saveRevision` on success, `sourceChanged` for stale source or mapping, and `writeFailed` on write errors.
+- When `experimental.siglusReadFlags.checkSaveRevision` is true, either write request can include the `saveRevision` string from `siglus/readFlags`. If the source mapping and flag count still match but the reloaded save has a different revision, the server returns `saveChanged`. Omitting `saveRevision` skips this comparison. In either case, if the final check before replacement detects a change since the reload, the server returns `writeFailed`. Neither conflict overwrites the save.
 
 #### Client Configuration Example
 
@@ -865,7 +874,7 @@ siglus-ssu --const-profile N test --decompile [--serial] [--report-json FILE] <i
 
 #### Rules and Result Statuses
 
-- **Default (embedded-source round-trip)**: `.pck` archives without a declared OS section report `SKIP`; declared-but-unreadable/empty OS sections report `FAIL`. Without an explicit `--const-profile`, tries `0`–`13` sequentially and retries failed attempts with `--charset utf8 --allow-invalid`; an explicit `--const-profile` tests only that profile with no fallback and is required to enable `--allow-invalid` (UTF-8 replacement decoding on embedded sources). Explicit `--string-xor-multiplier` applies to all attempts.
+- **Default (embedded-source round-trip)**: `.pck` archives without a declared OS section report `SKIP`; declared-but-unreadable/empty OS sections report `FAIL`. Without an explicit `--const-profile`, tries `0`–`14` sequentially and retries failed attempts with `--charset utf8 --allow-invalid`; an explicit `--const-profile` tests only that profile with no fallback and is required to enable `--allow-invalid` (UTF-8 replacement decoding on embedded sources). Explicit `--string-xor-multiplier` applies to all attempts.
 - **`--decompile` round-trip**: Requires an **explicit `--const-profile N`** (disallows `--allow-invalid`); rebuilds decompiled sources with `--charset utf8 --no-lzss` and checks payload equivalence (`PAYLOAD_SAME` on success).
 - **`--serial`**: Disable parallel scene compilation during rebuild (compile scenes sequentially).
 - **`--report-json FILE`** (or `--report-json=FILE`): Writes `{"decompile": bool, "results": [...]}` JSON (`path`, `status`, `detail`, `elapsed`, `timings`, `profile`, `allow_invalid`, `compile_backend`; last three are `null` on failure/skip). Must not overwrite any input `.pck` or key file.
@@ -894,7 +903,7 @@ While faithfully matching official SiglusEngine behavior, `siglus-ssu` has the f
 
 ## 7. SiglusSS Language Specification
 
-This section defines the **definition-level SiglusSS specification** implemented identically by both `siglus-ssu` compiler backends and the LSP. Built-in forms, element codes, command signatures, `#z` limits, default string XOR multipliers, selection restrictions, and profile syntax flags come from the selected `--const-profile` (`0`–`13`); see [const.py](src/siglus_ssu/const.py) and [Section 4](#4-engine-constant-profiles---const-profile).
+This section defines the **definition-level SiglusSS specification** implemented identically by both `siglus-ssu` compiler backends and the LSP. Built-in forms, element codes, command signatures, `#z` limits, default string XOR multipliers, selection restrictions, and profile syntax flags come from the selected `--const-profile` (`0`–`14`); see [const.py](src/siglus_ssu/const.py) and [Section 4](#4-engine-constant-profiles---const-profile).
 
 ### 7.1 Source Files, Encoding, and Preprocessing
 
@@ -1056,7 +1065,7 @@ All binary operators are **left-associative** with precedence increasing downwar
 | `7` | `>`, `>=`, `<`, `<=` |
 | `8` | `<<`, `>>`, `>>>` |
 | `9` | `+`, `-` |
-| `10` | `*`, `/`, `%` |
+| `10` | `14` | Uses `googleplay.check_item_in_hand_v2` and its `_result`, `_status`, and `_error_msg` members at the same codes as the earlier names. Adds `acknowledge_item`, `acknowledge_item_status`, and `acknowledge_item_error_msg`. Keeps both selection markers. | *FlixEngine*, *LOOPERS*, *Summer Pockets*, *LUNARiA*, and *Summer Pockets REFLECTION BLUE* for Android. |
 
 Assignment operators (`=` and 11 compound assignments):
 
