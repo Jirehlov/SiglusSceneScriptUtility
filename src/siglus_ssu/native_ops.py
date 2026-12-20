@@ -63,7 +63,7 @@ def _native_compile_constants_config():
             for index, arg in enumerate(arg_list["arg_list"]):
                 args_snapshot.append(
                     {
-                        "id": int(arg.get("id", index) or index),
+                        "id": int(arg.get("id", index)),
                         "name": str(arg.get("name", "") or ""),
                         "form": str(arg.get("form", C.FM_INT) or C.FM_INT),
                         "def_int": int(arg.get("def_int", 0) or 0),
@@ -155,6 +155,7 @@ def _native_compile_constants_config():
         "selection_block": C.SELECTION_BLOCK,
         "allow_property_out_of_command": C.ALLOW_PROPERTY_OUT_OF_COMMAND,
         "allow_empty_global_property": C.ALLOW_EMPTY_GLOBAL_PROPERTY,
+        "early_bytecode": C.EARLY_BYTECODE,
         "scene_string_xor_multiplier": _runtime._SCENE_STRING_XOR_MULTIPLIER,
     }
 
@@ -166,6 +167,7 @@ def _disam_native_config_cached(profile, _scene_string_xor_multiplier):
     names = (
         *C.SCN_OP_NAMES,
         "ALLOW_EMPTY_GLOBAL_PROPERTY",
+        "EARLY_BYTECODE",
         "ELM_ARRAY",
         "ELM_GLOBAL_MSG_BLOCK",
         "ELM_OWNER_CALL_PROP",

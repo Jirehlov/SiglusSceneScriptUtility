@@ -1117,7 +1117,8 @@ class BS:
         s.out_scn["scn"].push_u8(C.CD_ASSIGN)
         s.out_scn["scn"].push_i32(_fc((assign.get("left") or {}).get("node_form")))
         s.out_scn["scn"].push_i32(form_r2)
-        s.out_scn["scn"].push_i32(int(assign.get("al_id", 0) or 0))
+        if not C.EARLY_BYTECODE:
+            s.out_scn["scn"].push_i32(int(assign.get("al_id", 0) or 0))
         return True
 
     def bs_command(s, command):
@@ -1323,12 +1324,11 @@ class BS:
                         s.out_scn["scn"].push_i32(len(fl))
                         for f0 in reversed(fl):
                             s.out_scn["scn"].push_i32(_fc(dereference(f0)))
-                s.out_scn["scn"].push_i32(
-                    int((arg_list or {}).get("named_arg_cnt", 0) or 0)
-                )
-                for a in reversed(arg_list.get("arg") or []):
-                    if int((a or {}).get("node_type", 0) or 0) == C.NT_ARG_WITH_NAME:
-                        s.out_scn["scn"].push_i32(int((a or {}).get("name_id", 0) or 0))
+                if not C.EARLY_BYTECODE:
+                    named = int(arg_list.get("named_arg_cnt", 0) or 0)
+                    s.out_scn["scn"].push_i32(named)
+                    for index in range(1, named + 1):
+                        s.out_scn["scn"].push_i32(arg_list["arg"][-index]["name_id"])
                 s.out_scn["scn"].push_i32(_fc(element.get("node_form")))
             return True
         if nt == C.NT_ELM_ARRAY:
@@ -1345,19 +1345,27 @@ class BS:
         if not isinstance(elm_list, dict):
             return False
         s.out_scn["scn"].push_u8(C.CD_ELM_POINT)
-        if elm_list.get("parent_form_code") == C.FM_CALL:
+        elements = elm_list.get("element") or []
+        if elm_list.get("parent_form_code") == C.FM_CALL and not (
+            C.EARLY_BYTECODE
+            and elements
+            and elements[0]["element_code"] >> 24 == C.ELM_OWNER_CALL_PROP
+        ):
             cur = C.ELM_GLOBAL_CUR_CALL
             if not isinstance(cur, int):
                 return False
             s.out_scn["scn"].push_u8(C.CD_PUSH)
             s.out_scn["scn"].push_i32(_fc(C.FM_INT))
             s.out_scn["scn"].push_i32(int(cur))
-        for el in elm_list.get("element") or []:
+        for el in elements:
             if not (yield (s.bs_element, el)):
                 return False
             if (
-                (_to_int((el or {}).get("element_code", 0)) >> 24) & 0xFF
-            ) == C.ELM_OWNER_CALL_PROP and not is_value((el or {}).get("node_form")):
+                not C.EARLY_BYTECODE
+                and (_to_int(el.get("element_code", 0)) >> 24) & 0xFF
+                == C.ELM_OWNER_CALL_PROP
+                and not is_value(el.get("node_form"))
+            ):
                 s.out_scn["scn"].push_u8(C.CD_PROPERTY)
         return True
 
@@ -1433,6 +1441,8 @@ class BS:
         )
 
     def bs_push_msg_block(s):
+        if C.EARLY_BYTECODE:
+            return
         s.out_scn["scn"].push_u8(C.CD_ELM_POINT)
         s.out_scn["scn"].push_u8(C.CD_PUSH)
         s.out_scn["scn"].push_i32(_fc(C.FM_INT))

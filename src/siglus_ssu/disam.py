@@ -445,12 +445,14 @@ def disassemble_scn_bytes(
             )
             continue
         if op == cd_assign:
-            if i + 12 > scn_len:
+            size = 8 if C.EARLY_BYTECODE else 12
+            if i + size > scn_len:
                 if render_text:
                     out.append(f"{ofs:08X}: {opname} <truncated>")
                 break
-            a, b, c = struct.unpack_from("<iii", scn, i)
-            i += 12
+            a, b = unpack_i32_pair(scn, i)
+            c = 0 if C.EARLY_BYTECODE else read_i32(i + 8)
+            i += size
             if (
                 koe_trace
                 and (target := expr_state.assignment_target(b, roots)) is not None
@@ -555,12 +557,12 @@ def disassemble_scn_bytes(
                 if render_text:
                     out.append(f"{ofs:08X}: {opname} <truncated>")
                 break
-            named_cnt = read_i32(p_next)
+            named_cnt = 0 if C.EARLY_BYTECODE else read_i32(p_next)
             if named_cnt is None or named_cnt < 0:
                 if render_text:
                     out.append(f"{ofs:08X}: {opname} <truncated>")
                 break
-            i = p_next + 4
+            i = p_next if C.EARLY_BYTECODE else p_next + 4
             named_ids = []
             for _k in range(max(0, named_cnt)):
                 ni = read_i32(i)

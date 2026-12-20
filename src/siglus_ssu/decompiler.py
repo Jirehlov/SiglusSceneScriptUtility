@@ -1683,14 +1683,14 @@ class _Decompiler:
         for ev in self.events:
             raw_labels = ev["labels"]
             line_no = ev["line"]
-            if not raw_labels or line_no is None or line_no <= 0:
+            if not raw_labels or line_no is None or line_no <= 0 or not ev["ofs"]:
                 continue
-            z_ids = {int(lab[1:]) for lab in raw_labels if lab.startswith("Z")}
-            for lab in raw_labels:
-                if lab.startswith("L"):
-                    lid = int(lab[1:])
-                    if lid in z_ids:
-                        inherited.add((line_no, _label_token(lid)))
+            if any(lab.startswith("Z") for lab in raw_labels):
+                inherited.update(
+                    (line_no, _label_token(int(lab[1:])))
+                    for lab in raw_labels
+                    if lab.startswith("L")
+                )
         refs = _line_label_refs(lines)
         out = []
         idx = 0

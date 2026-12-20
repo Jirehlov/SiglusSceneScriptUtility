@@ -225,7 +225,7 @@ _STANDALONE_VOICES = frozenset(
         for owner in (C.FM_GLOBAL, C.FM_MWND)
         for name in ("exkoe", "exkoe_play_wait", "exkoe_play_wait_key")
     }
-    | {"se.play_by_koe_no"}
+    | {f"{C.FM_GLOBAL}.{C.EXKOE_VOID_NAME}", "se.play_by_koe_no"}
 )
 _HISTORY_TEXT = "msgbk.add_msg"
 _NAME_ALIAS = "global.namae"
@@ -1645,7 +1645,9 @@ class _Operands:
             offset + row["code"]: row["form"] for row in bundle["meta"]["scn_prop_defs"]
         }
         self.flag_banks, operations, list_forms = _operand_tables(C.CONST_PROFILE)
-        self.call_banks = {self.int_form: C.ELM_CALL_L, self.str_form: C.ELM_CALL_K}
+        self.call_banks = {self.str_form: C.ELM_CALL_K}
+        if not C.EARLY_BYTECODE:
+            self.call_banks[self.int_form] = C.ELM_CALL_L
         self.cur_call = C.ELM_GLOBAL_CUR_CALL
         history = dialogue or any(row[1] == _HISTORY_TEXT for row in commands)
         self.string_operations = operations
@@ -1736,15 +1738,16 @@ class _Operands:
                 and self.ops[i - 4] == C.CD_ELM_POINT
             ):
                 return _CallArgument(form, slot), i - 5
-        if (
-            i - 2 >= floor
-            and slot is not None
-            and self.pushed_int(i - 1) == self.cur_call
-            and self.ops[i - 2] == C.CD_ELM_POINT
-        ):
-            owner, number = split_element_code(slot)
-            if owner == C.ELM_OWNER_CALL_PROP:
-                return _Parameter(form, number), i - 3
+        if slot is not None and i - 1 >= floor:
+            start = i - 1
+            if i - 2 >= floor and self.pushed_int(start) == self.cur_call:
+                start -= 1
+            elif not C.EARLY_BYTECODE:
+                start = None
+            if start is not None and self.ops[start] == C.CD_ELM_POINT:
+                owner, number = split_element_code(slot)
+                if owner == C.ELM_OWNER_CALL_PROP:
+                    return _Parameter(form, number), start - 1
         banks = self.flag_banks if form == self.int_form else self.string_banks
         if i - 3 >= floor and (banks or self.dialogue and form in self.list_forms):
             if slot is None:
@@ -1834,8 +1837,15 @@ class _Operands:
                     and len(values) <= 64
                     and split_element_code(code)[0] == C.ELM_OWNER_USER_CMD
                     and I32_STRUCT.unpack_from(self.data, pc + 5)[0] == len(values)
-                    and I32_PAIR_STRUCT.unpack_from(self.data, pc + 9 + 4 * len(values))
-                    == (0, form)
+                    and (
+                        I32_STRUCT.unpack_from(self.data, pc + 9 + 4 * len(values))[0]
+                        == form
+                        if C.EARLY_BYTECODE
+                        else I32_PAIR_STRUCT.unpack_from(
+                            self.data, pc + 9 + 4 * len(values)
+                        )
+                        == (0, form)
+                    )
                 ):
                     _, start = self.arguments(i, floor, values, depth + 1)
                     if (
@@ -2338,6 +2348,8 @@ class _ScriptScene:
                     if dialogue and ref is None and path is not None:
                         ref = reader.traced_assignment(path, forms[1])
                     effect = _Effect("assign", (ref, value))
+                    if C.EARLY_BYTECODE and isinstance(ref, _Parameter):
+                        self.local_writes[len(self.events)] = ref.slot
                     if path is not None:
                         if dialogue and path[0] == C.ELM_GLOBAL_EXCALL:
                             self.external_writes.add(len(self.events))

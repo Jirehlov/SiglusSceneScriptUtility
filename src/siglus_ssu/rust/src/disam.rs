@@ -2213,6 +2213,7 @@ struct NativeTables {
     form_names: HashMap<i64, SourceText>,
     coded_forms: HashMap<i64, (SourceText, String)>,
     allow_empty_global_property: bool,
+    early_bytecode: bool,
     int_name: SourceText,
     int_list_name: SourceText,
     string_list_name: SourceText,
@@ -2339,6 +2340,7 @@ impl NativeTables {
             })
             .collect::<Result<HashMap<_, _>, Failure>>()?;
         Ok(Self {
+            early_bytecode: matches!(record_get(constants, "EARLY_BYTECODE")?, V::Bool(true)),
             allow_empty_global_property: matches!(
                 record_get(constants, "ALLOW_EMPTY_GLOBAL_PROPERTY")?,
                 V::Bool(true)
@@ -2659,7 +2661,10 @@ impl ElementResolver {
             let unsigned = code as u32;
             let owner = i64::from((unsigned >> 24) & 0xff);
             let index = i64::from(unsigned & 0xffff);
-            if parent == self.tables.call && owner == self.tables.call_owner {
+            if owner == self.tables.call_owner
+                && (parent == self.tables.call
+                    || self.tables.early_bytecode && parent == self.tables.global)
+            {
                 self.scope.borrow().slots.get(index as usize).cloned()
             } else if parent == self.tables.global && owner == self.tables.property_owner {
                 self.properties
@@ -4251,7 +4256,9 @@ impl<'a> Bytecode<'a> {
             Opcode::Assign => {
                 event.form = Some(self.integer()?);
                 event.value = Some(self.integer()?);
-                event.operands_mut().arg_id = self.integer()?;
+                if !tables.early_bytecode {
+                    event.operands_mut().arg_id = self.integer()?;
+                }
             }
             Opcode::Operate1 => {
                 event.form = Some(self.integer()?);
@@ -4263,12 +4270,12 @@ impl<'a> Bytecode<'a> {
                 event.operator = self.byte()?;
             }
             Opcode::Text => event.operands_mut().read_flag = Some(self.integer()?),
-            Opcode::Command => event.operands = Some(self.command(tables.list)?),
+            Opcode::Command => event.operands = Some(self.command(tables)?),
             _ => (),
         }
         Some(event)
     }
-    fn command_key(&self) -> Option<&'a [u8]> {
+    fn command_key(&self, early_bytecode: bool) -> Option<&'a [u8]> {
         self.command_cache.as_ref()?;
         let bytes = &self.bytes[self.position..];
         let count_at = |offset: usize| {
@@ -4276,12 +4283,15 @@ impl<'a> Bytecode<'a> {
             (count <= 16).then_some(count as usize)
         };
         let args = count_at(4)?;
+        if early_bytecode {
+            return bytes.get(..12 + args * 4);
+        }
         let named = count_at(8 + args * 4)?;
         bytes.get(..16 + (args + named) * 4)
     }
-    fn command(&mut self, list: i64) -> Option<Arc<Operands>> {
+    fn command(&mut self, tables: &NativeTables) -> Option<Arc<Operands>> {
         let start = self.position;
-        let key = self.command_key();
+        let key = self.command_key(tables.early_bytecode);
         if let Some(key) = key
             && let Some(operands) = self.command_cache.as_ref()?.get(key)
         {
@@ -4289,8 +4299,12 @@ impl<'a> Bytecode<'a> {
             return Some(operands.clone());
         }
         let arg_id = self.integer()?;
-        let args = self.arguments(list)?;
-        let count = self.argument_count()?;
+        let args = self.arguments(tables.list)?;
+        let count = if tables.early_bytecode {
+            0
+        } else {
+            self.argument_count()?
+        };
         let mut named = Vec::with_capacity(count);
         for _ in 0..count {
             named.push(self.integer()?);
@@ -7245,10 +7259,13 @@ fn native_late_line_pass(
                 let Some(line) = event.line.filter(|line| *line > 0) else {
                     continue;
                 };
-                for label in labels.iter().filter(|label| {
-                    !label.z && scene.z_labels.get(label.id as usize) == Some(&event.offset)
-                }) {
-                    inherited.insert((line, label.id));
+                if event.offset != 0 && labels.iter().any(|label| label.z) {
+                    inherited.extend(
+                        labels
+                            .iter()
+                            .filter(|label| !label.z)
+                            .map(|label| (line, label.id)),
+                    );
                 }
             }
             if inherited.is_empty() {

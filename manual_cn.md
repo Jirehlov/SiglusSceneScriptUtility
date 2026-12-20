@@ -122,8 +122,8 @@ siglus-ssu [-h] [-V|--version] [--legacy] [--legacy-full] [--const-profile N] [-
 | `-V`, `--version`, `version` | 输出 `siglus-ssu <版本号>` 并退出（`siglus-ssu version` 以及 `--` 之前任意位置的 `-V`/`--version` 均生效）。 |
 | `--legacy` | `-c` 编译和 `test` 重编译均使用 Python 编译器。LZSS、XOR 和反汇编等 Rust 辅助功能仍可用。 |
 | `--legacy-full` | 禁用全部 Rust 原生加速（自动隐含 `--legacy`），全程使用纯 Python 实现。 |
-| `--const-profile N` | 选择引擎常量配置档案（`0`–`14`，默认 `0`）。详见 [第 4 节](#4-引擎常量配置档案--const-profile)。不可与 `-c --tmp` 同时使用；显式指定档案会关闭 `test` 模式的自动档案回退；`test --decompile` 要求必须显式指定该项。 |
-| `--string-xor-multiplier N` | 覆盖场景字符串表的逐索引 XOR 乘数（`0`..`0xFFFF`，接受十进制或 `0x` 十六进制）。档案 `3`、`5`、`8` 默认为 `0`，其余档案默认为 `0x7087`，详见 [下方说明](#--string-xor-multiplier-详解)。 |
+| `--const-profile N` | 选择引擎常量配置档案（`0`–`20`，默认 `0`）。详见 [第 4 节](#4-引擎常量配置档案--const-profile)。不可与 `-c --tmp` 同时使用；显式指定档案会关闭 `test` 模式的自动档案回退；`test --decompile` 要求必须显式指定该项。 |
+| `--string-xor-multiplier N` | 覆盖场景字符串表的逐索引 XOR 乘数（`0`..`0xFFFF`，接受十进制或 `0x` 十六进制）。档案 `3`、`5`、`8`、`17`、`18`、`20` 默认为 `0`，其余档案默认为 `0x7087`，详见 [下方说明](#--string-xor-multiplier-详解)。 |
 | `--` | 位于模式标记及必选子操作之后时，将其后的所有参数均按位置参数处理（例如 `siglus-ssu test -- --sample.pck`）。所有选项必须置于 `--` 之前；若某**选项的参数值**以 `-` 开头，请改用绝对路径或加 `./` 前缀。 |
 
 ### `--string-xor-multiplier` 详解
@@ -229,21 +229,29 @@ SiglusEngine 的加密 `Scene.pck`（包头 `scn_data_exe_angou_mod != 0`）与�
 | `5` | `3` | 将 `global.wait_wipe`、`global.exkoe`、`global.exkoe_play_wait_key`、`counter.wait_key`、`pcmch.wait_fade_key`、`mov.play_wait_key` 的返回表单由 `int` 改为 `void`；不在 `global.ruby` 前插入消息块。 | *nanami* / *Kisaragi*（キサラギ）。 |
 | `6` | `2` | 允许在 `command` 块外部声明调用局部 `property`。 | *Karumaruka*。 |
 | `7` | `4` | `counter.wait_key` 返回表单改为 `void`；允许 `command` 外声明局部 `property`；`&&` 与 `\|\|` 同优先级左结合；Z 标签限 `#z0`–`#z99`（上限 100）。 | *Rurumi* / *Yamiiro*。 |
-| `8` | `5` | 类型编号改用 `frameaction=1212`、`intlistref=11`；允许 `command` 外声明局部 `property`；Z 标签限 `#z0`–`#z99`；调用 `global.wipe(key_skip=...)` 与 `global.mask_wipe(key_skip=...)` 时保留整型变量引用（其他整型表达式仍按值传递）。 | *Rewrite* 体验版。 |
+| `8` | `5` | 类型编号改用 `frameaction=1212`、`intlistref=11`；允许 `command` 外声明局部 `property`；Z 标签限 `#z0`–`#z99`；调用 `global.wipe(key_skip=...)` 与 `global.mask_wipe(key_skip=...)` 时保留整型变量引用（其他整型表达式仍按值传递）。 | *Rewrite* 早期体验版。 |
 | `9` | `2` | 元素编号 `47` 定义为 `worldlist` 类型的 `global.world` 属性，取代 `global.msgbtn` 命令。 | *Rewrite Harvest festa!*。 |
-| `10` | `14` | 将 `googleplay.check_item_in_hand` 及其 `_result`、`_status`、`_error_msg` 成员改为 `check_item_in_hand_v2` 系列，编号不变。新增 `acknowledge_item`、`acknowledge_item_status` 和 `acknowledge_item_error_msg`。保留选择块的起止标记。 | *FlixEngine*，*LOOPERS*、*Summer Pockets*、*LUNARiA* 和 *Summer Pockets REFLECTION BLUE* 安卓版。 |
+| `10` | `14` | 将 `googleplay.check_item_in_hand` 及其 `_result`、`_status`、`_error_msg` 成员改为 `check_item_in_hand_v2` 系列，编号不变。新增 `acknowledge_item`、`acknowledge_item_status` 和 `acknowledge_item_error_msg`。保留选择块的起止标记。 | *FlixEngine*，*LOOPERS*、*Summer Pockets* 后期版本、*LUNARiA* 和 *Summer Pockets REFLECTION BLUE* 安卓版。 |
 | `11` | `0` | 允许空的全局 `#property` 声明，以保留名为 `U+0000` 的 `int` 属性槽位（反编译亦对应输出空 `#property`）。 | *星逢のプリズムギア*。 |
 | `12` | `14` | 省略 `CD_SEL_BLOCK_START` 和 `CD_SEL_BLOCK_END`，保留选择命令的表达式限制。 | *FlixEngine*，*Little Busters! SS* 第 1–3 卷、*planetarian* iOS 1.0.0–1.0.1（日语）。 |
 | `13` | `14` | 只生成 `CD_SEL_BLOCK_START`，保留选择命令的表达式限制。 | *FlixEngine*，*Little Busters! SS* 第 4 卷、*planetarian* iOS 1.0.2（日英双语）。 |
-| `14` | `0` | 新增 64 个移动端表单和下文列出的 FlixEngine 共用接口。使用 `googleplay.check_item_in_hand` 及其 `_result`、`_status`、`_error_msg` 成员。同时生成 `CD_SEL_BLOCK_START` 和 `CD_SEL_BLOCK_END`。 | *FlixEngine*，*Little Busters! SS* 第 5 卷、*planetarian* iOS 1.0.3（日英双语）、*Angel Beats! -Operation Wars-* iOS 下载器、*Rewrite Ignis Memoria* 安卓版和 *Summer Pockets REFLECTION BLUE* iOS 版。 |
+| `14` | `0` | 新增 64 个移动端表单和下文列出的 FlixEngine 共用接口。使用 `googleplay.check_item_in_hand` 及其 `_result`、`_status`、`_error_msg` 成员。同时生成 `CD_SEL_BLOCK_START` 和 `CD_SEL_BLOCK_END`。 | *FlixEngine*，*Little Busters! SS* 第 5 卷、*planetarian* iOS 1.0.3（日英双语）、*Angel Beats! -Operation Wars-* iOS 下载器、*Rewrite Ignis Memoria* 安卓版、*Summer Pockets* 2019 年移动版和 *Summer Pockets REFLECTION BLUE* iOS 版。 |
+| `15` | `10` | `googleplay` 的 `check_item_in_hand_v2`、`get_item_info`、`purchase_item` 和 `use_item` 的返回类型由 `void` 改为 `int`。更改 `keyboard` 的编号和部分 JSON 接口，新增 5 个移动端表单，扩展界面、资源、App Store 验证及 Photon Chat 接口。 | *FlixEngine*，*偽りのアリス* 启动器和主包。 |
+| `16` | `7` | `global.koe` 不分配已读标记。 | *Rewrite* 体验版 Ver. 2.00。 |
+| `17` | `16` | 场景字符串为明文 UTF-16LE（XOR 乘数 `0`）。`global.koe_play_wait` 也不分配已读标记。 | *ムコ取り十番勝負！* |
+| `18` | `8` | `pcmch.wait_key` 返回 `void`。不生成选择块，也不施加选择命令表达式限制。 | *姫剣士エステル* 体验版。 |
+| `19` | `2` | Z 标签限 `#z0`–`#z99`。支持 `global.exkoe` 同一命令编号的两种已见返回表单。反编译时将 `int` 形式写作 `exkoe`，将 `void` 形式写作工具定义的别名 `exkoe_void`。 | *異種族の虜姫* 体验版。 |
+| `20` | `18` | 使用早期字节码，仅支持位置实参，直接引用调用局部属性，`l` 属于全局作用域，不自动插入消息块。调整转场、帧动作、窗口、等待、子对象分配和读档等命令的签名或编号。 | *メアメアメアSP* 体验版。 |
 
-**如何选择 FlixEngine 档案**　根据脚本和字节码推测，档案的演进顺序为 `12 → 13 → 14 → 10`。档案编号由工具定义，官方引擎版本号仍未知。选择块标记可区分前三个阶段。起止标记齐全时，可查看源码中的 Google Play 命令名，或查找 `acknowledge_item` 调用。仅凭四个查询编号无法区分 `14` 与 `10`。没有选择或计费调用的脚本可能匹配多个档案。
+档案 `16`–`20` 根据实测脚本与字节码推断，官方引擎版本未知。档案 `19` 可在反编译回编时保留混用的返回表单。若内嵌源码对两种形式都写作 `exkoe`，则无法从源码区分。档案 `20` 的 `CD_COMMAND` 省略命名实参数量与编号，`CD_ASSIGN` 省略实参列表编号。反汇编时将省略的命名实参数量和实参列表编号记为零。
 
-除上述计费差异外，四个档案共用已观察到的界面、触控、动画、映射表、JSON、网络、商店和资源接口。`mobile_*` 表单名和数值编号是工具内部的占位定义。共用接口表不能证明各接口首次出现的版本。移动端的定义优先于同名或同编号的桌面端定义。例如，`system` 编号 `0x11` 用于查询 Android 应用版本号，`get_calendar` 和 `get_unix_time` 改用移动端编号，`message_box` 返回 `int` 并接受 `title_str`、`ok_str`、`cancel_str` 和 `is_cancel` 命名参数。
+**如何选择 FlixEngine 档案**　根据脚本和字节码推测，档案的演进顺序为 `12 → 13 → 14 → 10`。`15` 是基于 `10` 的变体。档案编号由工具定义，官方引擎版本和分支关系仍未知。选择块标记可区分前三个阶段。起止标记齐全时，若源码使用 `check_item_in_hand`，选 `14`。若使用 `check_item_in_hand_v2`，可根据字节码中的返回类型选择 `10`（`void`）或 `15`（`int`）。仅凭四个查询编号无法区分这三个档案。缺少这些线索时，同一脚本可能匹配多个档案。
 
-*Rewrite Ignis Memoria* 安卓版的启动器和主包均可使用 `--const-profile 14 test --decompile` 验证。两者的内嵌源码均引用了包中缺失的构建定义。
+除上述计费差异外，`12`、`13`、`14` 和 `10` 共用已观察到的界面、触控、动画、映射表、JSON、网络、商店和资源接口。`15` 在此基础上调整了部分编号的含义，例如 `json` 的移动端成员编号 `11` 从 `table_add_value` 改为 `list_add_int_value`。`mobile_*` 表单名和数值编号是工具内部的占位定义。共用接口表不能证明各接口首次出现的版本。移动端的定义优先于同名或同编号的桌面端定义。例如，`system` 编号 `0x11` 用于查询 Android 应用版本号，`get_calendar` 和 `get_unix_time` 改用移动端编号，`message_box` 返回 `int` 并接受 `title_str`、`ok_str`、`cancel_str` 和 `is_cancel` 命名参数。
 
-> **自动选择档案**　对于内嵌源码的 `.pck`，运行 `siglus-ssu test Scene.pck` 时省略 `--const-profile`，工具会依次尝试 `0`–`14`，并报告首个载荷一致的档案。同一个包可能匹配多个档案。
+验证启动器和主包时，*Rewrite Ignis Memoria* 安卓版使用 `--const-profile 14 test --decompile`，*偽りのアリス* 使用 `--const-profile 15 test --decompile`。这两款游戏的内嵌源码都引用了包中缺失的构建定义。
+
+> **自动选择档案**　对于内嵌源码的 `.pck`，运行 `siglus-ssu test Scene.pck` 时省略 `--const-profile`，工具会依次尝试 `0`–`20`，并报告首个载荷一致的档案。同一个包可能匹配多个档案。
 
 ---
 
@@ -874,7 +882,7 @@ siglus-ssu --const-profile N test --decompile [--serial] [--report-json FILE] <i
 
 #### 规则与结果状态
 
-- **默认（内嵌源码往返）模式**：未声明 OS 段的 `.pck` 记为 `SKIP`；声明了 OS 段但不可读或为空时记为 `FAIL`。未显式指定 `--const-profile` 时按 `0`–`14` 顺序自动尝试并在需要时以 `--charset utf8 --allow-invalid` 重试；显式指定 `--const-profile` 后仅测试该档案且无自动回退，仅此时允许附加 `--allow-invalid`（对内嵌源码启用 UTF-8 替换解码）。显式 `--string-xor-multiplier` 作用于所有尝试。
+- **默认（内嵌源码往返）模式**：未声明 OS 段的 `.pck` 记为 `SKIP`；声明了 OS 段但不可读或为空时记为 `FAIL`。未显式指定 `--const-profile` 时按 `0`–`20` 顺序自动尝试并在需要时以 `--charset utf8 --allow-invalid` 重试；显式指定 `--const-profile` 后仅测试该档案且无自动回退，仅此时允许附加 `--allow-invalid`（对内嵌源码启用 UTF-8 替换解码）。显式 `--string-xor-multiplier` 作用于所有尝试。
 - **`--decompile`（反编译往返）模式**：要求**显式指定 `--const-profile N`**（不接受 `--allow-invalid`）；使用 `--charset utf8 --no-lzss` 从反编译源码重编并检查载荷相等，成功固定记为 `PAYLOAD_SAME`。
 - **`--serial`**：在重编译阶段禁用并行场景编译（改用串行编译）。
 - **`--report-json FILE`**（或 `--report-json=FILE`）：输出 `{"decompile": bool, "results": [...]}` JSON（含 `path`、`status`、`detail`、`elapsed`、`timings`、`profile`、`allow_invalid`、`compile_backend`；失败或跳过项后三者为 `null`）。报告不得覆盖输入 `.pck` 或密钥文件。
@@ -903,7 +911,7 @@ siglus-ssu --const-profile N test --decompile [--serial] [--report-json FILE] <i
 
 ## 7. SiglusSS 语言规范
 
-本节为 `siglus-ssu` 两侧编译后端与 LSP 共同遵循的**定义级 SiglusSS 语言规范**。运行时内置表单（form）、系统元素编码、内置命令签名、`#z` 标签上限、默认字符串 XOR 乘数、选择命令限制及档案级语法开关均由所选 `--const-profile`（`0`–`14`）提供；完整定义见 [const.py](src/siglus_ssu/const.py)，档案差异见 [第 4 节](#4-引擎常量配置档案--const-profile)。
+本节为 `siglus-ssu` 两侧编译后端与 LSP 共同遵循的**定义级 SiglusSS 语言规范**。运行时内置表单（form）、系统元素编码、内置命令签名、`#z` 标签上限、默认字符串 XOR 乘数、选择命令限制及档案级语法开关均由所选 `--const-profile`（`0`–`20`）提供；完整定义见 [const.py](src/siglus_ssu/const.py)，档案差异见 [第 4 节](#4-引擎常量配置档案--const-profile)。
 
 ### 7.1 源文件、编码与预处理流程
 
@@ -957,7 +965,7 @@ if  elseif  else  for  while  continue  break  switch  case  default
 
 #### 标签与 Z 标签
 
-- 以 `#z` 后接 1 到 3 位数字组成的标签，若其十进制数值严格小于当前档案上限（档案 `7` 与 `8` 为 `100`，其余档案为 `1000`），词法器识别为 **`Z_LABEL`**；其余所有符合 `label` 的形式（例如单独的 `#`、`#start`、`#z1000`、`#z1234`）均识别为普通 **`LABEL`**。
+- 以 `#z` 后接 1 到 3 位数字组成的标签，若其十进制数值严格小于当前档案上限（档案 `7`、`8` 和 `16`–`20` 为 `100`，其余档案为 `1000`），词法器识别为 **`Z_LABEL`**；其余所有符合 `label` 的形式（例如单独的 `#`、`#start`、`#z1000`、`#z1234`）均识别为普通 **`LABEL`**。
 - Z 标签**定义**按十进制槽位占用唯一编号，因此 `#z1` 与 `#z01` 在定义时冲突不可共存；标签**引用**则按 ASCII 小写折叠后的完整拼写进行查找。
 - 每个场景**必须存在 Z 标签 `0` 号（如 `#z0`）的定义**；所有标签定义在当前场景内须唯一，所有引用须在本场景内可解析。
 
@@ -1052,12 +1060,12 @@ arg            ::= [identifier "="] expr
 
 #### 运算符优先级与列表字面量
 
-二元运算符全部为**左结合**，优先级沿下表自上而下递增；一元前缀运算符（`+`、`-`、`~`）优先级高于所有二元运算符。档案 `7` 将 `&&` 与 `||` 同置于第 `1` 级。**注意：`&&` 与 `||` 两侧操作数总是同时求值（不短路）**。非空列表字面量 `[expr, ...]` 的表单为 `list`；在实参位置加括号会保留列表形态与元素长度信息（如 `wipe(option=([1,2]))`）。
+二元运算符全部为**左结合**，优先级沿下表自上而下递增；一元前缀运算符（`+`、`-`、`~`）优先级高于所有二元运算符。档案 `7`、`16`、`17` 将 `&&` 与 `||` 同置于第 `1` 级。**注意：`&&` 与 `||` 两侧操作数总是同时求值（不短路）**。非空列表字面量 `[expr, ...]` 的表单为 `list`；在实参位置加括号会保留列表形态与元素长度信息（如 `wipe(option=([1,2]))`）。
 
 | 优先级 | 运算符 |
 | :---: | :--- |
 | `1` | `\|\|` |
-| `2` | `&&`（档案 `7` 并入优先级 `1`） |
+| `2` | `&&`（档案 `7`、`16`、`17` 并入优先级 `1`） |
 | `3` | `\|` |
 | `4` | `^` |
 | `5` | `&` |
@@ -1065,7 +1073,7 @@ arg            ::= [identifier "="] expr
 | `7` | `>`、`>=`、`<`、`<=` |
 | `8` | `<<`、`>>`、`>>>` |
 | `9` | `+`、`-` |
-| `10` | `14` | 将 `googleplay.check_item_in_hand` 及其 `_result`、`_status`、`_error_msg` 成员改为 `check_item_in_hand_v2` 系列，编号不变。新增 `acknowledge_item`、`acknowledge_item_status` 和 `acknowledge_item_error_msg`。保留选择块的起止标记。 | *FlixEngine*，*LOOPERS*、*Summer Pockets*、*LUNARiA* 和 *Summer Pockets REFLECTION BLUE* 安卓版。 |
+| `10` | `*`, `/`, `%` |
 
 赋值运算符（`=` 及 11 种复合赋值）：
 
@@ -1092,18 +1100,18 @@ arg            ::= [identifier "="] expr
 
 #### 声明与命令调用语义
 
-- 场景内的 `property` 与 `command` 返回表单默认均为 `int`。仅档案 `6`–`8` 允许在 `command` 外声明 `call` 局部 `property`（其他档案禁止）；每当完成一条 `command` 定义体解析后，编译器退出命令上下文并清空 `call` 作用域（包含嵌套命令定义结束后）。
+- 场景内的 `property` 与 `command` 返回表单默认均为 `int`。仅档案 `6`–`8`、`16`–`18` 和 `20` 允许在 `command` 外声明 `call` 局部 `property`（其他档案禁止）；每当完成一条 `command` 定义体解析后，编译器退出命令上下文并清空 `call` 作用域（包含嵌套命令定义结束后）。
 - 声明属性或命令形参中的 `[expr]` 大小表达式必须具有 `int` 表单；对 `intlist` / `strlist` 省略大小时压入默认值 `0`。命令返回值类型仅由表单名决定（忽略索引）。
 - 命令定义分 3 种情况：全局 `.inc` 声明的 `#command` 在整个编译目录内必须**恰有 1 处实现定义**（即使未被调用），且返回表单、参数个数及逐位表单须与声明严格一致；场景内 `#inc_start`..`#inc_end` 声明的局部 `#command` 须在**同一场景内**有签名一致的实现定义；未在全局或场景头声明而直接定义 `command` 时，自动按自身签名注册到当前 `scene` 作用域。
-- 调用命令时按重载签名先后匹配位置实参与命名实参（位置实参重排在全部命名实参之前，组内保持相对顺序）：普通值形参（`int` / `str`）与 `__args` 接受自动解引用传入 `intref` / `strref` 标量引用；显式引用形参与 `__argsref` 须传入引用（在语义阶段 `__argsref` 会将标量值表单记为对应引用表单，但字节码生成阶段对字面量、运算符表达式、跳转和列表报错要求引用）；档案 `8` 保留 `wipe(key_skip=...)` 与 `mask_wipe(key_skip=...)` 的 `intref`。
+- 调用命令时按重载签名先后匹配位置实参与命名实参（位置实参重排在全部命名实参之前，组内保持相对顺序）：普通值形参（`int` / `str`）与 `__args` 接受自动解引用传入 `intref` / `strref` 标量引用；显式引用形参与 `__argsref` 须传入引用（在语义阶段 `__argsref` 会将标量值表单记为对应引用表单，但字节码生成阶段对字面量、运算符表达式、跳转和列表报错要求引用）；档案 `8` 和 `18` 保留 `wipe(key_skip=...)` 与 `mask_wipe(key_skip=...)` 的 `intref`。
 - 调用点看到的是命令声明的返回表单；编译器仅检查 `return(expr)` 中表达式自身合法性，不强制要求其返回表单与命令签名声明完全一致。
 
 #### 控制流、选择命令限制与对话标记
 
 - `if`、`elseif`、`for`、`while` 的条件须为 `int` 或 `intref`；`for` 三段分别以逗号 `,`（而非分号）分隔。`switch` 内至多允许 1 个 `default` 分支（位置不限）；含 `case` 的 `switch` 要求条件为整数或字符串，且每个 `case` 值须与条件同为整数或同为字符串；运行时仅求值一次条件，依次比对全部 `case` 并在命中首个匹配分支或回退至可选 `default` 后直接跳出 `switch`（**不穿透**）。`break` 与 `continue` 仅可在循环体内使用。
 - 跳转指令在表达式中对应的表单分别为：`goto` → `void`、`gosub` → `int`、`gosubstr` → `str`。若输出需要兼容反汇编与反编译，调用 `gosub` / `gosubstr` 时应单独传递标量整数或字符串参数。
-- 除档案 `4`、`7` 外，所选档案中的选择命令家族（`sel`、`sel_cancel`、`selmsg`、`selmsg_cancel`、`sel_image`）**禁止**出现在条件表达式、`case` 值、命令实参、独立语句形式的 `gosub` / `gosubstr` 实参以及下标 `[expr]` 中。
-- 独立 `string-token` 语句自动生成消息块并消费文本（`CD_TEXT`），分配一个从 0 递增的已读标记并记录当前源码行号；`【 string-token 】` 生成消息块并设置说话人（`CD_NAME`，去重记录至 `namae_list`）；部分系统命令还会按 [第 4 节](#4-引擎常量配置档案--const-profile) 对应档案的定义（见 `const.py`）自动触发消息块插入或已读标记分配。
+- 除档案 `4`、`7`、`16`–`18` 和 `20` 外，所选档案中的选择命令家族（`sel`、`sel_cancel`、`selmsg`、`selmsg_cancel`、`sel_image`）**禁止**出现在条件表达式、`case` 值、命令实参、独立语句形式的 `gosub` / `gosubstr` 实参以及下标 `[expr]` 中。
+- 独立 `string-token` 语句生成 `CD_TEXT`，分配从 0 递增的已读标记并记录当前源码行号。`【 string-token 】` 生成 `CD_NAME`，说话人名称去重记录至 `namae_list`。除档案 `20` 外，两种语句都先插入消息块。系统命令的消息块插入和已读标记分配也由[当前档案](#4-引擎常量配置档案--const-profile)决定。
 - 语法嵌套深度超过 `64` 或表达式树高度超过 `128` 时，编译器与 LSP 会发出警告并继续编译。
 
 ### 7.6 完整语法示例

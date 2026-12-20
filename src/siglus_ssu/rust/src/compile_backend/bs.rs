@@ -396,7 +396,9 @@ impl<'a> BytecodeBuilder<'a> {
                     self.push_u8(self.codes.cd.assign);
                     self.push_form(left.form);
                     self.push_form(self.dereference(*equal_form));
-                    self.push_i32(*assignment_list_id);
+                    if !self.codes.early_bytecode {
+                        self.push_i32(*assignment_list_id);
+                    }
                 }
                 CompileStep::ElementExpression(node, need_value) => {
                     let AstPayload::ElementExpression {
@@ -416,9 +418,11 @@ impl<'a> BytecodeBuilder<'a> {
                         self.push_message_block();
                     }
                     self.push_u8(self.codes.cd.elm_point);
-                    if elements
-                        .first()
-                        .is_some_and(|element| element.parent_form == self.codes.forms.call.code)
+                    if let Some(first) = elements.first()
+                        && first.parent_form == self.codes.forms.call.code
+                        && !(self.codes.early_bytecode
+                            && Self::element_owner(first.element_code)
+                                == self.codes.elm.owner_call_prop)
                     {
                         self.push_u8(self.codes.cd.push);
                         self.push_form(self.codes.forms.int.code);
@@ -426,8 +430,9 @@ impl<'a> BytecodeBuilder<'a> {
                     }
                     pending.push(CompileStep::ElementEnd(node, need_value));
                     for element in elements.iter().rev() {
-                        if Self::element_owner(element.element_code)
-                            == self.codes.elm.owner_call_prop
+                        if !self.codes.early_bytecode
+                            && Self::element_owner(element.element_code)
+                                == self.codes.elm.owner_call_prop
                             && !self.is_value(element.form)
                         {
                             pending.push(CompileStep::Byte(self.codes.cd.property));
@@ -552,10 +557,12 @@ impl<'a> BytecodeBuilder<'a> {
                             }
                         }
                     }
-                    self.push_i32(element.args.named_count as i32);
-                    let named_start = element.args.args.len() - element.args.named_count;
-                    for argument in element.args.args[named_start..].iter().rev() {
-                        self.push_i32(argument.name_id);
+                    if !self.codes.early_bytecode {
+                        let named = element.args.named_count;
+                        self.push_i32(named as i32);
+                        for argument in element.args.args.iter().rev().take(named) {
+                            self.push_i32(argument.name_id);
+                        }
                     }
                     self.push_form(element.form);
                 }
@@ -793,6 +800,9 @@ impl<'a> BytecodeBuilder<'a> {
     }
 
     fn push_message_block(&mut self) {
+        if self.codes.early_bytecode {
+            return;
+        }
         self.push_u8(self.codes.cd.elm_point);
         self.push_u8(self.codes.cd.push);
         self.push_form(self.codes.forms.int.code);

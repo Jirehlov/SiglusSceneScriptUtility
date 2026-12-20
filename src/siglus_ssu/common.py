@@ -870,7 +870,9 @@ def new_scene_element_resolver(
         if info is not None:
             return info
         owner, idx = split_element_code(code)
-        if parent_form == fm_call and owner == C.ELM_OWNER_CALL_PROP:
+        if owner == C.ELM_OWNER_CALL_PROP and (
+            parent_form == fm_call or C.EARLY_BYTECODE and parent_form == fm_global
+        ):
             return call_scope.slots.get(idx)
         if parent_form == fm_global and owner == C.ELM_OWNER_USER_PROP:
             return properties.get(idx, global_properties.get(idx))

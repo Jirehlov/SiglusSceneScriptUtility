@@ -203,6 +203,7 @@ pub struct RuntimeCodes {
     pub unary_precedence: i32,
     pub allow_property_out_of_command: bool,
     pub allow_empty_global_property: bool,
+    pub early_bytecode: bool,
 }
 
 impl RuntimeCodes {
@@ -229,6 +230,7 @@ impl RuntimeCodes {
             unary_precedence: constants.unary_precedence,
             allow_property_out_of_command: constants.allow_property_out_of_command,
             allow_empty_global_property: constants.allow_empty_global_property,
+            early_bytecode: constants.early_bytecode,
         };
         let la = &codes.la;
         let op = &codes.op;

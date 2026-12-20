@@ -59,6 +59,7 @@ SCN_OP_NAMES = (
 ET_PROPERTY = 0
 ET_COMMAND = 1
 CONST_PROFILE_DEFAULT = 0
+EXKOE_VOID_NAME = "exkoe_void"
 CONST_PROFILE = None
 SCENE_STRING_XOR_MULTIPLIER_DEFAULT = 0x7087
 
@@ -3256,25 +3257,283 @@ _FLIX_MEMBERS = {
     ),
 }
 
+_FLIX_15_FORMS = _FLIX_FORMS | {
+    "mobile_appstore_verify": 1000066,
+    "mobile_photonchat": 1000067,
+    "mobile_photonchatlist": 1000068,
+    "mobile_sysui": 1000069,
+    "mobile_sysui_chatbox": 1000070,
+}
+_FLIX_15_MEMBERS = {
+    "global": (
+        (1, 32, "keyboard", "keyboard", ""),
+        (1, 33, "mobile_sysui", "sysui", ""),
+        (1, 40, "mobile_photonchatlist", "photonchat", ""),
+    ),
+    "intevent": ((1, 4, "void", "repeat", "0:int,int,int,int,int;"),),
+    "intlist": (
+        (1, 0, "int", "check_exist_not_zero", "0:int,int;"),
+        (1, 5, "int", "check_exist_num_greater_or_equal", "0:int,int,int;"),
+    ),
+    "keyboard": ((1, 0, "int", "get_height", "0:;"),),
+    "str": (
+        (1, 0, "str", "get_sha256_hash", "0:;-1:0=key=str;"),
+        (1, 3, "str", "get_ui_encode_str", "0:;"),
+        (1, 4, "str", "get_base64_encode_str", "0:;"),
+        (1, 5, "str", "get_base64_decode_str", "0:;"),
+    ),
+    "strlist": (
+        (1, 1, "void", "copy", "0:int,strlistref,int,int;"),
+        (1, 8, "int", "find_real", "0:int,int,str;"),
+    ),
+    "system": (
+        (1, 46, "int", "get_safe_area_margin_top", "0:;"),
+        (1, 47, "int", "get_safe_area_margin_bottom", "0:;"),
+        (1, 48, "int", "get_safe_area_margin_left", "0:;"),
+        (1, 49, "int", "get_safe_area_margin_right", "0:;"),
+        (1, 53, "str", "get_gzip_base64_decode_str", "0:str;"),
+        (1, 54, "void", "request_review", "0:;"),
+        (1, 55, "void", "request_tracking_authorization", "0:;"),
+        (1, 56, "int", "get_tracking_authorization_status", "0:;"),
+    ),
+    "mobile_appstore": ((1, 8, "mobile_appstore_verify", "verify", ""),),
+    "mobile_appstore_item_info": (
+        (1, 8, "int", "get_invalid_id_cnt", "0:;"),
+        (1, 9, "str", "get_invalid_id", "0:int;"),
+        (1, 12, "str", "get_item_name_for_id", "0:str;"),
+    ),
+    "mobile_appstore_verify": (
+        (1, 1, "int", "request", "0:str;-1:0=sync=int,1=is_sandbox=int;"),
+        (1, 2, "int", "get_status", "0:;"),
+        (1, 4, "str", "get_error_str", "0:;"),
+        (1, 5, "int", "get_result_code", "0:;"),
+        (1, 6, "str", "get_result_str", "0:;"),
+    ),
+    "mobile_connect": (
+        (1, 8, "void", "json_list_add_int_value", "0:int;-1:0=path=str;"),
+        (1, 69, "void", "json_table_add_int_value", "0:str,int;-1:0=path=str;"),
+        (1, 70, "void", "json_table_add_str_value", "0:str,str;-1:0=path=str;"),
+        (1, 72, "void", "json_list_add_str_value", "0:str;-1:0=path=str;"),
+    ),
+    "mobile_dialogbox": (
+        (1, 2, "int", "check_open", "0:;"),
+        (
+            1,
+            3,
+            "void",
+            "open_edit_box_async",
+            "0:;-1:0=title_str=str,1=start_str=str,2=init_str=str,3=ok_btn_str=str,4=cancel_btn_str=str,5=init_btn_str=str;",
+        ),
+        (1, 4, "int", "get_edit_box_result", "0:;"),
+    ),
+    "mobile_extend": (
+        (1, 26, "void", "delete", "0:str;"),
+        (1, 65, "int", "check_resource_hash", "0:str,str;"),
+        (
+            1,
+            67,
+            "int",
+            "copy_from_resource",
+            "1:str,str;-1:1=already_exist_no_copy=int;",
+        ),
+    ),
+    "mobile_flixcfg": ((1, 3, "int", "auto_power_off", ""),),
+    "mobile_flixcfg_sound_volume": (
+        (1, 0, "int", "all", ""),
+        (1, 7, "int", "bgm_fade", ""),
+    ),
+    "mobile_ikmap": ((0, 1, "void", "add_key_with_index", "0:int,int;"),),
+    "mobile_int64str": (
+        (1, 0, "str", "add", "0:str,str;1:str,int;"),
+        (1, 1, "str", "sub", "0:str,str;1:str,int;2:int,str;"),
+        (1, 2, "str", "mul", "0:str,str;1:str,int;2:int,str;3:int,int;"),
+        (1, 4, "str", "mod", "0:str,str;1:str,int;"),
+        (1, 5, "int", "cmp", "0:str,str;1:str,int;2:int,str;3:int,int;"),
+        (1, 7, "str", "min", "0:str,str;1:str,int;"),
+    ),
+    "mobile_json": (
+        (
+            0,
+            3,
+            "void",
+            "list_get_str_value_for_list",
+            "0:int,int,strlistref,int;-1:0=path=str;",
+        ),
+        (1, 11, "void", "list_add_int_value", "0:int;-1:0=path=str;"),
+        (1, 24, "int", "table_check_exist_int64str_value", "0:str;-1:0=path=str;"),
+        (1, 25, "str", "table_get_int64str_value", "0:str;-1:0=path=str;"),
+        (
+            1,
+            29,
+            "void",
+            "list_get_int64str_value_for_list",
+            "0:int,int,strlistref,int;-1:0=path=str;",
+        ),
+        (1, 30, "void", "table_add_int_value", "0:str,int;-1:0=path=str;"),
+        (1, 31, "void", "table_add_str_value", "0:str,str;-1:0=path=str;"),
+        (1, 33, "void", "list_add_str_value", "0:str;-1:0=path=str;"),
+    ),
+    "mobile_local_notification": (
+        (1, 1, "void", "delete", "0:str;"),
+        (1, 2, "void", "delete_all", "0:;"),
+    ),
+    "mobile_particle_group": (
+        (1, 1, "void", "set_time", "1:int,int;"),
+        (1, 130, "void", "set_fixed_scale", "1:int,int;"),
+    ),
+    "mobile_particle_occur": (
+        (1, 1, "void", "set_time", "0:int;1:int,int;"),
+        (1, 111, "void", "set_appear_area_rect", "0:int,int,int,int;"),
+        (1, 129, "void", "set_fixed_scale", "1:int,int;"),
+    ),
+    "mobile_particle_unit": (
+        (1, 0, "void", "set_alive_time", "1:int,int;"),
+        (1, 1, "void", "set_show_tr_time", "1:int,int;"),
+        (1, 4, "void", "set_show_scale_time", "1:int,int;"),
+        (1, 15, "void", "set_hide_tr_time", "1:int,int;"),
+        (1, 18, "void", "set_hide_scale_time", "1:int,int;"),
+        (1, 40, "void", "set_variable_scale_start", "1:int,int;"),
+        (1, 30, "void", "set_variable_vector_move_time", "0:int;1:int,int;"),
+        (1, 34, "void", "set_variable_vector_move_scale_mod", "0:int;"),
+        (1, 65, "void", "set_eternal_x_move_distance", "0:int;"),
+        (1, 67, "void", "set_eternal_y_move_time", "1:int,int;"),
+        (1, 69, "void", "set_eternal_y_move_distance", "0:int;"),
+        (1, 81, "void", "set_sin_scale_time", "1:int,int;"),
+        (1, 83, "void", "set_sin_x_move", "1:int,int;"),
+        (1, 84, "void", "set_sin_x_move_time", "0:int;1:int,int;"),
+        (1, 85, "void", "set_sin_x_move_start_random", "0:int;"),
+        (1, 86, "void", "set_sin_y_move", "1:int,int;"),
+        (1, 87, "void", "set_sin_y_move_time", "0:int;"),
+        (1, 88, "void", "set_sin_y_move_start_random", "0:int;"),
+        (1, 94, "void", "set_appear_area_circle", "1:int,int;"),
+        (1, 105, "void", "set_fixed_tr", "1:int,int;"),
+    ),
+    "mobile_photonchat": (
+        (
+            1,
+            3,
+            "void",
+            "start_connection",
+            "0:str,str,str,str,str;-1:0=namespace=str,1=cookie_url=str,2=cookie_name=str,3=force_websocket=int,4=force_polling=int,10=auth_id=str,11=auth_pass=str,12=region_str=str;",
+        ),
+        (1, 4, "void", "stop_connection", "0:;"),
+        (1, 7, "int", "get_state", "0:;"),
+        (1, 8, "int", "get_error_code", "0:;"),
+        (1, 9, "str", "get_error_str", "0:;"),
+        (1, 10, "void", "delete_received_data_one", "0:;"),
+        (1, 15, "int", "get_received_element_cnt", "0:;"),
+        (1, 16, "int", "get_received_element_type", "0:;-1:0=element_no=int;"),
+        (1, 17, "str", "get_received_element_str", "0:;-1:0=element_no=int;"),
+        (1, 18, "int", "get_received_element_int", "0:;-1:0=element_no=int;"),
+        (1, 19, "int", "check_received_element_is_json", "0:;-1:0=element_no=int;"),
+        (1, 21, "int", "get_received_count", "0:;"),
+        (1, 26, "int", "private_send_str", "0:str,str;"),
+        (1, 27, "int", "channel_send_str", "0:str,str;"),
+        (1, 33, "void", "data_list_init", "0:;"),
+        (1, 34, "void", "data_list_add_str", "0:str;"),
+        (1, 35, "void", "data_list_add_int", "0:int;"),
+        (1, 36, "void", "data_list_add_json_string", "0:str;"),
+        (1, 37, "void", "data_list_add_json_table", "0:;"),
+        (1, 77, "int", "get_state_for_connection", "0:;"),
+        (1, 79, "str", "pop_error_str_for_connection", "0:;"),
+        (1, 80, "str", "pop_error_str_for_server", "0:;"),
+        (1, 81, "str", "pop_error_str_for_client", "0:;"),
+        (1, 82, "str", "pop_error_str_for_warning", "0:;"),
+        (1, 83, "str", "pop_error_str_for_join", "0:;"),
+        (1, 84, "int", "get_error_cnt_for_connection", "0:;"),
+        (1, 85, "int", "get_error_cnt_for_join", "0:;"),
+        (1, 87, "int", "get_error_cnt_for_server", "0:;"),
+        (1, 88, "int", "get_error_cnt_for_warning", "0:;"),
+        (
+            1,
+            89,
+            "int",
+            "get_error_cnt_for_all",
+            "0:;1:intref,intref,intref,intref,intref,intref;",
+        ),
+        (1, 90, "void", "join_channel", "0:__args;-1:0=log_history_count=int;"),
+        (1, 92, "void", "leave_channel", "1:str;"),
+        (1, 100, "str", "pop_error_str_for_info", "0:;"),
+        (1, 101, "int", "get_error_cnt_for_info", "0:;"),
+        (1, 111, "int", "get_channel_join_state", "0:str;"),
+        (1, 113, "void", "set_online_status", "0:int;-1:0=message=str;"),
+        (1, 114, "void", "add_friend", "0:str;"),
+        (1, 121, "int", "get_friend_status", "0:str;"),
+    ),
+    "mobile_photonchatlist": ((0, 0, "mobile_photonchat", "array", ""),),
+    "mobile_sheet_table": (
+        (1, 7, "int", "x", ""),
+        (1, 9, "int", "tr", ""),
+        (1, 10, "intevent", "x_eve", ""),
+        (1, 25, "intlist", "y_rep", ""),
+    ),
+    "mobile_sheet_table_group": ((1, 15, "void", "set_clip_left_right", "1:int,int;"),),
+    "mobile_sheet_table_group_cell": (
+        (1, 30, "int", "canvas_tr", ""),
+        (1, 33, "intevent", "canvas_tr_eve", ""),
+        (1, 64, "void", "delete_ui_all", "0:int;"),
+    ),
+    "mobile_sheet_table_group_cell_ui": (
+        (1, 111, "void", "disp_show", "1:int;"),
+        (1, 112, "void", "disp_hide", "1:int;"),
+        (1, 133, "void", "set_clip_rect", "0:int,int,int,int;"),
+        (1, 144, "void", "set_own_clip_top_bottom", "0:int,int;"),
+        (1, 145, "void", "set_own_clip_left", "0:int;"),
+        (1, 147, "void", "set_own_clip_top", "0:int;"),
+        (1, 148, "void", "set_own_clip_bottom", "0:int;"),
+        (1, 180, "int", "get_string_text_width", "0:;"),
+    ),
+    "mobile_sheet_table_group_cell_ui_subimg": (
+        (1, 0, "void", "create_image", "0:str;1:str,int,int;"),
+        (1, 16, "int", "tr", ""),
+        (1, 56, "int", "disp", ""),
+    ),
+    "mobile_skmap": (
+        (0, 0, "void", "add_key_with_index", "0:str,int;"),
+        (1, 6, "str", "get_key_for_index", "0:int;"),
+    ),
+    "mobile_skmap_key": (
+        (1, 4, "str", "get_str_value", "0:str;"),
+        (1, 6, "void", "resize_int_list", "0:str,int;"),
+        (1, 13, "void", "set_int_list", "0:str,int,int;"),
+    ),
+    "mobile_ssobj": (
+        (1, 2, "void", "set_scale_rep", "0:int,int;"),
+        (1, 11, "void", "pause", "0:;"),
+        (1, 17, "void", "stop_end", "0:;"),
+        (1, 31, "void", "set_time_now", "0:int;"),
+        (1, 57, "void", "change_texture", "0:str;"),
+    ),
+    "mobile_sysui": ((1, 0, "mobile_sysui_chatbox", "chatbox", ""),),
+    "mobile_sysui_chatbox": (
+        (1, 0, "void", "create", "0:str,int,int,int,int;-1:0=disp=int;"),
+        (1, 1, "void", "delete", "0:;"),
+        (1, 2, "void", "set_value", "0:str;"),
+        (1, 3, "str", "get_value", "0:;"),
+        (1, 4, "void", "set_rect", "0:int,int,int,int;"),
+        (1, 12, "void", "end_edit", "0:;"),
+        (1, 13, "int", "check_exist", "0:;"),
+        (1, 14, "void", "set_moji_size", "0:int;"),
+        (1, 15, "int", "check_end_flag", "0:;-1:0=init=int;"),
+        (1, 17, "void", "set_disp", "0:int;"),
+        (1, 18, "void", "set_moji_color", "0:int,int,int,int;"),
+        (1, 19, "void", "set_background_color", "0:int,int,int,int;"),
+    ),
+}
 
-def _flix_elements():
+
+def _override_elements(base, forms, overrides, named_args):
     members = tuple(
         (ET_COMMAND if spec else ET_PROPERTY, parent, ret, name, owner, 0, code, spec)
-        for parent, rows in _FLIX_MEMBERS.items()
+        for parent, rows in overrides.items()
         for owner, code, ret, name, spec in rows
     )
     names = {(r[1], r[3]) for r in members}
     codes = {(r[1], *r[4:7]) for r in members}
-    named_args = {
-        ("intevent", "turn"): "0=count=int;",
-        ("intevent", "yure"): "0=count=int,1=attenuation=int;",
-        ("pcm", "play"): "1=delay=int;",
-        ("pcmch", "play"): "20=delay=int;",
-    }
     inherited = []
-    for row in _MODERN_ELEMENTS:
+    for row in base:
         key = row[1], row[3]
-        if row[1] not in _FLIX_FORMS or key in names or (row[1], *row[4:7]) in codes:
+        if row[1] not in forms or key in names or (row[1], *row[4:7]) in codes:
             continue
         if key in named_args:
             spec = row[7]
@@ -3293,7 +3552,17 @@ def _flix_purchase_query(name):
     )
 
 
-_FLIX_ELEMENTS = _flix_elements()
+_FLIX_ELEMENTS = _override_elements(
+    _MODERN_ELEMENTS,
+    _FLIX_FORMS,
+    _FLIX_MEMBERS,
+    {
+        ("intevent", "turn"): "0=count=int;",
+        ("intevent", "yure"): "0=count=int,1=attenuation=int;",
+        ("pcm", "play"): "1=delay=int;",
+        ("pcmch", "play"): "20=delay=int;",
+    },
+)
 
 _MESSAGE_BLOCK_NAMES = (
     ("global", "ELM_GLOBAL_KOE"),
@@ -3356,14 +3625,15 @@ class _Profile:
     string_xor_multiplier: int = SCENE_STRING_XOR_MULTIPLIER_DEFAULT
     allow_property_out_of_command: bool = False
     allow_empty_global_property: bool = False
+    early_bytecode: bool = False
     logical_and_precedence: int = 2
     z_label_count: int = 1000
     named_int_reference_arguments: frozenset[tuple[str, str, str]] = frozenset()
 
 
-def _with_void_returns(elements, members):
+def _with_returns(elements, members, ret="void"):
     return tuple(
-        (*row[:2], "void", *row[3:]) if (row[1], row[3]) in members else row
+        (*row[:2], ret, *row[3:]) if (row[1], row[3]) in members else row
         for row in elements
     )
 
@@ -3398,7 +3668,7 @@ _PROFILES[3] = replace(
 )
 _PROFILES[4] = replace(
     _PROFILES[2],
-    elements=_with_void_returns(
+    elements=_with_returns(
         _PROFILES[2].elements,
         {
             ("global", "wait_wipe"),
@@ -3413,7 +3683,7 @@ _PROFILES[4] = replace(
 )
 _PROFILES[5] = replace(
     _PROFILES[3],
-    elements=_with_void_returns(
+    elements=_with_returns(
         _PROFILES[3].elements,
         {
             ("global", "wait_wipe"),
@@ -3433,7 +3703,7 @@ _PROFILES[5] = replace(
 _PROFILES[6] = replace(_PROFILES[2], allow_property_out_of_command=True)
 _PROFILES[7] = replace(
     _PROFILES[4],
-    elements=_with_void_returns(_PROFILES[4].elements, {("counter", "wait_key")}),
+    elements=_with_returns(_PROFILES[4].elements, {("counter", "wait_key")}),
     allow_property_out_of_command=True,
     logical_and_precedence=1,
     z_label_count=100,
@@ -3475,6 +3745,130 @@ _PROFILES[14] = replace(
 )
 _PROFILES[12] = replace(_PROFILES[14], selection_block=None)
 _PROFILES[13] = replace(_PROFILES[14], selection_block=(CD_SEL_BLOCK_START, None))
+_PROFILES[15] = replace(
+    _PROFILES[10],
+    forms=_FLIX_15_FORMS,
+    elements=_override_elements(
+        _with_returns(
+            _PROFILES[10].elements,
+            {
+                ("mobile_googleplay", "check_item_in_hand_v2"),
+                ("mobile_googleplay", "get_item_info"),
+                ("mobile_googleplay", "purchase_item"),
+                ("mobile_googleplay", "use_item"),
+            },
+            "int",
+        ),
+        _FLIX_15_FORMS,
+        _FLIX_15_MEMBERS,
+        {
+            ("intevent", "turn"): "1=attenuation=int,3=sync=int;",
+            ("intevent", "yure"): "3=sync=int;",
+            ("intevent", "loop"): "3=sync=int;",
+            ("intevent", "timetable_loop"): "3=sync=int;",
+            ("mobile_extend", "add_link_bgm"): "1=is_resource=int;",
+            ("mobile_extend", "add_link_dat"): "1=is_resource=int;",
+            ("mobile_extend", "add_link_g00"): "1=is_resource=int;",
+            ("mobile_extend", "add_link_mov"): "1=is_resource=int;",
+            ("mobile_extend", "add_link_ssd"): "1=is_resource=int;",
+            ("mobile_extend", "add_link_wav"): "1=is_resource=int;",
+            ("mobile_json", "serialize"): "0=init=int;",
+            ("mobile_sheet_table_group_cell", "set_se"): "0=push=str;",
+            ("mobile_sheet_table_group_cell_ui", "create_button"): "21=back_disp=int;",
+            ("mobile_sheet_table_group_cell_ui", "set_select_state"): "0=tr=int;",
+            (
+                "mobile_sheet_table_group_cell_ui",
+                "set_string_param",
+            ): "10=e_moji_scale=int;",
+            (
+                "mobile_sheet_table_group_cell_ui_subimg",
+                "create_omv",
+            ): "1=auto_free=int;",
+        },
+    ),
+)
+_PROFILES[16] = replace(_PROFILES[7], read_flag_names=_PROFILES[3].read_flag_names)
+_PROFILES[17] = replace(
+    _PROFILES[16],
+    string_xor_multiplier=0,
+    read_flag_names=tuple(
+        item
+        for item in _PROFILES[16].read_flag_names
+        if item != ("global", "ELM_GLOBAL_KOE_PLAY_WAIT")
+    ),
+)
+_PROFILES[18] = replace(
+    _PROFILES[8],
+    elements=_with_returns(_PROFILES[8].elements, {("pcmch", "wait_key")}),
+    selection_commands=(),
+    selection_block=None,
+)
+_PROFILES[19] = replace(
+    _PROFILES[2],
+    z_label_count=100,
+    elements=_PROFILES[2].elements
+    + tuple(
+        (*row[:3], EXKOE_VOID_NAME, *row[4:])
+        for row in _PROFILES[4].elements
+        if (row[1], row[3]) == ("global", "exkoe")
+    ),
+)
+_EARLY_ELEMENTS = _override_elements(
+    _PROFILES[18].elements,
+    _PROFILES[18].forms,
+    {
+        "global": (
+            (
+                0,
+                7,
+                "void",
+                "wipe",
+                "0:int;1:int,int;2:int,int,int;3:int,int,int,__args;",
+            ),
+            (0, 33, "intlist", "l", ""),
+            (0, 70, "screen", "effect", ""),
+            (
+                0,
+                79,
+                "void",
+                "mask_wipe",
+                "0:int,str;1:int,str,int;2:int,str,int,int;3:int,str,int,int,__args;",
+            ),
+        ),
+        "script": (
+            (0, 3, "void", "init_mwnd_anime_mode", "0:;"),
+            (0, 4, "void", "set_mwnd_anime_mode_off", "0:;"),
+            (0, 8, "void", "ex_set_mwnd_disp_on", "0:;"),
+            (0, 9, "void", "ex_set_mwnd_disp_off", "0:;"),
+            (0, 17, "frameaction", "frame_action", ""),
+        ),
+        "object": ((0, 94, "void", "alloc_child", "0:int;"),),
+        "frameaction": (
+            (0, 0, "void", "start", "0:int,str,__args;"),
+            (0, 1, "void", "end", "0:;"),
+            (0, 2, "counter", "counter", ""),
+        ),
+    },
+    {},
+)
+_PROFILES[20] = replace(
+    _PROFILES[18],
+    elements=_with_returns(
+        _with_returns(
+            tuple(
+                (*row[:7], row[7].partition("-1:")[0])
+                for row in _EARLY_ELEMENTS
+                if (row[1], row[3]) != ("call", "l")
+            ),
+            {("global", "timewait_key")},
+        ),
+        {("syscom", "load"), ("syscom", "quick_load")},
+        "int",
+    ),
+    message_block_names=(),
+    named_int_reference_arguments=frozenset(),
+    early_bytecode=True,
+)
 
 
 LA_NAMES = [
@@ -3627,7 +4021,7 @@ def set_profile(profile=CONST_PROFILE_DEFAULT):
     global CONST_PROFILE, _FORM_CODE, SYSTEM_ELEMENT_DEFS, FORM_SET
     global NAMED_INT_REFERENCE_ARGUMENTS, TNM_Z_LABEL_CNT, LOGICAL_AND_PRECEDENCE
     global ALLOW_PROPERTY_OUT_OF_COMMAND, ALLOW_EMPTY_GLOBAL_PROPERTY
-    global SCENE_STRING_XOR_MULTIPLIER
+    global SCENE_STRING_XOR_MULTIPLIER, EARLY_BYTECODE
     global SEL_GLOBAL_CODE_NAMES, MESSAGE_BLOCK_COMMAND_CODES, READ_FLAG_COMMAND_CODES
     global _PROFILE_ELEMENT_NAMES, SELECTION_BLOCK
 
@@ -3649,6 +4043,7 @@ def set_profile(profile=CONST_PROFILE_DEFAULT):
     LOGICAL_AND_PRECEDENCE = config.logical_and_precedence
     ALLOW_PROPERTY_OUT_OF_COMMAND = config.allow_property_out_of_command
     ALLOW_EMPTY_GLOBAL_PROPERTY = config.allow_empty_global_property
+    EARLY_BYTECODE = config.early_bytecode
     SCENE_STRING_XOR_MULTIPLIER = config.string_xor_multiplier
     SEL_GLOBAL_CODE_NAMES = config.selection_commands
     SELECTION_BLOCK = config.selection_block
