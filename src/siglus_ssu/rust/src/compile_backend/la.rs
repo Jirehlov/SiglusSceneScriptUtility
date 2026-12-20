@@ -377,51 +377,30 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
                 i += 1;
             }
             let name: String = chars[start..i].iter().collect();
-            let z_index = if matches!(name.len(), 2..=4)
-                && name.starts_with('z')
-                && name[1..].chars().all(|c| c.is_ascii_digit())
-            {
-                name[1..]
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|index| *index < codes.z_label_count)
-            } else {
-                None
-            };
+            let (min_digits, max_digits) = codes.z_label_digits;
+            let z_index = name
+                .strip_prefix('z')
+                .filter(|digits| (min_digits..=max_digits).contains(&digits.len()))
+                .and_then(|digits| digits.parse::<usize>().ok())
+                .filter(|index| *index < codes.z_label_count);
+            let idx = *label_map.entry(name).or_insert_with_key(|key| {
+                let idx = label_list.len() as i32;
+                label_list.push(LabelDef {
+                    name: if WITH_SPANS {
+                        key.clone()
+                    } else {
+                        String::new()
+                    },
+                    line: cur_line,
+                });
+                idx
+            });
             if let Some(index) = z_index {
                 opt = index as i32;
-                if let Some(idx) = label_map.get(&name).copied() {
-                    subopt = idx;
-                } else {
-                    subopt = label_list.len() as i32;
-                    let label_name = if WITH_SPANS {
-                        name.clone()
-                    } else {
-                        String::new()
-                    };
-                    label_map.insert(name, subopt);
-                    label_list.push(LabelDef {
-                        name: label_name,
-                        line: cur_line,
-                    });
-                }
+                subopt = idx;
                 codes.z_label
             } else {
-                if let Some(idx) = label_map.get(&name).copied() {
-                    opt = idx;
-                } else {
-                    opt = label_list.len() as i32;
-                    let label_name = if WITH_SPANS {
-                        name.clone()
-                    } else {
-                        String::new()
-                    };
-                    label_map.insert(name, opt);
-                    label_list.push(LabelDef {
-                        name: label_name,
-                        line: cur_line,
-                    });
-                }
+                opt = idx;
                 codes.label
             }
         } else {

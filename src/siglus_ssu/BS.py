@@ -1453,7 +1453,9 @@ class BS:
         s.out_scn["scn"].push_i32(0)
         s.out_scn["scn"].push_i32(_fc(C.FM_VOID))
 
-    def compile(s, piad, plad, psad, pbsd=None, *, read_flag_atoms=None):
+    def compile(
+        s, piad, plad, psad, pbsd=None, *, read_flag_atoms=None, shuffle_strings=None
+    ):
         s.clear_error()
         s.read_flag_atoms = read_flag_atoms
         try:
@@ -1473,7 +1475,10 @@ class BS:
             if pbsd is not None:
                 out_scn["str_list"] = plad["str_list"]
                 order = list(range(len(plad["str_list"])))
-                _MSR.shuffle(order)
+                if shuffle_strings is None:
+                    shuffle_strings = C.SHUFFLE_STRINGS
+                if shuffle_strings:
+                    _MSR.shuffle(order)
                 out_scn["str_sort_index"] = order
             s.out_scn = out_scn
             if not s.bs_ss(psad["root"]):
@@ -1613,7 +1618,7 @@ def compile_one_pipeline(
     t = time.time()
     bs = BS()
     bsd = {}
-    if not bs.compile(iad, lad, mad, bsd):
+    if not bs.compile(iad, lad, mad, bsd, shuffle_strings=ctx.get("shuffle_strings")):
         raise RuntimeError(fmt_err(bs.get_error_code(), bs.get_error_line()))
     if record_time:
         record_stage_time(ctx, "BS", time.time() - t)

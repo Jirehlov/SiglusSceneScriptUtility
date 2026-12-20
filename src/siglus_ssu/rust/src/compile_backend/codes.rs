@@ -9,19 +9,19 @@ pub struct FormValue {
 
 macro_rules! code_table {
     (
-        $table:ident $(, $extra:ident: $extra_type:ty)?;
+        $table:ident $(, $extra:ident: $extra_type:ty)*;
         $value:ty, $lookup:path;
         $($field:ident => $key:literal),+ $(,)?
     ) => {
         pub struct $table {
-            $(pub $extra: $extra_type,)?
+            $(pub $extra: $extra_type,)*
             $(pub $field: $value,)+
         }
 
         impl $table {
             fn from_constants(constants: &CompileConstants) -> Result<Self, String> {
                 Ok(Self {
-                    $($extra: constants.$extra,)?
+                    $($extra: constants.$extra,)*
                     $($field: $lookup(constants, $key)?,)+
                 })
             }
@@ -50,7 +50,7 @@ code_table! {
 }
 
 code_table! {
-    LexCodes, z_label_count: usize; i32, CompileConstants::la;
+    LexCodes, z_label_count: usize, z_label_digits: (usize, usize); i32, CompileConstants::la;
     none => "NONE",
     eof => "EOF",
     assign => "ASSIGN",

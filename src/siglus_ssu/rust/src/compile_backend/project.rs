@@ -1400,7 +1400,7 @@ fn finalize_scene<const FULL_STATS: bool>(
     };
     let string_count = prepared.scene.str_list.len();
     let mut string_order: Vec<usize> = (0..string_count).collect();
-    if string_count > 0 {
+    if config.options.shuffle_strings && string_count > 0 {
         rand.shuffle(&mut string_order);
     }
     let strings = &prepared.scene.str_list;

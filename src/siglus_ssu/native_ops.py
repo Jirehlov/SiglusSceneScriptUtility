@@ -138,6 +138,7 @@ def _native_compile_constants_config():
         "pack_header_fields": list(C.PACK_HDR_FIELDS),
         "pack_header_size": int(C.PACK_HDR_SIZE),
         "z_label_count": int(C.TNM_Z_LABEL_CNT),
+        "z_label_digits": C.Z_LABEL_DIGITS,
         "logical_and_precedence": C.LOGICAL_AND_PRECEDENCE,
         "unary_precedence": C.SA_PRI_MAX,
         "easy_angou_code": bytes(C.EASY_ANGOU_CODE),

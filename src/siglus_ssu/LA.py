@@ -269,30 +269,23 @@ def la_analize(pcad):
             while s[i] == "_" or ("a" <= s[i] <= "z") or ("0" <= s[i] <= "9"):
                 i += 1
             name = s[st:i]
+            idx = label_map.get(name)
+            if idx is None:
+                idx = len(label_list)
+                label_list.append({"name": name, "line": cur_line})
+                label_map[name] = idx
             if (
-                len(name) in (2, 3, 4)
-                and name[0] == "z"
+                name.startswith("z")
+                and C.Z_LABEL_DIGITS[0] <= len(name) - 1 <= C.Z_LABEL_DIGITS[1]
                 and all("0" <= ch <= "9" for ch in name[1:])
-                and int(name[1:]) < C.TNM_Z_LABEL_CNT
+                and (z_index := int(name[1:])) < C.TNM_Z_LABEL_CNT
             ):
                 atom_type = C.LA_T["Z_LABEL"]
-                opt = int(name[1:])
-                idx = label_map.get(name, -1)
-                if idx < 0:
-                    subopt = len(label_list)
-                    label_list.append({"name": name, "line": cur_line})
-                    label_map[name] = subopt
-                else:
-                    subopt = idx
+                opt = z_index
+                subopt = idx
             else:
                 atom_type = C.LA_T["LABEL"]
-                idx = label_map.get(name, -1)
-                if idx < 0:
-                    opt = len(label_list)
-                    label_list.append({"name": name, "line": cur_line})
-                    label_map[name] = opt
-                else:
-                    opt = idx
+                opt = idx
         else:
             for symbol, type_name in _LA_SYMBOLS.get(c, ()):
                 if s.startswith(symbol, i):

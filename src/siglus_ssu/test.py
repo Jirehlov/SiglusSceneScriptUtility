@@ -10,7 +10,6 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict, dataclass
 from itertools import product
 
-from . import CONST_PROFILE_IDS
 from .BS import set_shuffle_seed
 from . import compiler
 from . import pck
@@ -19,6 +18,7 @@ from .common import (
     format_elapsed_seconds as _format_seconds,
     iter_files_by_ext,
     read_siglus_pck_header,
+    read_scn_header,
     read_bytes,
     open_atomic_output,
     split_end_of_options,
@@ -396,7 +396,18 @@ def _compile_payload_with_profile_fallback(
     read_paths=None,
 ):
     attempts = []
-    for allow_invalid, profile in product((False, True), CONST_PROFILE_IDS):
+    z_label_count = None
+    for path in iter_files_by_ext(extract_dir, [".dat"], recursive=False):
+        try:
+            with open(path, "rb") as source:
+                header = read_scn_header(source.read(C.SCN_HDR_SIZE))
+        except OSError:
+            continue
+        if header.get("header_size") == C.SCN_HDR_SIZE:
+            z_label_count = header["z_label_cnt"]
+            break
+    profiles = C.profile_candidates(z_label_count)
+    for allow_invalid, profile in product((False, True), profiles):
         attempt = _compile_payload_attempt(
             original_pck,
             original_blob,

@@ -3257,14 +3257,14 @@ _FLIX_MEMBERS = {
     ),
 }
 
-_FLIX_15_FORMS = _FLIX_FORMS | {
+_FLIX_EXTENDED_FORMS = _FLIX_FORMS | {
     "mobile_appstore_verify": 1000066,
     "mobile_photonchat": 1000067,
     "mobile_photonchatlist": 1000068,
     "mobile_sysui": 1000069,
     "mobile_sysui_chatbox": 1000070,
 }
-_FLIX_15_MEMBERS = {
+_FLIX_EXTENDED_MEMBERS = {
     "global": (
         (1, 32, "keyboard", "keyboard", ""),
         (1, 33, "mobile_sysui", "sysui", ""),
@@ -3611,6 +3611,9 @@ _SELECTION_COMMANDS = (
 )
 
 
+_EARLY_Z_LABEL_COUNT = 100
+
+
 @dataclass(frozen=True, slots=True)
 class _Profile:
     forms: dict[str, int]
@@ -3623,11 +3626,13 @@ class _Profile:
         CD_SEL_BLOCK_END,
     )
     string_xor_multiplier: int = SCENE_STRING_XOR_MULTIPLIER_DEFAULT
+    shuffle_strings: bool = True
     allow_property_out_of_command: bool = False
     allow_empty_global_property: bool = False
     early_bytecode: bool = False
     logical_and_precedence: int = 2
     z_label_count: int = 1000
+    z_label_digits: tuple[int, int] = (1, 3)
     named_int_reference_arguments: frozenset[tuple[str, str, str]] = frozenset()
 
 
@@ -3657,34 +3662,63 @@ _PROFILES[2] = _Profile(
         if row[1] not in _INPUT_FORMS and (row[1], row[3]) not in _INPUT_MEMBERS
     ),
 )
-_PROFILES[3] = replace(
+_PROFILES[14] = replace(
     _PROFILES[2],
-    string_xor_multiplier=0,
-    read_flag_names=tuple(
-        item
-        for item in _PROFILES[2].read_flag_names
-        if item != ("global", "ELM_GLOBAL_KOE")
-    ),
-)
-_PROFILES[4] = replace(
-    _PROFILES[2],
+    z_label_count=_EARLY_Z_LABEL_COUNT,
     elements=_with_returns(
         _PROFILES[2].elements,
         {
             ("global", "wait_wipe"),
             ("global", "koe_wait_key"),
             ("global", "exkoe"),
+            ("counter", "wait_key"),
             ("pcmch", "wait_key"),
             ("pcmch", "wait_fade_key"),
         },
     ),
+    read_flag_names=tuple(
+        item
+        for item in _PROFILES[2].read_flag_names
+        if item != ("global", "ELM_GLOBAL_KOE")
+    ),
+    allow_property_out_of_command=True,
+    logical_and_precedence=1,
     selection_commands=(),
     selection_block=None,
 )
-_PROFILES[5] = replace(
-    _PROFILES[3],
+_PROFILES[4] = replace(
+    _PROFILES[14],
+    read_flag_names=_PROFILES[2].read_flag_names,
+    z_label_digits=(2, 2),
+)
+_PROFILES[6] = replace(
+    _PROFILES[14],
+    string_xor_multiplier=0,
+    shuffle_strings=False,
+    read_flag_names=tuple(
+        item
+        for item in _PROFILES[14].read_flag_names
+        if item != ("global", "ELM_GLOBAL_KOE_PLAY_WAIT")
+    ),
+)
+_PROFILES[3] = replace(
+    _PROFILES[2],
+    z_label_count=_EARLY_Z_LABEL_COUNT,
+    elements=_PROFILES[2].elements
+    + tuple(
+        (*row[:3], EXKOE_VOID_NAME, *row[4:])
+        for row in _PROFILES[14].elements
+        if (row[1], row[3]) == ("global", "exkoe")
+    ),
+)
+_PROFILES[7] = replace(
+    _PROFILES[2],
+    z_label_count=_EARLY_Z_LABEL_COUNT,
+    string_xor_multiplier=0,
+    shuffle_strings=False,
+    read_flag_names=_PROFILES[14].read_flag_names,
     elements=_with_returns(
-        _PROFILES[3].elements,
+        _PROFILES[2].elements,
         {
             ("global", "wait_wipe"),
             ("global", "exkoe"),
@@ -3696,28 +3730,24 @@ _PROFILES[5] = replace(
     ),
     message_block_names=tuple(
         item
-        for item in _PROFILES[3].message_block_names
+        for item in _PROFILES[2].message_block_names
         if item != ("global", "ELM_GLOBAL_RUBY")
     ),
 )
-_PROFILES[6] = replace(_PROFILES[2], allow_property_out_of_command=True)
-_PROFILES[7] = replace(
-    _PROFILES[4],
-    elements=_with_returns(_PROFILES[4].elements, {("counter", "wait_key")}),
+_PROFILES[15] = replace(
+    _PROFILES[7],
+    forms=_PROFILES[7].forms | {"intlistref": 11, "frameaction": 1212},
+    elements=_with_returns(_PROFILES[7].elements, {("pcmch", "wait_key")}),
+    selection_commands=(),
+    selection_block=None,
     allow_property_out_of_command=True,
-    logical_and_precedence=1,
-    z_label_count=100,
-)
-_PROFILES[8] = replace(
-    _PROFILES[5],
-    forms=_PROFILES[5].forms | {"intlistref": 11, "frameaction": 1212},
-    allow_property_out_of_command=True,
-    z_label_count=100,
     named_int_reference_arguments=frozenset(
         {("global", "wipe", "key_skip"), ("global", "mask_wipe", "key_skip")}
     ),
 )
-_PROFILES[9] = replace(
+_PROFILES[11] = replace(_PROFILES[2], allow_property_out_of_command=True)
+_PROFILES[12] = replace(_PROFILES[0], allow_empty_global_property=True)
+_PROFILES[17] = replace(
     _PROFILES[2],
     elements=tuple(
         (ET_PROPERTY, "global", "worldlist", "world", 0, 0, 47, "")
@@ -3726,9 +3756,16 @@ _PROFILES[9] = replace(
         for row in _PROFILES[2].elements
     ),
 )
-_PROFILES[10] = replace(
+_PROFILES[5] = replace(
     _PROFILES[0],
     forms=_FLIX_FORMS,
+    elements=_FLIX_ELEMENTS + _flix_purchase_query("check_item_in_hand"),
+)
+_PROFILES[9] = replace(_PROFILES[5], selection_block=None)
+_PROFILES[16] = replace(_PROFILES[9], z_label_count=_EARLY_Z_LABEL_COUNT)
+_PROFILES[10] = replace(_PROFILES[5], selection_block=(CD_SEL_BLOCK_START, None))
+_PROFILES[8] = replace(
+    _PROFILES[5],
     elements=_FLIX_ELEMENTS
     + _flix_purchase_query("check_item_in_hand_v2")
     + (
@@ -3737,20 +3774,12 @@ _PROFILES[10] = replace(
         (1, "mobile_googleplay", "str", "acknowledge_item_error_msg", 0, 0, 29, "0:;"),
     ),
 )
-_PROFILES[11] = replace(_PROFILES[0], allow_empty_global_property=True)
-_PROFILES[14] = replace(
-    _PROFILES[0],
-    forms=_FLIX_FORMS,
-    elements=_FLIX_ELEMENTS + _flix_purchase_query("check_item_in_hand"),
-)
-_PROFILES[12] = replace(_PROFILES[14], selection_block=None)
-_PROFILES[13] = replace(_PROFILES[14], selection_block=(CD_SEL_BLOCK_START, None))
-_PROFILES[15] = replace(
-    _PROFILES[10],
-    forms=_FLIX_15_FORMS,
+_PROFILES[13] = replace(
+    _PROFILES[8],
+    forms=_FLIX_EXTENDED_FORMS,
     elements=_override_elements(
         _with_returns(
-            _PROFILES[10].elements,
+            _PROFILES[8].elements,
             {
                 ("mobile_googleplay", "check_item_in_hand_v2"),
                 ("mobile_googleplay", "get_item_info"),
@@ -3759,8 +3788,8 @@ _PROFILES[15] = replace(
             },
             "int",
         ),
-        _FLIX_15_FORMS,
-        _FLIX_15_MEMBERS,
+        _FLIX_EXTENDED_FORMS,
+        _FLIX_EXTENDED_MEMBERS,
         {
             ("intevent", "turn"): "1=attenuation=int,3=sync=int;",
             ("intevent", "yure"): "3=sync=int;",
@@ -3787,35 +3816,9 @@ _PROFILES[15] = replace(
         },
     ),
 )
-_PROFILES[16] = replace(_PROFILES[7], read_flag_names=_PROFILES[3].read_flag_names)
-_PROFILES[17] = replace(
-    _PROFILES[16],
-    string_xor_multiplier=0,
-    read_flag_names=tuple(
-        item
-        for item in _PROFILES[16].read_flag_names
-        if item != ("global", "ELM_GLOBAL_KOE_PLAY_WAIT")
-    ),
-)
-_PROFILES[18] = replace(
-    _PROFILES[8],
-    elements=_with_returns(_PROFILES[8].elements, {("pcmch", "wait_key")}),
-    selection_commands=(),
-    selection_block=None,
-)
-_PROFILES[19] = replace(
-    _PROFILES[2],
-    z_label_count=100,
-    elements=_PROFILES[2].elements
-    + tuple(
-        (*row[:3], EXKOE_VOID_NAME, *row[4:])
-        for row in _PROFILES[4].elements
-        if (row[1], row[3]) == ("global", "exkoe")
-    ),
-)
 _EARLY_ELEMENTS = _override_elements(
-    _PROFILES[18].elements,
-    _PROFILES[18].forms,
+    _PROFILES[15].elements,
+    _PROFILES[15].forms,
     {
         "global": (
             (
@@ -3851,8 +3854,8 @@ _EARLY_ELEMENTS = _override_elements(
     },
     {},
 )
-_PROFILES[20] = replace(
-    _PROFILES[18],
+_PROFILES[18] = replace(
+    _PROFILES[15],
     elements=_with_returns(
         _with_returns(
             tuple(
@@ -4017,11 +4020,19 @@ def _sanitize_ident(s):
     return t
 
 
+def profile_candidates(z_label_count):
+    return sorted(
+        _runtime.CONST_PROFILE_IDS,
+        key=lambda n: _PROFILES[n].z_label_count != z_label_count,
+    )
+
+
 def set_profile(profile=CONST_PROFILE_DEFAULT):
     global CONST_PROFILE, _FORM_CODE, SYSTEM_ELEMENT_DEFS, FORM_SET
-    global NAMED_INT_REFERENCE_ARGUMENTS, TNM_Z_LABEL_CNT, LOGICAL_AND_PRECEDENCE
+    global NAMED_INT_REFERENCE_ARGUMENTS, LOGICAL_AND_PRECEDENCE
+    global Z_LABEL_DIGITS, TNM_Z_LABEL_CNT
     global ALLOW_PROPERTY_OUT_OF_COMMAND, ALLOW_EMPTY_GLOBAL_PROPERTY
-    global SCENE_STRING_XOR_MULTIPLIER, EARLY_BYTECODE
+    global SCENE_STRING_XOR_MULTIPLIER, SHUFFLE_STRINGS, EARLY_BYTECODE
     global SEL_GLOBAL_CODE_NAMES, MESSAGE_BLOCK_COMMAND_CODES, READ_FLAG_COMMAND_CODES
     global _PROFILE_ELEMENT_NAMES, SELECTION_BLOCK
 
@@ -4039,12 +4050,14 @@ def set_profile(profile=CONST_PROFILE_DEFAULT):
     SYSTEM_ELEMENT_DEFS = list(config.elements)
     FORM_SET = _FORM_CODE.keys() - {FM___ARGS, FM___ARGSREF}
     NAMED_INT_REFERENCE_ARGUMENTS = config.named_int_reference_arguments
+    Z_LABEL_DIGITS = config.z_label_digits
     TNM_Z_LABEL_CNT = config.z_label_count
     LOGICAL_AND_PRECEDENCE = config.logical_and_precedence
     ALLOW_PROPERTY_OUT_OF_COMMAND = config.allow_property_out_of_command
     ALLOW_EMPTY_GLOBAL_PROPERTY = config.allow_empty_global_property
     EARLY_BYTECODE = config.early_bytecode
     SCENE_STRING_XOR_MULTIPLIER = config.string_xor_multiplier
+    SHUFFLE_STRINGS = config.shuffle_strings
     SEL_GLOBAL_CODE_NAMES = config.selection_commands
     SELECTION_BLOCK = config.selection_block
     elements = {}

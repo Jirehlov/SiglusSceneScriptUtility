@@ -961,6 +961,7 @@ def _native_compile_config(
             "set_shuffle": str(initial_seed) if force_serial_compile else None,
             "gei": bool(args.gei),
             "force_serial_compile": bool(force_serial_compile),
+            "shuffle_strings": ctx["shuffle_strings"],
         },
         "context": {
             "gameexe_ini": ctx.get("gameexe_ini"),
@@ -1106,7 +1107,7 @@ def _parse_compile_args(
         "--set-shuffle",
         dest="set_shuffle",
         help=(
-            "Set initial MSVC-compatible shuffle seed for per-script string table order. "
+            "Enable string-table shuffling and set the initial MSVC-compatible seed. "
             "Accepts decimal or 0x... (default: 1; implies --serial)."
         ),
     )
@@ -1473,6 +1474,7 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
         "tmp_path": tmp,
         "out_path": outputs.staging if outputs is not None else "",
         "check": a.check,
+        "shuffle_strings": C.SHUFFLE_STRINGS or user_seed is not None or test_shuffle,
         "scene_pck": scene_pck,
         "gameexe_ini": gei_ini,
         "exe_el_key": exe_el_key,

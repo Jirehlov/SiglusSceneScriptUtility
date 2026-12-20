@@ -86,6 +86,7 @@ pub struct CompileConstants {
     pub pack_header_fields: Vec<String>,
     pub pack_header_size: usize,
     pub z_label_count: usize,
+    pub z_label_digits: (usize, usize),
     pub logical_and_precedence: i32,
     pub unary_precedence: i32,
     pub easy_angou_code: Vec<u8>,
@@ -157,6 +158,7 @@ pub struct CompileOptions {
     pub initial_seed: u32,
     pub gei: bool,
     pub force_serial_compile: bool,
+    pub shuffle_strings: bool,
 }
 
 #[derive(FromPyObject)]

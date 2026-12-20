@@ -122,8 +122,8 @@ Place global options before `--`, on either side of the mode flag. Both `--const
 | `-V`, `--version`, `version` | Print `siglus-ssu <version>` and exit (`siglus-ssu version` and `-V`/`--version` anywhere before `--` are accepted). |
 | `--legacy` | Use the Python compiler for `-c` and for recompilation during `test`. Rust helpers for LZSS, XOR and disassembly remain available. |
 | `--legacy-full` | Disable all Rust native acceleration (implicitly enables `--legacy`) and run pure Python end-to-end. |
-| `--const-profile N` | Select the engine constant profile (`0`–`20`, default `0`). See [Section 4](#4-engine-constant-profiles---const-profile). Incompatible with `-c --tmp`; disables automatic profile fallback in `test`; mandatory for `test --decompile`. |
-| `--string-xor-multiplier N` | Override the per-index scene string table XOR multiplier (`0`..`0xFFFF`, decimal or `0x` hex). Defaults to `0` for profiles `3`, `5`, `8`, `17`, `18`, `20` and `0x7087` for all others; see [details below](#--string-xor-multiplier-details). |
+| `--const-profile N` | Select the engine constant profile (`0`–`18`, default `0`). See [Section 4](#4-engine-constant-profiles---const-profile). Incompatible with `-c --tmp`; disables automatic profile fallback in `test`; mandatory for `test --decompile`. |
+| `--string-xor-multiplier N` | Override the per-index scene string table XOR multiplier (`0`..`0xFFFF`, decimal or `0x` hex). Defaults to `0` for profiles `6`, `7`, `15`, and `18` and `0x7087` for all others; see [details below](#--string-xor-multiplier-details). |
 | `--` | After a mode (and any required sub-action), treat all subsequent arguments as positional (e.g., `siglus-ssu test -- --sample.pck`). All options must precede `--`; if an **option argument** starts with `-`, use an absolute path or prefix `./`. |
 
 ### `--string-xor-multiplier` Details
@@ -224,34 +224,35 @@ The table summarizes changes from each reference profile. See [const.py](src/sig
 | `0` | `1` | Adds `syscom.msg_back_get_chr_no`, `syscom.msg_back_get_koe_no`, `syscom.msg_back_get_message`, `syscom.msg_back_get_name`. | Modern SiglusEngine; **default profile**. |
 | `1` | `2` | Adds forms `joypad=1530`, `joystick=1540`, `joytrigger=1550`, `keyboard=1560` along with keyboard/gamepad input, button-query, and gamepad-mode interfaces; renames `keylist.clear`, `keylist.next`, `keylist.wait`, `keylist.wait_force` to `__clear`, `__next`, `__wait`, `__wait_force` on the same type. | Official engine `1.1.140.4`. |
 | `2` | — | Uses baseline rules above and legacy `keylist` member names, without Profile `1`'s added forms and input interfaces. | Official engine `1.1.137.0`. |
-| `3` | `2` | Plain UTF-16LE scene strings (default XOR multiplier `0`); `global.koe` does not allocate a read flag. | *TheGodofDeath HD*. |
-| `4` | `2` | Changes return form from `int` to `void` for `global.wait_wipe`, `global.koe_wait_key`, `global.exkoe`, `pcmch.wait_key`, `pcmch.wait_fade_key`; omits selection blocks and selection-command expression restrictions. | Original *Rewrite*. |
-| `5` | `3` | Changes return form from `int` to `void` for `global.wait_wipe`, `global.exkoe`, `global.exkoe_play_wait_key`, `counter.wait_key`, `pcmch.wait_fade_key`, `mov.play_wait_key`; omits message-block insertion before `global.ruby`. | *nanami* / *Kisaragi* (キサラギ). |
-| `6` | `2` | Allows declaring call-local `property` outside `command` bodies. | *Karumaruka*. |
-| `7` | `4` | Changes `counter.wait_key` to `void`; allows call-local `property` outside `command`; places `&&` and `\|\|` at equal precedence (left-to-right); caps z-labels at `#z0`–`#z99` (limit 100). | *Rurumi* / *Yamiiro*. |
-| `8` | `5` | Uses type codes `frameaction=1212` and `intlistref=11`; allows call-local `property` outside `command`; caps z-labels at `#z0`–`#z99`; preserves integer variable references for `global.wipe(key_skip=...)` and `global.mask_wipe(key_skip=...)` (other integer expressions still pass by value). | *Rewrite* early trial. |
-| `9` | `2` | Assigns element code `47` to `global.world` property of form `worldlist`, replacing `global.msgbtn`. | *Rewrite Harvest festa!*. |
-| `10` | `14` | Uses `googleplay.check_item_in_hand_v2` and its `_result`, `_status`, and `_error_msg` members at the same codes as the earlier names. Adds `acknowledge_item`, `acknowledge_item_status`, and `acknowledge_item_error_msg`. Keeps both selection markers. | *FlixEngine*, *LOOPERS*, later builds of *Summer Pockets*, *LUNARiA*, and *Summer Pockets REFLECTION BLUE* for Android. |
-| `11` | `0` | Allows an empty global `#property` declaration to reserve an `int` property slot named `U+0000` (decompiler also emits an empty `#property`). | *星逢のプリズムギア*. |
-| `12` | `14` | Omits both `CD_SEL_BLOCK_START` and `CD_SEL_BLOCK_END`. Selection-command expression restrictions still apply. | *FlixEngine*, *Little Busters! SS* Vol. 1–3, *planetarian* for iOS 1.0.0–1.0.1 (Japanese). |
-| `13` | `14` | Emits `CD_SEL_BLOCK_START` only. Selection-command expression restrictions still apply. | *FlixEngine*, *Little Busters! SS* Vol. 4, *planetarian* for iOS 1.0.2 (Japanese and English). |
-| `14` | `0` | Adds 64 mobile forms and the shared FlixEngine interfaces described below. Uses `googleplay.check_item_in_hand` and its `_result`, `_status`, and `_error_msg` members. Emits both `CD_SEL_BLOCK_START` and `CD_SEL_BLOCK_END`. | *FlixEngine*, *Little Busters! SS* Vol. 5, *planetarian* for iOS 1.0.3 (Japanese and English), the *Angel Beats! -Operation Wars-* iOS downloader, *Rewrite Ignis Memoria* for Android, the 2019 mobile release of *Summer Pockets*, and *Summer Pockets REFLECTION BLUE* for iOS. |
-| `15` | `10` | Changes the return type of `googleplay` commands `check_item_in_hand_v2`, `get_item_info`, `purchase_item`, and `use_item` from `void` to `int`. Changes the `keyboard` code and some JSON interfaces. Adds five mobile forms and extends the UI, resource, App Store verification, and Photon Chat interfaces. | *FlixEngine*, the *偽りのアリス* launcher and main archive. |
-| `16` | `7` | `global.koe` does not allocate a read flag. | *Rewrite* Trial Ver. 2.00. |
-| `17` | `16` | Stores scene strings in plain UTF-16LE (XOR multiplier `0`). `global.koe_play_wait` also omits the read flag. | *ムコ取り十番勝負！* |
-| `18` | `8` | `pcmch.wait_key` returns `void`. Omits selection blocks and selection-command expression restrictions. | *姫剣士エステル* Trial. |
-| `19` | `2` | Limits z-labels to `#z0`–`#z99`. Accepts both observed return forms of the same `global.exkoe` command code. The decompiler uses `exkoe` for `int` and the utility-defined alias `exkoe_void` for `void`. | *異種族の虜姫* Trial. |
-| `20` | `18` | Uses early bytecode with positional arguments only, direct references to call-local properties, global `l`, and no automatic message blocks. Changes the signatures or codes of wipe, frame action, window, wait, child allocation and load commands. | *メアメアメアSP* Trial. |
+| `3` | `2` | Uses 100 Z-label slots. Accepts both observed return forms of the same `global.exkoe` command code. The decompiler uses `exkoe` for `int` and the utility-defined alias `exkoe_void` for `void`. | Later 100-slot builds, including *はつゆきパズル*, *ましろサマー*, and the *異種族の虜姫* trial. |
+| `4` | `14` | Allocates a read flag for `global.koe`. Requires two digits for Z-labels (`#z00`–`#z99`). | Original *Rewrite*, *Rurumi*, *Yamiiro*, *ChihayaRolling*. |
+| `5` | `0` | Adds 64 mobile forms and the shared FlixEngine interfaces described below. Uses `googleplay.check_item_in_hand` and its `_result`, `_status`, and `_error_msg` members. Emits both `CD_SEL_BLOCK_START` and `CD_SEL_BLOCK_END`. | *FlixEngine*, *Little Busters! SS* Vol. 5, *planetarian* for iOS 1.0.3 (Japanese and English), the *Angel Beats! -Operation Wars-* iOS downloader, *Rewrite Ignis Memoria* for Android, the 2019 mobile release of *Summer Pockets*, and *Summer Pockets REFLECTION BLUE* for iOS. |
+| `6` | `14` | Stores plain UTF-16LE strings in source order (default XOR multiplier `0`). `global.koe_play_wait` also omits the read flag. | *ムコ取り十番勝負！*, *TheGodofDeath HD*, *ChihayaRolling WE Ver. 1.01*. |
+| `7` | `2` | Uses 100 Z-label slots. Stores plain UTF-16LE strings in source order (default XOR multiplier `0`). `global.koe` allocates no read flag. Changes return form from `int` to `void` for `global.wait_wipe`, `global.exkoe`, `global.exkoe_play_wait_key`, `counter.wait_key`, `pcmch.wait_fade_key`, `mov.play_wait_key`. Omits message-block insertion before `global.ruby`. | *nanami* / *Kisaragi* (キサラギ). |
+| `8` | `5` | Uses `googleplay.check_item_in_hand_v2` and its `_result`, `_status`, and `_error_msg` members at the same codes as the earlier names. Adds `acknowledge_item`, `acknowledge_item_status`, and `acknowledge_item_error_msg`. Keeps both selection markers. | *FlixEngine*, *LOOPERS*, later builds of *Summer Pockets*, *LUNARiA*, and *Summer Pockets REFLECTION BLUE* for Android. |
+| `9` | `5` | Uses 1000 Z-label slots. Omits both `CD_SEL_BLOCK_START` and `CD_SEL_BLOCK_END`. Selection-command expression restrictions still apply. | *FlixEngine*, *Little Busters! SS* Vol. 1–3. |
+| `10` | `5` | Emits `CD_SEL_BLOCK_START` only. Selection-command expression restrictions still apply. | *FlixEngine*, *Little Busters! SS* Vol. 4, *planetarian* for iOS 1.0.2 (Japanese and English). |
+| `11` | `2` | Allows declaring call-local `property` outside `command` bodies. | *Karumaruka*. |
+| `12` | `0` | Allows an empty global `#property` declaration to reserve an `int` property slot named `U+0000` (decompiler also emits an empty `#property`). | *星逢のプリズムギア*. |
+| `13` | `8` | Changes the return type of `googleplay` commands `check_item_in_hand_v2`, `get_item_info`, `purchase_item`, and `use_item` from `void` to `int`. Changes the `keyboard` code and some JSON interfaces. Adds five mobile forms and extends the UI, resource, App Store verification, and Photon Chat interfaces. | *FlixEngine*, the *偽りのアリス* launcher and main archive. |
+| `14` | `2` | Uses 100 Z-label slots. `global.wait_wipe`, `global.koe_wait_key`, `global.exkoe`, `counter.wait_key`, `pcmch.wait_key`, and `pcmch.wait_fade_key` return `void`. Omits selection blocks and selection-command expression restrictions. `global.koe` allocates no read flag. Allows call-local `property` outside `command`. Gives `&&` and `\|\|` equal precedence with left-to-right evaluation. | *Rewrite* Trial Ver. 2.00. |
+| `15` | `7` | Uses type codes `frameaction=1212` and `intlistref=11`. Allows call-local `property` outside `command`. Preserves integer variable references for `global.wipe(key_skip=...)` and `global.mask_wipe(key_skip=...)`. Other integer expressions still pass by value. `pcmch.wait_key` returns `void`. Omits selection blocks and selection-command expression restrictions. | *姫剣士エステル* trial, early *Rewrite* trial. |
+| `16` | `9` | Reduces the Z-label table to 100 slots. Omits selection markers and retains selection-command expression restrictions. | *FlixEngine*, *planetarian* for iOS 1.0.0–1.0.1 (Japanese). |
+| `17` | `2` | Assigns element code `47` to `global.world` property of form `worldlist`, replacing `global.msgbtn`. | *Rewrite Harvest festa!*. |
+| `18` | `15` | Uses early bytecode with positional arguments only, direct references to call-local properties, global `l`, and no automatic message blocks. Changes the signatures or codes of wipe, frame action, window, wait, child allocation and load commands. | *メアメアメアSP* Trial. |
 
-Profiles `16`–`20` describe observed script and bytecode conventions. Their official engine versions are unknown. Profile `19` preserves mixed return forms when recompiling decompiled source. Embedded sources that use `exkoe` for both forms cannot distinguish them. In profile `20`, `CD_COMMAND` omits the named argument count and IDs, and `CD_ASSIGN` omits the argument list ID. The disassembler reports these missing counts and IDs as zero.
+**Choosing a SiglusEngine profile.** Profile numbers reflect the order used by `test` and may change between releases. The reference column shows which definitions each profile reuses. Profiles `1` and `2` correspond to known official releases. Other profiles describe observed script and bytecode features. Their exact version relationships remain uncertain.
 
-**Choosing a FlixEngine profile.** Scripts and bytecode suggest the sequence `12 → 13 → 14 → 10`. Profile `15` is a variant of `10`. The utility assigns these numbers. Official engine versions and branch relationships are unknown. Selection markers distinguish the first three stages. With both markers, choose `14` if the source uses `check_item_in_hand`. For `check_item_in_hand_v2`, check the return type in the bytecode. Use `10` for `void` or `15` for `int`. The four query codes alone cannot distinguish these three profiles. Without these clues, a script can match several profiles.
+- Early profile `18` accepts positional arguments only. `CD_COMMAND` omits the named argument count and IDs, and `CD_ASSIGN` omits the argument list ID. The disassembler reports the omitted counts and IDs as zero.
+- For 100-slot SiglusEngine builds, compare string order, read flags, and command signatures. Profiles `6`, `7`, `15`, and `18` store strings in source order. Profiles `3`, `4`, and `14` shuffle them by default. Relative to `14`, profile `4` adds a read flag for `global.koe` and requires two digits for Z-labels. Profile `3` uses the logical operator precedence of `2`. Embedded sources that use `exkoe` for both return forms cannot distinguish them.
 
-Profiles `12`, `13`, `14`, and `10` share the observed UI, touch, animation, map, JSON, network, store, and resource interfaces outside those billing differences. Profile `15` changes the meaning of some codes. For example, mobile member `11` of `json` changes from `table_add_value` to `list_add_int_value`. The `mobile_*` form names and numeric IDs are internal placeholders. Shared definitions do not establish when an interface first shipped. Mobile definitions take precedence over desktop names and codes. For example, `system` code `0x11` queries the Android app version code, `get_calendar` and `get_unix_time` move to mobile codes, and `message_box` returns `int` and accepts `title_str`, `ok_str`, `cancel_str`, and `is_cancel`.
+**Choosing a FlixEngine profile.** Scripts and bytecode suggest the sequence `16 → 9 → 10 → 5 → 8`, with `13` as a variant of `8`. For selection commands without block markers, check `z_label_cnt` in the DAT header. Use `16` for 100 slots or `9` for 1000. With only the start marker, use `10`. With both markers, use `5` if the source calls `check_item_in_hand`. For `check_item_in_hand_v2`, check the return type in the bytecode. Use `8` for `void` or `13` for `int`. The four query codes alone cannot distinguish these three profiles. Without these clues, a script can match several profiles.
 
-For both the launcher and the main archive, use `--const-profile 14 test --decompile` for *Rewrite Ignis Memoria* on Android and `--const-profile 15 test --decompile` for *偽りのアリス*. The embedded sources in both games refer to missing build definitions.
+Profiles `16`, `9`, `10`, `5`, and `8` share the observed UI, touch, animation, map, JSON, network, store, and resource interfaces outside those billing differences. Profile `13` changes the meaning of some codes. For example, mobile member `11` of `json` changes from `table_add_value` to `list_add_int_value`. The `mobile_*` form names and numeric IDs are internal placeholders. Shared definitions do not establish when an interface first shipped. Mobile definitions take precedence over desktop names and codes. For example, `system` code `0x11` queries the Android app version code, `get_calendar` and `get_unix_time` move to mobile codes, and `message_box` returns `int` and accepts `title_str`, `ok_str`, `cancel_str`, and `is_cancel`.
 
-> **Automatic profile selection** — For a `.pck` with embedded sources, run `siglus-ssu test Scene.pck` without `--const-profile`. It tries profiles `0`–`20` in order and reports the first one that reproduces the payload. Several profiles can match the same archive.
+For both the launcher and the main archive, use `--const-profile 5 test --decompile` for *Rewrite Ignis Memoria* on Android and `--const-profile 13 test --decompile` for *偽りのアリス*. The embedded sources in both games refer to missing build definitions.
+
+> **Automatic profile selection.** For archives with embedded sources, run `siglus-ssu test Scene.pck`. The utility tries profiles matching the Z-label capacity in the first readable scene DAT header before the remaining profiles. It tries each group in ascending profile order, starting with `3` for 100 slots or `0` for 1000. If the capacity is unknown, it tries all profiles in ascending order. It stops at the first payload match. To check for a byte-for-byte match, specify a profile and use `test --serial`.
 
 ---
 
@@ -286,7 +287,7 @@ siglus-ssu -c --test-shuffle [seed0] [--set-shuffle SEED] [--csv <seed_csv>] [--
 | `--no-lzss` | Official "easy link" mode: disables scene LZSS compression and omits OS source chunks while retaining outer encryption. Incompatible with `--tmp`. |
 | `--serial` | Compile `.ss` scenes sequentially while packaging/linking may still use multiple workers. Takes precedence over `--max-workers`. |
 | `--max-workers N` | Cap parallel **scene compilation** to a positive integer `N` workers (packaging/linking independently uses the default `max(1, min(CPU // 2, 16))`). When omitted, both compilation and packaging use defaults and the Rust backend shares worker pools during prepacking; the Python backend is capped at `61` on Windows. |
-| `--set-shuffle SEED` | Set the initial 32-bit MSVCRand seed for `.dat` string-table shuffling (`0`–`0xFFFFFFFF`, decimal or hex, default `1`); implies `--serial`. Incompatible with `--tmp`. |
+| `--set-shuffle SEED` | Enable scene string shuffling and set the initial MSVCRand seed (`0`–`0xFFFFFFFF`, decimal or hex). Implies `--serial`. Incompatible with `--tmp`. |
 | `--tmp <tmp_dir>` | Reuse a directory for incremental builds (protected by `_compile.lockdir` per [Section 2](#path-case-policy-write-safety-and-lock-directories); never share concurrently). Invalidates the cache on version, serial/parallel mode, encoding, `--allow-invalid`, `--string-xor-multiplier`, constant-table, or `.inc` changes; serial builds recompile from the first modified scene onward to preserve the shuffle chain, and compressed/encrypted unchanged OS source chunks are reused. Incompatible with `--check`, `--debug`, `--dat-repack`, `--no-angou`, `--no-lzss`, `--set-shuffle`, `--test-shuffle`, `--csv`, `--gei`, and global `--const-profile`. |
 | `--test-shuffle [seed0]` | Search up to `2^31` candidate seeds from `seed0` (default `0`, or `--set-shuffle` value if `seed0` is omitted) capped at `0xFFFFFFFF` (32-bit seeds differing only in the top bit yield identical shuffles) to find a continuous seed chain matching string order across all reference `.dat` files in `<test_dir>` (matched by fixed path case policy per [Section 2](#path-case-policy-write-safety-and-lock-directories)). Takes three positional paths `<input_dir> <output_pck\|output_dir> <test_dir>`; publishes neither PCK nor CSV if no chain matches. Incompatible with `--check`, `--tmp`, `--gei`, `--dat-repack`. |
 | `--csv <seed_csv>` | With `--test-shuffle`, write per-object seed results alongside the linked `.pck` (`object,initial_seed,initial_seed_hex,final_seed,final_seed_hex,matched`; whitespace in path is preserved; directory target writes `test_shuffle_seeds.csv`). Incompatible with `--tmp`. |
@@ -295,6 +296,7 @@ siglus-ssu -c --test-shuffle [seed0] [--set-shuffle SEED] [--csv <seed_csv>] [--
 #### Statistics and Notes
 
 - **Compiling Stats**: Prints stage timings (compilation and compression stages may overlap), `inc_files`, `scene_files` (total), and `compiled_scene_files` (actually rebuilt), plus preprocessing, statement, expression, string, macro-usage, read-flag, and binary-size stats for full builds, and an `暗号.dat` summary when used.
+- Profiles `6`, `7`, `15`, and `18` store scene strings in source order by default. Other profiles shuffle them with a default seed of `1`. Using `--serial` alone preserves the profile setting. Both `--set-shuffle` and `--test-shuffle` explicitly enable shuffling. The `--string-xor-multiplier` option controls string XOR independently.
 - **To reproduce a `--test-shuffle` result**, pass the matching `seed` printed on success to `--set-shuffle`. With `--csv`, the first data row also records this value as `initial_seed`.
 - **Scene-name casing**: Runtime `.pck` scene-name tables follow the official compiler in folding ASCII letters only, preserving non-ASCII characters (such as fullwidth `ＥＤ`); embedded OS filenames preserve original spelling.
 
@@ -882,7 +884,7 @@ siglus-ssu --const-profile N test --decompile [--serial] [--report-json FILE] <i
 
 #### Rules and Result Statuses
 
-- **Default (embedded-source round-trip)**: `.pck` archives without a declared OS section report `SKIP`; declared-but-unreadable/empty OS sections report `FAIL`. Without an explicit `--const-profile`, tries `0`–`20` sequentially and retries failed attempts with `--charset utf8 --allow-invalid`; an explicit `--const-profile` tests only that profile with no fallback and is required to enable `--allow-invalid` (UTF-8 replacement decoding on embedded sources). Explicit `--string-xor-multiplier` applies to all attempts.
+- **Default mode (embedded sources).** A missing OS section produces `SKIP`. An unreadable or empty declared OS section produces `FAIL`. Without `--const-profile`, the utility follows the [profile selection rules](#4-engine-constant-profiles---const-profile). If all attempts fail, it retries in the same order with `--charset utf8 --allow-invalid`. An explicit profile disables fallback and permits `--allow-invalid` for UTF-8 replacement decoding. An explicit `--string-xor-multiplier` applies to all attempts.
 - **`--decompile` round-trip**: Requires an **explicit `--const-profile N`** (disallows `--allow-invalid`); rebuilds decompiled sources with `--charset utf8 --no-lzss` and checks payload equivalence (`PAYLOAD_SAME` on success).
 - **`--serial`**: Disable parallel scene compilation during rebuild (compile scenes sequentially).
 - **`--report-json FILE`** (or `--report-json=FILE`): Writes `{"decompile": bool, "results": [...]}` JSON (`path`, `status`, `detail`, `elapsed`, `timings`, `profile`, `allow_invalid`, `compile_backend`; last three are `null` on failure/skip). Must not overwrite any input `.pck` or key file.
@@ -911,7 +913,7 @@ While faithfully matching official SiglusEngine behavior, `siglus-ssu` has the f
 
 ## 7. SiglusSS Language Specification
 
-This section defines the **definition-level SiglusSS specification** implemented identically by both `siglus-ssu` compiler backends and the LSP. Built-in forms, element codes, command signatures, `#z` limits, default string XOR multipliers, selection restrictions, and profile syntax flags come from the selected `--const-profile` (`0`–`20`); see [const.py](src/siglus_ssu/const.py) and [Section 4](#4-engine-constant-profiles---const-profile).
+This section defines the **definition-level SiglusSS specification** implemented identically by both `siglus-ssu` compiler backends and the LSP. Built-in forms, element codes, command signatures, `#z` limits, default string XOR multipliers, selection restrictions, and profile syntax flags come from the selected `--const-profile` (`0`–`18`); see [const.py](src/siglus_ssu/const.py) and [Section 4](#4-engine-constant-profiles---const-profile).
 
 ### 7.1 Source Files, Encoding, and Preprocessing
 
@@ -921,7 +923,7 @@ This section defines the **definition-level SiglusSS specification** implemented
   1. Stripping comments and folding ASCII characters outside quoted literals to lowercase;
   2. Resolving conditional directives (`#ifdef` / `#elseifdef` / `#else` / `#endif`) and extracting scene-local declarations between `#inc_start` and `#inc_end`;
   3. Parsing those scene-local declarations and expanding all text replacements and macro invocations across the remaining scene text;
-  4. Lexing (LA), parsing (SA), form/semantic validation (MA), bytecode and MSVCRand-shuffled/indexed-XOR string emission (BS), and directory-wide verification that every global `#command` has one definition (global link).
+  4. Lexing (LA), parsing (SA), form and semantic validation (MA), bytecode and string table emission according to the profile and compiler options (BS), and directory-wide verification that every global `#command` has one definition (global link).
 - **Comment rules**:
   - `;` and `//` start single-line comments to end of line;
   - `/* ... */` removes a **non-nesting** block comment while preserving line breaks so line numbers remain intact; text before and after a block comment concatenates directly; `/*/` closes an empty block comment;
@@ -965,9 +967,9 @@ if  elseif  else  for  while  continue  break  switch  case  default
 
 #### Labels and Z-Labels
 
-- A `#z` prefix followed by 1 to 3 digits whose decimal value is strictly below the profile cap (`100` in profiles `7`, `8`, and `16`–`20`, `1000` in all others) lexes as **`Z_LABEL`**; all other matches of `label` (including bare `#`, `#start`, `#z1000`, `#z1234`) lex as ordinary **`LABEL`**.
-- Z-label **definitions** allocate numeric slots, so `#z1` and `#z01` conflict on definition; label **references** resolve by full ASCII-lowercased spelling.
-- Every scene **must define z-label slot `0` (e.g., `#z0`)**; all definitions in a scene must be unique, and all references must resolve within that scene.
+- Profiles `3`, `4`, `6`, `7`, `14`–`16`, and `18` have 100 Z-label slots numbered `0`–`99`. Other profiles have 1000 slots numbered `0`–`999`. The lexer recognizes `#z` followed by one to three digits as **`Z_LABEL`** when the number is in range. Only profile `4` requires exactly two digits, so `#z01` is a Z-label there and `#z1` and `#z001` are ordinary labels. All other spellings matching `label` are ordinary **`LABEL`** tokens.
+- Z-label **definitions** occupy numeric slots. In profiles that accept multiple widths, defining both `#z1` and `#z01` causes a conflict. Label **references** resolve by full ASCII-lowercased spelling.
+- Every scene **must define z-label slot `0` (e.g., `#z00`)**; all definitions in a scene must be unique, and all references must resolve within that scene.
 
 #### Integer, Character, and String Literals
 
@@ -1021,7 +1023,7 @@ All include names visible within global `.inc` files or within a single scene sh
 
 #### `#property` and `#command` Signature Rules
 
-- `#property` defaults to form `int` and forbids `void`. Only `intlist` and `strlist` may carry `[decimal]` (unsigned decimal length). **Only Profile `11`** accepts an empty global `#property`, reserving an `int` slot named `U+0000`.
+- `#property` defaults to form `int` and forbids `void`. Only `intlist` and `strlist` may carry `[decimal]` (unsigned decimal length). **Only Profile `12`** accepts an empty global `#property`, reserving an `int` slot named `U+0000`.
 - `#command` defaults to return form `int`; omit parentheses when taking zero arguments. Parameters accept form names and optional defaults only (no parameter names); once one parameter specifies a default, all subsequent parameters must have defaults. `int` defaults allow an optional `+`/`-` before decimal digits; `str` defaults take a double-quoted literal. **Call note**: omitted trailing `int` defaults are filled automatically by the compiler, whereas `str` defaults are not auto-filled and still require explicit call arguments.
 
 ### 7.4 Scene Grammar
@@ -1060,12 +1062,12 @@ arg            ::= [identifier "="] expr
 
 #### Operator Precedence and List Literals
 
-All binary operators are **left-associative** with precedence increasing downward; unary prefix operators (`+`, `-`, `~`) bind tighter than all binary operators. Profiles `7`, `16`, and `17` group `&&` and `||` at level `1`. **Both operands of `&&` and `||` are always evaluated (no short-circuiting)**. Non-empty list literals `[expr, ...]` have form `list`; parenthesizing a list argument preserves its form and element length metadata (e.g., `wipe(option=([1,2]))`).
+All binary operators are **left-associative** with precedence increasing downward; unary prefix operators (`+`, `-`, `~`) bind tighter than all binary operators. Profiles `4`, `6`, and `14` group `&&` and `||` at level `1`. **Both operands of `&&` and `||` are always evaluated (no short-circuiting)**. Non-empty list literals `[expr, ...]` have form `list`; parenthesizing a list argument preserves its form and element length metadata (e.g., `wipe(option=([1,2]))`).
 
 | Precedence | Operators |
 | :---: | :--- |
 | `1` | `\|\|` |
-| `2` | `&&` (merged into level `1` in Profiles `7`, `16`, and `17`) |
+| `2` | `&&` (merged into level `1` in Profiles `4`, `6`, and `14`) |
 | `3` | `\|` |
 | `4` | `^` |
 | `5` | `&` |
@@ -1100,18 +1102,18 @@ Assignment operators (`=` and 11 compound assignments):
 
 #### Declaration and Command Call Semantics
 
-- Scene `property` and `command` return forms default to `int`. Only profiles `6`–`8`, `16`–`18`, and `20` allow call-local `property` outside `command` bodies; upon finishing any `command` body (including nested command definitions), the compiler exits command context and clears `call` scope.
+- Scene `property` and `command` return forms default to `int`. Only profiles `4`, `6`, `11`, `14`, `15`, and `18` allow call-local `property` outside `command` bodies; upon finishing any `command` body (including nested command definitions), the compiler exits command context and clears `call` scope.
 - Bracketed `[expr]` sizes in properties/parameters must have form `int`; omitting size on `intlist` / `strlist` pushes `0`. Command return types ignore bracketed dimensions and use the form name only.
 - Command definitions fall into 3 cases: a global `.inc` `#command` must have **exactly 1 definition** in the directory (even if uncalled) with identical return form, arity, and parameter forms; a scene-local `#inc_start`..`#inc_end` `#command` requires a matching definition within **that scene**; a bare `command` definition with no prior header declaration registers itself directly under `scene` scope.
-- Calls match overload signatures across positional and named arguments (positional arguments are ordered before all named arguments while preserving order within each group): plain value parameters (`int` / `str`) and `__args` accept scalar references (`intref` / `strref`, auto-dereferenced); explicit reference parameters and `__argsref` require lvalue references (`__argsref` records scalar argument forms as reference forms in semantic metadata, whereas bytecode emission rejects literals, operator expressions, jumps, and lists wherever a reference is needed); profiles `8` and `18` preserve `intref` for `wipe(key_skip=...)` and `mask_wipe(key_skip=...)`.
+- Calls match overload signatures across positional and named arguments (positional arguments are ordered before all named arguments while preserving order within each group): plain value parameters (`int` / `str`) and `__args` accept scalar references (`intref` / `strref`, auto-dereferenced); explicit reference parameters and `__argsref` require lvalue references (`__argsref` records scalar argument forms as reference forms in semantic metadata, whereas bytecode emission rejects literals, operator expressions, jumps, and lists wherever a reference is needed); profile `15` preserves `intref` for `wipe(key_skip=...)` and `mask_wipe(key_skip=...)`.
 - Callers observe the command's declared return form; `return(expr)` checks expression validity without enforcing a match against the declared command return form.
 
 #### Control Flow, Selection Command Restrictions, and Dialogue Markers
 
 - Conditions in `if`, `elseif`, `for`, and `while` must be `int` or `intref`; `for` clauses are separated by commas `,` (not semicolons). `switch` allows at most one `default` arm (in any position); a `switch` with `case` arms requires an integer or string condition and matching integer/string `case` values; the condition evaluates once at runtime, testing all `case` arms in order and jumping out after the first matched arm or optional `default` fallback (**no fallthrough**). `break` and `continue` are valid only inside loops.
 - Jump expressions have forms `goto` → `void`, `gosub` → `int`, `gosubstr` → `str`. Pass individual scalar integer/string arguments to `gosub` / `gosubstr` when output must remain compatible with disassembly and decompilation.
-- In all profiles except `4`, `7`, `16`–`18`, and `20`, the active profile's selection commands (`sel`, `sel_cancel`, `selmsg`, `selmsg_cancel`, `sel_image`) are **forbidden** inside loop/branch conditions, `case` values, command arguments, standalone `gosub`/`gosubstr` statement arguments, and array indices `[expr]`.
-- Standalone `string-token` statements emit `CD_TEXT` and allocate a zero-based read flag with the current line number. `【 string-token 】` emits `CD_NAME` and deduplicates speaker names in `namae_list`. Both statements insert a message block first, except in profile `20`. The [active profile](#4-engine-constant-profiles---const-profile) also controls automatic message blocks and read flags for built-in commands.
+- In all profiles except `4`, `6`, `14`, `15`, and `18`, the active profile's selection commands (`sel`, `sel_cancel`, `selmsg`, `selmsg_cancel`, `sel_image`) are **forbidden** inside loop/branch conditions, `case` values, command arguments, standalone `gosub`/`gosubstr` statement arguments, and array indices `[expr]`.
+- Standalone `string-token` statements emit `CD_TEXT` and allocate a zero-based read flag with the current line number. `【 string-token 】` emits `CD_NAME` and deduplicates speaker names in `namae_list`. Both statements insert a message block first, except in profile `18`. The [active profile](#4-engine-constant-profiles---const-profile) also controls automatic message blocks and read flags for built-in commands.
 - Syntax nesting depth exceeding `64` or expression-tree height exceeding `128` produces a warning from the compiler and LSP and continues compilation.
 
 ### 7.6 Complete Example
@@ -1123,10 +1125,10 @@ Assignment operators (`=` and 11 compound assignments):
 #command repeat_name(int(3)) : void
 ```
 
-`main.ss` calls and defines the command from `#z0`:
+`main.ss` calls and defines the command from `#z00`:
 
 ```text
-#z0
+#z00
 repeat_name()
 
 command repeat_name(property count : int) : void {
