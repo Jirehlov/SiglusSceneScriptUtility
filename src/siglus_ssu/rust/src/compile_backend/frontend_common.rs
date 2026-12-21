@@ -16,6 +16,7 @@ pub struct TextCommentOptions {
     pub single_quote_mode: SingleQuoteMode,
     pub single_escape_chars: &'static str,
     pub double_escape_chars: &'static str,
+    pub lowercase_double_quoted: bool,
     pub newline_single_message: &'static str,
     pub newline_double_message: &'static str,
     pub single_empty_message: &'static str,
@@ -35,6 +36,7 @@ impl Default for TextCommentOptions {
             single_quote_mode: SingleQuoteMode::None,
             single_escape_chars: "",
             double_escape_chars: "",
+            lowercase_double_quoted: false,
             newline_single_message: "",
             newline_double_message: "",
             single_empty_message: "",
@@ -221,6 +223,8 @@ pub fn scan_text_comments(
                 state = 5;
             } else if ch == '"' {
                 state = 0;
+            } else if options.lowercase_double_quoted {
+                out_ch = ch.to_ascii_lowercase();
             }
         } else if state == 5 {
             if options.double_escape_chars.contains(ch) {

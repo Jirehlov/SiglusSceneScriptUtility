@@ -34,57 +34,21 @@ from .common import (
 )
 from .path_policy import read_directory, resolve_read_path
 
-TNMSERR_BS_NONE = 0
-TNMSERR_BS_ILLEGAL_DEFAULT_ARG = 1
-TNMSERR_BS_CONTINUE_NO_LOOP = 2
-TNMSERR_BS_BREAK_NO_LOOP = 3
-TNMSERR_BS_NEED_REFERENCE = 4
-TNMSERR_BS_NEED_VALUE = 5
-
 
 def is_value(form):
-    try:
-        if isinstance(form, str):
-            return form in (C.FM_VOID, C.FM_INT, C.FM_STR, C.FM_INTLIST, C.FM_STRLIST)
-        code = int(form)
-    except (TypeError, ValueError):
-        return False
-    return any(
-        isinstance(fc, int) and code == fc
-        for fc in (
-            C._FORM_CODE.get(C.FM_VOID),
-            C._FORM_CODE.get(C.FM_INT),
-            C._FORM_CODE.get(C.FM_STR),
-            C._FORM_CODE.get(C.FM_INTLIST),
-            C._FORM_CODE.get(C.FM_STRLIST),
-        )
-    )
+    return form in (C.FM_VOID, C.FM_INT, C.FM_STR, C.FM_INTLIST, C.FM_STRLIST)
 
 
 def dereference(form):
-    if isinstance(form, str):
-        if form == C.FM_INTREF:
-            return C.FM_INT
-        if form == C.FM_STRREF:
-            return C.FM_STR
-        if form == C.FM_INTLISTREF:
-            return C.FM_INTLIST
-        if form == C.FM_STRLISTREF:
-            return C.FM_STRLIST
-        return form
-    try:
-        code = int(form)
-    except (TypeError, ValueError):
-        return form
-    if code == C._FORM_CODE.get(C.FM_INTREF):
-        return C._FORM_CODE.get(C.FM_INT)
-    if code == C._FORM_CODE.get(C.FM_STRREF):
-        return C._FORM_CODE.get(C.FM_STR)
-    if code == C._FORM_CODE.get(C.FM_INTLISTREF):
-        return C._FORM_CODE.get(C.FM_INTLIST)
-    if code == C._FORM_CODE.get(C.FM_STRLISTREF):
-        return C._FORM_CODE.get(C.FM_STRLIST)
-    return code
+    if form == C.FM_INTREF:
+        return C.FM_INT
+    if form == C.FM_STRREF:
+        return C.FM_STR
+    if form == C.FM_INTLISTREF:
+        return C.FM_INTLIST
+    if form == C.FM_STRLISTREF:
+        return C.FM_STRLIST
+    return form
 
 
 def _fc(x):
@@ -94,16 +58,6 @@ def _fc(x):
         fc = C._FORM_CODE.get(x)
         return int(fc) if isinstance(fc, int) else -1
     return -1
-
-
-def _to_int(v):
-    try:
-        return int(v)
-    except (TypeError, ValueError):
-        if isinstance(v, str):
-            fc = C._FORM_CODE.get(v)
-            return int(fc) if isinstance(fc, int) else 0
-        return 0
 
 
 def copy_ia_data(base):
@@ -610,18 +564,9 @@ def build_scn_dat(out_scn):
 
 
 class BS:
-    def clear_error(s):
-        s.last_error = {
-            "type": TNMSERR_BS_NONE,
-            "atom": {"id": 0, "line": 0, "type": 0, "opt": 0, "subopt": 0},
-        }
-
-    def error(s, etype, atom):
-        at = dict(atom) if isinstance(atom, dict) else {}
-        for k in ("id", "line", "type", "opt", "subopt"):
-            if k not in at:
-                at[k] = 0
-        s.last_error = {"type": int(etype or 0), "atom": at}
+    def error(s, code, atom):
+        s.error_code = code
+        s.error_line = int((atom or {}).get("line", 0) or 0)
         return False
 
     def _first_atom(s, node):
@@ -646,7 +591,9 @@ class BS:
                     "elm_exp",
                     "elm_list",
                 )
-                pending.extend(reversed(node.values()))
+                pending.extend(
+                    value for key, value in reversed(node.items()) if key not in keys
+                )
                 pending.extend(node[key] for key in reversed(keys) if key in node)
             elif isinstance(node, list):
                 pending.extend(reversed(node))
@@ -707,15 +654,21 @@ class BS:
             return False
         nt = int(node.get("node_type", 0) or 0)
         if nt == C.NT_S_LABEL:
-            return s.bs_label(node.get("label"))
+            index = node["label"]["label"]["atom"]["opt"]
+            s.out_scn["label_list"][index] = s.out_scn["scn"].size()
+            return True
         if nt == C.NT_S_Z_LABEL:
-            return s.bs_z_label(node.get("z_label"))
+            atom = node["z_label"]["z_label"]["atom"]
+            offset = s.out_scn["scn"].size()
+            s.out_scn["z_label_list"][atom["opt"]] = offset
+            s.out_scn["label_list"][atom["subopt"]] = offset
+            return True
         if nt == C.NT_S_DEF_PROP:
             return s.bs_def_prop(node.get("def_prop"))
         if nt == C.NT_S_DEF_CMD:
             return (yield (s.bs_def_cmd, node.get("def_cmd")))
         if nt == C.NT_S_GOTO:
-            return (yield (s.bs_goto, node.get("Goto")))
+            return (yield (s.bs_goto, node["Goto"], False))
         if nt == C.NT_S_RETURN:
             return s.bs_return(node.get("Return"))
         if nt == C.NT_S_IF:
@@ -753,42 +706,6 @@ class BS:
             for sn in sl:
                 if not (yield (s.bs_sentence, sn)):
                     return False
-        return True
-
-    def bs_label(s, label):
-        if label is None:
-            return True
-        if isinstance(label, dict) and "label" in label:
-            label = label.get("label")
-        if not isinstance(label, dict):
-            return False
-        atom = (label.get("atom") or {}) if isinstance(label, dict) else {}
-        opt = atom.get("opt", None)
-        label_id = int(opt) if opt is not None else int(label.get("label_id", 0) or 0)
-        if label_id < 0 or label_id >= len(s.out_scn["label_list"]):
-            return True
-        s.out_scn["label_list"][label_id] = s.out_scn["scn"].size()
-        return True
-
-    def bs_z_label(s, z_label):
-        if z_label is None:
-            return True
-        if isinstance(z_label, dict) and "z_label" in z_label:
-            z_label = z_label.get("z_label")
-        if not isinstance(z_label, dict):
-            return False
-        atom = (z_label.get("atom") or {}) if isinstance(z_label, dict) else {}
-        opt_v = atom.get("opt", None)
-        sub_v = atom.get("subopt", None)
-        opt = int(opt_v) if opt_v is not None else int(z_label.get("opt", 0) or 0)
-        sub = int(sub_v) if sub_v is not None else int(z_label.get("subopt", 0) or 0)
-        if opt < 0 or opt >= len(s.out_scn["z_label_list"]):
-            return True
-        ofs = s.out_scn["scn"].size()
-        label_list = s.out_scn.get("label_list")
-        if isinstance(label_list, list) and 0 <= sub < len(label_list):
-            label_list[sub] = ofs
-        s.out_scn["z_label_list"][opt] = ofs
         return True
 
     def bs_def_prop(s, def_prop):
@@ -843,69 +760,30 @@ class BS:
         return True
 
     @iterative_method
-    def bs_goto(s, goto):
-        if goto is None:
-            return True
-        if not isinstance(goto, dict):
-            return False
-        nt = int(goto.get("node_type", 0) or 0)
-        if nt == C.NT_GOTO_GOTO:
-            if (
-                int(goto.get("node_sub_type", goto.get("node_type", 0)) or 0)
-                == C.NT_GOTO_LABEL
-            ):
-                lid = int(
-                    ((goto.get("label") or {}).get("atom") or {}).get("opt", 0)
-                    or (goto.get("label") or {}).get("label_id", 0)
-                    or 0
-                )
-            else:
-                lid = int(
-                    ((goto.get("z_label") or {}).get("atom") or {}).get("subopt", 0)
-                    or (goto.get("z_label") or {}).get("opt", 0)
-                    or 0
-                )
-            s.out_scn["scn"].push_u8(C.CD_GOTO)
-            s.out_scn["scn"].push_i32(lid)
-            return True
-        if nt in (C.NT_GOTO_GOSUB, C.NT_GOTO_GOSUBSTR):
-            if not (yield (s.bs_goto_exp, goto)):
-                return False
-            form = C.FM_INT if nt == C.NT_GOTO_GOSUB else C.FM_STR
-            s.out_scn["scn"].push_u8(C.CD_POP)
-            s.out_scn["scn"].push_i32(_fc(form))
-            return True
-        return False
-
-    @iterative_method
-    def bs_goto_exp(s, goto):
-        if goto is None:
-            return True
-        if not isinstance(goto, dict):
-            return False
-        nt = int(goto.get("node_type", 0) or 0)
-        if nt == C.NT_GOTO_GOTO:
-            return (yield (s.bs_goto, goto))
-        if not (yield (s.bs_arg_list, goto.get("arg_list"), True)):
-            return False
-        label_no = int(
-            ((goto.get("label") or {}).get("atom") or {}).get("opt", 0)
-            or (goto.get("label") or {}).get("label_id", 0)
-            or ((goto.get("z_label") or {}).get("atom") or {}).get("subopt", 0)
-            or (goto.get("z_label") or {}).get("opt", 0)
-            or 0
-        )
-        if nt == C.NT_GOTO_GOSUB:
-            s.out_scn["scn"].push_u8(C.CD_GOSUB)
-            s.out_scn["scn"].push_i32(label_no)
+    def bs_goto(s, goto, keep_value):
+        if goto["node_sub_type"] == C.NT_GOTO_LABEL:
+            index = goto["label"]["atom"]["opt"]
         else:
-            s.out_scn["scn"].push_u8(C.CD_GOSUBSTR)
-            s.out_scn["scn"].push_i32(label_no)
-        args = (goto.get("arg_list") or {}).get("arg") or []
-        s.out_scn["scn"].push_i32(len(args))
-        for a in args:
-            form = dereference(((a or {}).get("exp") or {}).get("tmp_form"))
-            s.out_scn["scn"].push_i32(_fc(form))
+            index = goto["z_label"]["atom"]["subopt"]
+        scn = s.out_scn["scn"]
+        nt = goto["node_type"]
+        if nt == C.NT_GOTO_GOTO:
+            scn.push_u8(C.CD_GOTO)
+            scn.push_i32(index)
+            return True
+        arg_list = goto["arg_list"]
+        if not (yield (s.bs_arg_list, arg_list, True)):
+            return False
+        is_int = nt == C.NT_GOTO_GOSUB
+        scn.push_u8(C.CD_GOSUB if is_int else C.CD_GOSUBSTR)
+        scn.push_i32(index)
+        args = arg_list["arg"]
+        scn.push_i32(len(args))
+        for arg in args:
+            scn.push_i32(_fc(dereference(arg["exp"]["tmp_form"])))
+        if not keep_value:
+            scn.push_u8(C.CD_POP)
+            scn.push_i32(_fc(C.FM_INT if is_int else C.FM_STR))
         return True
 
     def bs_return(s, ret):
@@ -1020,9 +898,7 @@ class BS:
         if cont is None:
             return True
         if not s.loop_label:
-            return s.error(
-                TNMSERR_BS_CONTINUE_NO_LOOP, (cont.get("Continue") or {}).get("atom")
-            )
+            return s.error("TNMSERR_BS_CONTINUE_NO_LOOP", cont["Continue"]["atom"])
         label_no = s.loop_label[-1].get("Continue", 0)
         s.out_scn["scn"].push_u8(C.CD_GOTO)
         s.out_scn["scn"].push_i32(label_no)
@@ -1032,9 +908,7 @@ class BS:
         if brk is None:
             return True
         if not s.loop_label:
-            return s.error(
-                TNMSERR_BS_BREAK_NO_LOOP, (brk.get("Break") or {}).get("atom")
-            )
+            return s.error("TNMSERR_BS_BREAK_NO_LOOP", brk["Break"]["atom"])
         label_no = s.loop_label[-1].get("Break", 0)
         s.out_scn["scn"].push_u8(C.CD_GOTO)
         s.out_scn["scn"].push_i32(label_no)
@@ -1097,7 +971,8 @@ class BS:
             return True
         if not isinstance(assign, dict):
             return False
-        if not s.bs_left(assign.get("left")):
+        left = assign["left"]
+        if not s.bs_elm_list(left["elm_list"]):
             return False
         opr_opt = ((assign.get("equal") or {}).get("atom") or {}).get("opt", C.OP_NONE)
         if opr_opt != C.OP_NONE:
@@ -1105,17 +980,14 @@ class BS:
             s.out_scn["scn"].push_u8(C.CD_PROPERTY)
         if not s.bs_exp(assign.get("right"), not bool(assign.get("set_flag"))):
             return False
-        form_l = _fc(dereference((assign.get("left") or {}).get("node_form")))
-        form_r = _fc(dereference((assign.get("right") or {}).get("node_form")))
         if opr_opt != C.OP_NONE:
             s.out_scn["scn"].push_u8(C.CD_OPERATE_2)
-            s.out_scn["scn"].push_i32(form_l)
-            s.out_scn["scn"].push_i32(form_r)
-            s.bs_operator_1(assign.get("equal"))
-        form_r2 = _fc(dereference(assign.get("equal_form", assign.get("node_form"))))
+            s.out_scn["scn"].push_i32(_fc(dereference(left["node_form"])))
+            s.out_scn["scn"].push_i32(_fc(dereference(assign["right"]["node_form"])))
+            s.bs_operator_1(assign["equal"])
         s.out_scn["scn"].push_u8(C.CD_ASSIGN)
-        s.out_scn["scn"].push_i32(_fc((assign.get("left") or {}).get("node_form")))
-        s.out_scn["scn"].push_i32(form_r2)
+        s.out_scn["scn"].push_i32(_fc(left["node_form"]))
+        s.out_scn["scn"].push_i32(_fc(dereference(assign["equal_form"])))
         if not C.EARLY_BYTECODE:
             s.out_scn["scn"].push_i32(int(assign.get("al_id", 0) or 0))
         return True
@@ -1184,7 +1056,7 @@ class BS:
             if nt not in (C.NT_EXP_OPR1, C.NT_EXP_OPR2):
                 return False
             if not need_value:
-                return s.error(TNMSERR_BS_NEED_REFERENCE, s._first_atom(node))
+                return s.error("TNMSERR_BS_NEED_REFERENCE", node["opr"]["atom"])
             if not visited:
                 pending.append((node, True, True))
                 if nt == C.NT_EXP_OPR2:
@@ -1211,20 +1083,16 @@ class BS:
         nt = int(smp_exp.get("node_type", 0) or 0)
         if nt == C.NT_SMP_KAKKO:
             return (yield (s.bs_exp, smp_exp.get("exp"), bool(need_value)))
-        if nt == C.NT_SMP_GOTO:
-            if not need_value:
-                return s.error(TNMSERR_BS_NEED_REFERENCE, s._first_atom(smp_exp))
-            return (yield (s.bs_goto_exp, smp_exp.get("Goto")))
         if nt == C.NT_SMP_ELM_EXP:
-            return (yield (s.bs_elm_exp, smp_exp.get("elm_exp"), bool(need_value)))
+            return (yield (s.bs_elm_exp, smp_exp["elm_exp"], need_value))
+        if not need_value:
+            return s.error("TNMSERR_BS_NEED_REFERENCE", s._first_atom(smp_exp))
+        if nt == C.NT_SMP_GOTO:
+            return (yield (s.bs_goto, smp_exp["Goto"], True))
         if nt == C.NT_SMP_EXP_LIST:
-            if not need_value:
-                return s.error(TNMSERR_BS_NEED_REFERENCE, s._first_atom(smp_exp))
-            return (yield (s.bs_exp_list, smp_exp.get("exp_list")))
+            return (yield (s.bs_exp_list, smp_exp["exp_list"]))
         if nt == C.NT_SMP_LITERAL:
-            if not need_value:
-                return s.error(TNMSERR_BS_NEED_REFERENCE, s._first_atom(smp_exp))
-            return s.bs_literal(smp_exp.get("Literal"))
+            return s.bs_literal(smp_exp["Literal"])
         return False
 
     @iterative_method
@@ -1240,19 +1108,11 @@ class BS:
 
     @iterative_method
     def bs_arg_list(s, arg_list, need_value):
-        if arg_list is None:
-            return True
-        if not isinstance(arg_list, dict):
-            return False
-        args = arg_list.get("arg") or []
-        for a in args:
-            if not isinstance(a, dict):
-                return False
-            form = (a.get("exp") or {}).get("tmp_form") or (a.get("exp") or {}).get(
-                "node_form"
-            )
-            need_val_arg = bool(need_value) or form in (C.FM_LIST,) or is_value(form)
-            if not (yield (s.bs_arg, a, need_val_arg)):
+        for arg in arg_list["arg"]:
+            exp = arg["exp"]
+            form = exp["tmp_form"]
+            use_value = need_value or form == C.FM_LIST or is_value(form)
+            if not (yield (s.bs_exp, exp, use_value)):
                 return False
         return True
 
@@ -1266,16 +1126,14 @@ class BS:
         if nt == C.NT_ELM_ELEMENT:
             s.out_scn["scn"].push_u8(C.CD_PUSH)
             s.out_scn["scn"].push_i32(_fc(C.FM_INT))
-            s.out_scn["scn"].push_i32(_to_int(element.get("element_code", 0) or 0))
+            s.out_scn["scn"].push_i32(element["element_code"])
             if int(element.get("element_type", 0) or 0) == C.ET_COMMAND:
-                arg_list = element.get("arg_list") or {}
-                arg_cnt = len(arg_list.get("arg") or [])
+                arg_list = element["arg_list"]
+                arg_cnt = len(arg_list["arg"])
                 if not (yield (s.bs_arg_list, arg_list, False)):
                     return False
                 ft = s.m_piad["form_table"]
-                info = ft.get_element_by_code(
-                    element.get("element_parent_form"), element.get("element_code")
-                )
+                info = ft.get(element["element_parent_form"], element["element_code"])
                 aid = int(element.get("arg_list_id", 0) or 0)
                 temp_args = None
                 if isinstance(info, dict):
@@ -1294,8 +1152,8 @@ class BS:
                             )
                         else:
                             return s.error(
-                                TNMSERR_BS_ILLEGAL_DEFAULT_ARG,
-                                (element.get("name") or {}).get("atom"),
+                                "TNMSERR_BS_ILLEGAL_DEFAULT_ARG",
+                                element["name"]["atom"],
                             )
                         s.out_scn["default_arg_fills"] = (
                             int(s.out_scn.get("default_arg_fills", 0) or 0) + 1
@@ -1350,59 +1208,41 @@ class BS:
             and elements
             and elements[0]["element_code"] >> 24 == C.ELM_OWNER_CALL_PROP
         ):
-            cur = C.ELM_GLOBAL_CUR_CALL
-            if not isinstance(cur, int):
-                return False
             s.out_scn["scn"].push_u8(C.CD_PUSH)
             s.out_scn["scn"].push_i32(_fc(C.FM_INT))
-            s.out_scn["scn"].push_i32(int(cur))
+            s.out_scn["scn"].push_i32(C.ELM_GLOBAL_CUR_CALL)
         for el in elements:
             if not (yield (s.bs_element, el)):
                 return False
             if (
                 not C.EARLY_BYTECODE
-                and (_to_int(el.get("element_code", 0)) >> 24) & 0xFF
-                == C.ELM_OWNER_CALL_PROP
+                and (el["element_code"] >> 24) & 0xFF == C.ELM_OWNER_CALL_PROP
                 and not is_value(el.get("node_form"))
             ):
                 s.out_scn["scn"].push_u8(C.CD_PROPERTY)
         return True
 
-    def bs_left(s, left):
-        if not isinstance(left, dict):
-            return False
-        return s.bs_elm_list(left.get("elm_list"))
-
     @iterative_method
     def bs_elm_exp(s, elm_exp, need_value):
         if not isinstance(elm_exp, dict):
             return False
-        elm_list = elm_exp.get("elm_list")
-        et = int(elm_exp.get("element_type", 0) or 0)
-        if et == C.ET_COMMAND:
-            el = elm_list.get("element") or []
-            parent_form_code = _to_int(
-                (el[-1] or {}).get("element_parent_form", 0) if el else 0
-            )
-            element_code = _to_int((el[-1] or {}).get("element_code", 0) if el else 0)
-            if (parent_form_code, element_code) in C.MESSAGE_BLOCK_COMMAND_CODES:
+        elm_list = elm_exp["elm_list"]
+        read_flag_node = None
+        if elm_exp["element_type"] == C.ET_COMMAND:
+            last = elm_list["element"][-1]
+            key = (C._FORM_CODE[last["element_parent_form"]], last["element_code"])
+            if key in C.MESSAGE_BLOCK_COMMAND_CODES:
                 s.bs_push_msg_block()
-            if not (yield (s.bs_elm_list, elm_list)):
-                return False
-            if (parent_form_code, element_code) in C.READ_FLAG_COMMAND_CODES:
-                s.out_scn["scn"].push_i32(s.cur_read_flag_no)
-                s.cur_read_flag_no += 1
-                s.out_scn["read_flag_list"].append(
-                    {"line_no": int((el[-1] or {}).get("node_line", 0) if el else 0)}
-                )
-                if s.read_flag_atoms is not None:
-                    atom = ((el[-1].get("name") or {}).get("atom") or {}) if el else {}
-                    s.read_flag_atoms.append(int(atom.get("id", -1)))
-        elif et == C.ET_PROPERTY:
-            if not (yield (s.bs_elm_list, elm_list)):
-                return False
-        else:
-            return True
+            if key in C.READ_FLAG_COMMAND_CODES:
+                read_flag_node = last
+        if not (yield (s.bs_elm_list, elm_list)):
+            return False
+        if read_flag_node is not None:
+            s.out_scn["scn"].push_i32(s.cur_read_flag_no)
+            s.cur_read_flag_no += 1
+            s.out_scn["read_flag_list"].append({"line_no": read_flag_node["node_line"]})
+            if s.read_flag_atoms is not None:
+                s.read_flag_atoms.append(read_flag_node["name"]["atom"]["id"])
         if need_value:
             nf = elm_exp.get("node_form")
             if is_value(nf):
@@ -1410,17 +1250,7 @@ class BS:
             elif nf in (C.FM_INTREF, C.FM_STRREF, C.FM_INTLISTREF, C.FM_STRLISTREF):
                 s.out_scn["scn"].push_u8(C.CD_PROPERTY)
             else:
-                return s.error(TNMSERR_BS_NEED_VALUE, s._last_atom(elm_list))
-        return True
-
-    @iterative_method
-    def bs_arg(s, arg, need_value):
-        if arg is None:
-            return True
-        if not isinstance(arg, dict):
-            return False
-        if not (yield (s.bs_exp, arg.get("exp"), bool(need_value))):
-            return False
+                return s.error("TNMSERR_BS_NEED_VALUE", s._last_atom(elm_list))
         return True
 
     def bs_literal(s, Literal):
@@ -1455,7 +1285,8 @@ class BS:
     def compile(
         s, piad, plad, psad, pbsd=None, *, read_flag_atoms=None, shuffle_strings=None
     ):
-        s.clear_error()
+        s.error_code = "UNK_ERROR"
+        s.error_line = 0
         s.read_flag_atoms = read_flag_atoms
         try:
             s.m_piad = piad
@@ -1497,25 +1328,6 @@ class BS:
             return 0
         pbsd["default_arg_fills"] = out_scn["default_arg_fills"]
         return 1
-
-
-def get_error_line(s):
-    return int((s.last_error.get("atom") or {}).get("line", 0) or 0)
-
-
-def get_error_code(s):
-    t = int(s.last_error.get("type", 0) or 0)
-    if t == TNMSERR_BS_ILLEGAL_DEFAULT_ARG:
-        return "TNMSERR_BS_ILLEGAL_DEFAULT_ARG"
-    if t == TNMSERR_BS_CONTINUE_NO_LOOP:
-        return "TNMSERR_BS_CONTINUE_NO_LOOP"
-    if t == TNMSERR_BS_BREAK_NO_LOOP:
-        return "TNMSERR_BS_BREAK_NO_LOOP"
-    if t == TNMSERR_BS_NEED_REFERENCE:
-        return "TNMSERR_BS_NEED_REFERENCE"
-    if t == TNMSERR_BS_NEED_VALUE:
-        return "TNMSERR_BS_NEED_VALUE"
-    return "UNK_ERROR"
 
 
 def compile_one_pipeline(
@@ -1618,7 +1430,7 @@ def compile_one_pipeline(
     bs = BS()
     bsd = {}
     if not bs.compile(iad, lad, mad, bsd, shuffle_strings=ctx.get("shuffle_strings")):
-        raise RuntimeError(fmt_err(bs.get_error_code(), bs.get_error_line()))
+        raise RuntimeError(fmt_err(bs.error_code, bs.error_line))
     if record_time:
         record_stage_time(ctx, "BS", time.time() - t)
     result = {"out_scn": bsd["out_scn"]}
@@ -1703,7 +1515,3 @@ def compile_all(ctx, only, max_workers=None, parallel=True, *, shuffle_seeds=Non
             ctx["compressed_scenes"] = compressed
             set_stage_time(ctx, "LZSS", time.time() - lzss_started)
     return stats
-
-
-BS.get_error_line = get_error_line
-BS.get_error_code = get_error_code

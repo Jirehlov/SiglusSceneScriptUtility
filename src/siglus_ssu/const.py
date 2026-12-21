@@ -3627,6 +3627,7 @@ class _Profile:
     )
     string_xor_multiplier: int = SCENE_STRING_XOR_MULTIPLIER_DEFAULT
     shuffle_strings: bool = True
+    lowercase_inc_strings: bool = False
     allow_property_out_of_command: bool = False
     allow_empty_global_property: bool = False
     early_bytecode: bool = False
@@ -3869,6 +3870,7 @@ _PROFILES[18] = replace(
         "int",
     ),
     message_block_names=(),
+    lowercase_inc_strings=True,
     named_int_reference_arguments=frozenset(),
     early_bytecode=True,
 )
@@ -4032,7 +4034,8 @@ def set_profile(profile=CONST_PROFILE_DEFAULT):
     global NAMED_INT_REFERENCE_ARGUMENTS, LOGICAL_AND_PRECEDENCE
     global Z_LABEL_DIGITS, TNM_Z_LABEL_CNT
     global ALLOW_PROPERTY_OUT_OF_COMMAND, ALLOW_EMPTY_GLOBAL_PROPERTY
-    global SCENE_STRING_XOR_MULTIPLIER, SHUFFLE_STRINGS, EARLY_BYTECODE
+    global SCENE_STRING_XOR_MULTIPLIER, SHUFFLE_STRINGS, LOWERCASE_INC_STRINGS
+    global EARLY_BYTECODE
     global SEL_GLOBAL_CODE_NAMES, MESSAGE_BLOCK_COMMAND_CODES, READ_FLAG_COMMAND_CODES
     global _PROFILE_ELEMENT_NAMES, SELECTION_BLOCK
 
@@ -4058,6 +4061,7 @@ def set_profile(profile=CONST_PROFILE_DEFAULT):
     EARLY_BYTECODE = config.early_bytecode
     SCENE_STRING_XOR_MULTIPLIER = config.string_xor_multiplier
     SHUFFLE_STRINGS = config.shuffle_strings
+    LOWERCASE_INC_STRINGS = config.lowercase_inc_strings
     SEL_GLOBAL_CODE_NAMES = config.selection_commands
     SELECTION_BLOCK = config.selection_block
     elements = {}

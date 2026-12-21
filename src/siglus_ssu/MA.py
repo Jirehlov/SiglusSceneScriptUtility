@@ -3,153 +3,41 @@ from . import const as C
 from .common import iterative_method, normalize_atom, system_element_definitions
 
 
-def _form_name(f):
-    if isinstance(f, str):
-        return f
-    try:
-        fv = int(f)
-    except (TypeError, ValueError):
-        return f
-    for k, v in C._FORM_CODE.items():
-        if int(v) == fv:
-            return k
-    return f
-
-
-def _form_code(f):
-    if isinstance(f, int):
-        return f
-    code = C._FORM_CODE.get(_form_name(f))
-    if isinstance(code, int):
-        return code
-    return None
-
-
 class FormTable:
     def __init__(s):
-        s.form_map_by_name = {}
-        s.form_map_by_code = {}
+        s._forms = {form: {} for form in C.FORM_SET}
         s._shared_forms = {}
+        for parent, element in system_element_definitions():
+            s.add(parent, element)
+        s._call_base = s._forms[C.FM_CALL].copy()
 
     def for_scene(s):
         table = copy.copy(s)
-        table.form_map_by_name = s.form_map_by_name.copy()
-        table.form_map_by_code = s.form_map_by_code.copy()
-        table._shared_forms = s.form_map_by_name
+        table._forms = s._forms.copy()
+        table._shared_forms = s._forms
         return table
 
-    @staticmethod
-    def _new_form(fc):
-        name = _form_name(fc)
-        code = _form_code(fc)
-        return {
-            "name": name,
-            "code": code,
-            "element_map_by_name": {},
-            "element_map_by_code": {},
-        }
-
-    def _ensure_form(s, fc):
-        name = _form_name(fc)
-        if not name:
-            return None
-        info = s.form_map_by_name.get(name)
-        if not isinstance(info, dict):
-            info = s._new_form(name)
-            s.form_map_by_name[name] = info
-        elif info is s._shared_forms.get(name):
-            info = {
-                **info,
-                "element_map_by_name": info["element_map_by_name"].copy(),
-                "element_map_by_code": info["element_map_by_code"].copy(),
-            }
-            s.form_map_by_name[name] = info
-        code = _form_code(fc)
-        if isinstance(code, int):
-            info["code"] = code
-            s.form_map_by_code[code] = info
-        return info
-
-    def create_system_form_table(s):
-        for k in set(C.FORM_SET) | {
-            C.FM_CALL,
-            C.FM_GLOBAL,
-            C.FM_SCENE,
-            C.FM_LABEL,
-            C.FM_LIST,
-            C.FM_INTREF,
-            C.FM_STRREF,
-            C.FM_INTLISTREF,
-            C.FM_STRLISTREF,
-            C.FM___ARGS,
-            C.FM___ARGSREF,
-        }:
-            s._ensure_form(k)
-        for parent, info in system_element_definitions():
-            s.add(parent, info)
-        s.call_base = copy.deepcopy(s.get_form_by_name(C.FM_CALL))
-
     def reset_call(s):
-        base = {
-            **s.call_base,
-            "element_map_by_name": dict(s.call_base["element_map_by_name"]),
-            "element_map_by_code": dict(s.call_base["element_map_by_code"]),
-        }
-        s.form_map_by_name[C.FM_CALL] = base
-        if isinstance(base.get("code"), int):
-            s.form_map_by_code[int(base.get("code"))] = base
+        s._forms[C.FM_CALL] = s._call_base.copy()
 
-    def get_form_by_name(s, name):
-        return s.form_map_by_name.get(_form_name(name))
-
-    def get_form_by_code(s, code):
-        fc = _form_code(code)
-        if not isinstance(fc, int):
-            return None
-        return s.form_map_by_code.get(fc)
-
-    def add(s, fc, e):
-        form = s._ensure_form(fc)
-        if not isinstance(form, dict):
+    def add(s, form, element):
+        members = s._forms[form]
+        name = element["name"]
+        if (
+            form == C.FM_CALL
+            and element["origin"] == C.FM_CALL
+            and element["type"] == C.ET_PROPERTY
+            and name in members
+        ):
             return
-        bucket = form.get("element_map_by_name") or {}
-        code_bucket = form.get("element_map_by_code") or {}
-        nm = e.get("name")
-        if nm in bucket:
-            if (
-                _form_name(fc) == C.FM_CALL
-                and e.get("origin") == C.FM_CALL
-                and e.get("type") == C.ET_PROPERTY
-            ):
-                return
-        bucket.setdefault(nm, e)
-        form["element_map_by_name"] = bucket
-        code = e.get("code", 0)
-        try:
-            code = int(code or 0)
-        except (TypeError, ValueError):
-            code = None
-        if code is not None:
-            code_bucket.setdefault(code, e)
-        form["element_map_by_code"] = code_bucket
+        if members is s._shared_forms.get(form):
+            members = s._forms[form] = members.copy()
+        members.setdefault(name, element)
+        members.setdefault(element["code"], element)
 
-    def get(s, fc, name):
-        form = s.get_form_by_name(fc)
-        if not isinstance(form, dict):
-            return None
-        return (form.get("element_map_by_name") or {}).get(name)
-
-    def get_element_by_code(s, fc, code):
-        form = s.get_form_by_code(fc)
-        if not isinstance(form, dict):
-            form = s.get_form_by_name(fc)
-        if not isinstance(form, dict):
-            return None
-        try:
-            code = int(code)
-        except (TypeError, ValueError):
-            return None
-        return (form.get("element_map_by_code") or {}).get(code)
+    def get(s, form, name_or_code: str | int):
+        members = s._forms.get(form)
+        return members.get(name_or_code) if members is not None else None
 
     def find(s, name):
         for fc in (C.FM_CALL, C.FM_SCENE, C.FM_GLOBAL):

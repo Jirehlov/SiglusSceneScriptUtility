@@ -51,6 +51,7 @@ class IncAnalyzer:
         result = scan_text_comments(
             self.t,
             case_mode="lower",
+            lowercase_double_quoted=C.LOWERCASE_INC_STRINGS and self.pf == C.FM_GLOBAL,
             single_quote_mode="string",
             single_escape_chars='"\\n',
             double_escape_chars='"\\n',

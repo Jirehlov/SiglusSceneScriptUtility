@@ -39,7 +39,7 @@ SYMBOL_KIND_STRING = 15
 SYMBOL_KIND_KEY = 20
 KEYWORD_DOCS: dict[str, str] = {
     "command": "Defines a user command. Syntax: `command name([property ...]) [: form] { ... }`. The default return type is `int`.",
-    "property": "Defines a call property inside a `command` block. The default type is `int`; when declared as `intlist` or `strlist`, `[exp]` may be appended as a size expression.",
+    "property": "Declares a parameter or local property in the `call` scope. The default type is `int`. Append `[exp]` to `intlist` or `strlist` to specify its size.",
     "goto": "Jump statement with no return value. The target must be `#label` or `#zN`.",
     "gosub": "Subroutine call that returns an integer; when used as a statement, the return value is discarded.",
     "gosubstr": "Subroutine call that returns a string; when used as a statement, the return value is discarded.",
@@ -72,12 +72,23 @@ DIRECTIVE_DOCS: dict[str, str] = {
 }
 
 
+def _keyword_doc(name: str) -> str:
+    doc = KEYWORD_DOCS[name]
+    if name != "property":
+        return doc
+    from . import const as C
+
+    if C.ALLOW_PROPERTY_OUT_OF_COMMAND:
+        return doc + " This profile also allows declarations outside a `command`."
+    return doc + " This profile requires the declaration to be part of a `command`."
+
+
 @cache
 def _form_docs() -> dict[str, str]:
     from . import const as C
 
     return {
-        C.FM_VOID: "Valueless type. A command may declare a `void` return type; a property may not be `void`.",
+        C.FM_VOID: "A `void` command returns no value. Local `property` declarations accept `void`. The `#property` directive rejects it.",
         C.FM_INT: "32-bit integer value. Integer arithmetic, conditions, and most bitwise operations use this type.",
         C.FM_STR: "String value. Supports `+` concatenation, comparison, and `str * int` repetition.",
         C.FM_INTLIST: "List of integers. Elements can be accessed by array indexing.",
@@ -88,10 +99,10 @@ def _form_docs() -> dict[str, str]:
         C.FM_LABEL: "Internal form of a label value.",
         C.FM_LIST: "Internal form of an expression list `[a, b, c]`.",
         C.FM_CALL: "Current call-frame namespace.",
-        C.FM_INTREF: "Internal form of an integer reference. Not written directly in source code.",
-        C.FM_STRREF: "Internal form of a string reference. Not written directly in source code.",
-        C.FM_INTLISTREF: "Internal form of an integer-list reference. Not written directly in source code.",
-        C.FM_STRLISTREF: "Internal form of a string-list reference. Not written directly in source code.",
+        C.FM_INTREF: "Reference to an integer. Can be used as a command parameter type.",
+        C.FM_STRREF: "Reference to a string. Can be used as a command parameter type.",
+        C.FM_INTLISTREF: "Reference to an integer list. Can be used as a command parameter type.",
+        C.FM_STRLISTREF: "Reference to a string list. Can be used as a command parameter type.",
     }
 
 
@@ -1424,8 +1435,8 @@ def _analyze_ss_document(
             result.diagnostics.append(
                 SourceDiagnostic(
                     path=abs_path,
-                    line=max(1, int(bs.get_error_line() or 1)),
-                    message=str(bs.get_error_code() or "UNK_ERROR"),
+                    line=max(1, bs.error_line),
+                    message=bs.error_code,
                     code="BS",
                 )
             )
@@ -2619,7 +2630,7 @@ def completion_items(
     keywords, builtin_keys, form_names = _completion_tables(C.CONST_PROFILE)
     for name in keywords:
         if not prefix or name.startswith(prefix):
-            add(name, COMPLETION_KIND_KEYWORD, KEYWORD_DOCS.get(name, ""))
+            add(name, COMPLETION_KIND_KEYWORD, _keyword_doc(name))
     for name in DIRECTIVES:
         if not prefix or name.startswith(prefix):
             add(name, COMPLETION_KIND_KEYWORD, DIRECTIVE_DOCS.get(name, ""))
@@ -2676,7 +2687,7 @@ def hover_for_position(
             "range": rng,
             "contents": {
                 "kind": "markdown",
-                "value": f"**Keyword** `{token}`\n\n{KEYWORD_DOCS[key]}",
+                "value": f"**Keyword** `{token}`\n\n{_keyword_doc(key)}",
             },
         }
     if not occurrences and token_kind == "directive" and key in DIRECTIVE_DOCS:

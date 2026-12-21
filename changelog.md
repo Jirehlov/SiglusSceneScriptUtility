@@ -3,6 +3,11 @@
 All notable changes to this project will be documented in this file.
 
 
+## [Unreleased]
+
+- Expanded support for early SiglusEngine and mobile FlixEngine builds. Several engine profiles were split or renumbered. When upgrading from 0.6.0, check saved `--const-profile` arguments and the VS Code setting `siglusSS.constProfile` against the [profile table](manual.md#4-engine-constant-profiles---const-profile).
+
+
 ## [v0.6.0] - 2026-12-18
 
 - Celebrating the release of Summer Pockets Sunnyside Stories!

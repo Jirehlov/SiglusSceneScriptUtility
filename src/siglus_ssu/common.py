@@ -206,10 +206,8 @@ def normalize_atom(a):
 def build_empty_ia_data(replace_tree, *, track_macro_usage=False):
     from .MA import FormTable
 
-    form_table = FormTable()
-    form_table.create_system_form_table()
     return {
-        "form_table": form_table,
+        "form_table": FormTable(),
         "replace_tree": replace_tree,
         "name_set": set(),
         "macro_defs": {},
@@ -338,6 +336,7 @@ def scan_text_comments(
     single_quote_mode: str = "none",
     single_escape_chars: str = "",
     double_escape_chars: str = "",
+    lowercase_double_quoted: bool = False,
     newline_single_message: str = "",
     newline_double_message: str = "",
     single_empty_message: str = "",
@@ -453,6 +452,8 @@ def scan_text_comments(
                 state = 5
             elif ch == '"':
                 state = 0
+            elif lowercase_double_quoted and "A" <= ch <= "Z":
+                ch = ascii_lower(ch)
         elif state == 5:
             if ch in double_escape_chars:
                 state = 4

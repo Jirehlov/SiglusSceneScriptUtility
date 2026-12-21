@@ -103,6 +103,7 @@ pub struct CompileConstants {
     pub selection_block: Option<(i32, Option<i32>)>,
     pub allow_property_out_of_command: bool,
     pub allow_empty_global_property: bool,
+    pub lowercase_inc_strings: bool,
     pub early_bytecode: bool,
     pub scene_string_xor_multiplier: u16,
 }

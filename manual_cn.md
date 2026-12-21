@@ -23,6 +23,8 @@
 - [2. 命令行通用约定与全局选项](#2-命令行通用约定与全局选项)
 - [3. 加密密钥机制与 `--angou`](#3-加密密钥机制与---angou)
 - [4. 引擎常量配置档案（`--const-profile`）](#4-引擎常量配置档案--const-profile)
+  - [4.1 按行为查档案](#41-按行为查档案)
+  - [4.2 各档案的差异与适用作品](#42-各档案的差异与适用作品)
 - [5. 各模式详细参考](#5-各模式详细参考)
   - [5.1 编译模式（`-c` / `--compile`）](#51-编译模式-c----compile)
   - [5.2 解包、反汇编与反编译模式（`-x` / `--extract`）](#52-解包反汇编与反编译模式-x----extract)
@@ -213,20 +215,47 @@ SiglusEngine 的加密 `Scene.pck`（包头 `scn_data_exe_angou_mod != 0`）与�
 
 ## 4. 引擎常量配置档案（`--const-profile`）
 
-不同的 SiglusEngine 构建版本在内置类型（form）、成员元素编号、命令签名、表达式优先级、已读标记与选择块规则上存在差异。在执行场景相关操作时，需通过全局选项 `--const-profile N` 选择与目标作品匹配的档案，并在反汇编、反编译、编译、LSP 与载荷对比全流程保持同一档案与字符串乘数。
+通过全局选项 `--const-profile N` 选择与目标作品匹配的 SiglusEngine 或 FlixEngine 档案，默认使用 `0`。编译、反汇编、反编译、LSP 和载荷对比应使用同一档案。读写场景字符串时还需保持 XOR 乘数一致。
 
-> **基准档案 `2`（官方引擎 `1.1.137.0`）规则**：场景字符串 XOR 乘数 `0x7087`；局部 `property` 仅限在 `command` 体内声明；`&&` 优先级高于 `||`；Z 标签编号范围 `#z0`–`#z999`；调用 `global.ruby` 前自动插入消息块；为 `global.koe` 分配已读标记；为 `global.sel`、`global.sel_cancel`、`global.selmsg`、`global.selmsg_cancel`、`global.sel_image` 生成选择块标记并施加选择命令表达式限制；使用 `keylist.clear`、`keylist.next`、`keylist.wait`、`keylist.wait_force`。
+### 4.1 按行为查档案
 
-下表以每个档案各自的参考档案为基准列出**具体变化**与代表引擎/作品（完整定义位于 [const.py](src/siglus_ssu/const.py)）：
+档案 `0`、`1`、`2` 共用下表的基准行为。每行独立列出所有例外，包括从参考档案继承的差异。类型编号、系统属性、命令编号、签名与返回类型另见 [4.2 节](#42-各档案的差异与适用作品)。
+
+| 行为 | 基准行为 | 例外档案及其行为 |
+| :--- | :--- | :--- |
+| 场景字符串 XOR 乘数 | `0x7087` | `6`、`7`、`15`、`18` 使用 `0`，存放明文 UTF-16LE。 |
+| 场景字符串池顺序 | 打乱 | `6`、`7`、`15`、`18` 按源码顺序存放。 |
+| 全局 `.inc` 的双引号字符串 | 保留大小写 | 仅 `18` 在展开宏前将 ASCII `A`–`Z` 转为 `a`–`z`。 |
+| Z 标签槽位 | 1000 个，编号 `0`–`999` | `3`、`4`、`6`、`7`、`14`、`15`、`16`、`18` 有 100 个，编号 `0`–`99`。 |
+| Z 标签数字位数 | 1 至 3 位，编号须在范围内 | 仅 `4` 要求恰好两位，如 `#z01`。 |
+| 逻辑运算符优先级 | `&&` 高于 `\|\|` | `4`、`6`、`14` 中两者同级，左结合。 |
+| 调用局部 `property` | 仅可在 `command` 体内声明 | `4`、`6`、`11`、`14`、`15`、`18` 也允许在体外声明。 |
+| 空全局 `#property` | 禁止 | 仅 `12` 允许，保留一个名称为 `U+0000` 的 `int` 槽位。 |
+| 选择命令的表达式限制 | 禁止用于条件、`case` 值、实参和下标等位置 | `4`、`6`、`14`、`15`、`18` 解除这些限制。 |
+| 选择块标记 | 生成 `CD_SEL_BLOCK_START` 和 `CD_SEL_BLOCK_END` | `10` 仅生成起始标记。`4`、`6`、`9`、`14`、`15`、`16`、`18` 两者均省略。 |
+| 自动插入消息块 | 在正文、姓名和指定命令前插入 | `7`、`15` 仅排除 `global.ruby`。`18` 完全不插入。 |
+| 已读标记 | 为正文和指定命令分配 | `6`、`7`、`14`、`15`、`18` 排除 `global.koe`。`6` 还排除 `global.koe_play_wait`。 |
+| `int` 命名实参 | 按值传递 | `15` 对 `global.wipe` 和 `global.mask_wipe` 的 `key_skip` 保留整型变量引用。`18` 仅支持位置实参。 |
+| 字节码格式 | `CD_COMMAND` 写入命名实参数量与编号，`CD_ASSIGN` 写入实参列表编号 | 仅 `18` 省略这些字段，并直接引用调用局部属性。 |
+
+`--string-xor-multiplier` 只覆盖 XOR 乘数。`-c --set-shuffle` 和 `-c --test-shuffle` 会启用乱序。`--serial` 保留档案的乱序设置。
+
+- **选择命令**包括 `global` 下的 `sel`、`sel_cancel`、`selmsg`、`selmsg_cancel` 和 `sel_image`。档案 `9`、`16` 省略选择块标记，仍保留表达式限制。
+- **消息块**的基准命令包括 `global` 和 `mwnd` 下的 `koe`、`set_face`、`set_namae`、`print`、`ruby`、`nl`、`nli`。
+- **已读标记**的基准命令包括 `global` 和 `mwnd` 下的 `print`、`koe`、`koe_play_wait`、`koe_play_wait_key`、`sel`、`sel_cancel`、`selmsg`、`selmsg_cancel`，以及 `global` 下的 `selbtn`、`selbtn_cancel`、`selbtn_start`、`sel_image`。
+
+### 4.2 各档案的差异与适用作品
+
+下表按参考档案列出各档案的变化和代表作品。完整定义见 [const.py](src/siglus_ssu/const.py)。
 
 | 档案 `N` | 参考档案 | 相对参考档案的具体差异 | 引擎 / 作品示例 |
 | :---: | :---: | :--- | :--- |
 | `0` | `1` | 新增 `syscom.msg_back_get_chr_no`、`syscom.msg_back_get_koe_no`、`syscom.msg_back_get_message`、`syscom.msg_back_get_name`。 | 现代 SiglusEngine；**默认档案**。 |
 | `1` | `2` | 新增类型 `joypad=1530`、`joystick=1540`、`joytrigger=1550`、`keyboard=1560` 及键鼠/手柄输入、按键查询与手柄模式接口；同一类型下将 `keylist.clear`、`keylist.next`、`keylist.wait`、`keylist.wait_force` 分别改名为 `__clear`、`__next`、`__wait`、`__wait_force`。 | 官方引擎 `1.1.140.4`。 |
-| `2` | — | 采用上述基准规则与旧版 `keylist` 命名，不含档案 `1` 新增的类型与输入接口。 | 官方引擎 `1.1.137.0`。 |
+| `2` | — | 采用基准行为，使用 `keylist.clear`、`keylist.next`、`keylist.wait`、`keylist.wait_force`，不含档案 `1` 新增的类型与输入接口。 | 官方引擎 `1.1.137.0`。 |
 | `3` | `2` | 100 个 Z 标签槽位。支持 `global.exkoe` 同一命令编号的两种已见返回表单。反编译时将 `int` 形式写作 `exkoe`，将 `void` 形式写作工具定义的别名 `exkoe_void`。 | 100 槽的后期版本，包括 *はつゆきパズル*、*ましろサマー* 和 *異種族の虜姫* 体验版。 |
 | `4` | `14` | 为 `global.koe` 分配已读标记。Z 标签须用两位数字（`#z00`–`#z99`）。 | 原版 *Rewrite*、*Rurumi*、*Yamiiro*、*ChihayaRolling*。 |
-| `5` | `0` | 新增 64 个移动端表单和下文列出的 FlixEngine 共用接口。使用 `googleplay.check_item_in_hand` 及其 `_result`、`_status`、`_error_msg` 成员。同时生成 `CD_SEL_BLOCK_START` 和 `CD_SEL_BLOCK_END`。 | *FlixEngine*，*Little Busters! SS* 第 5 卷、*planetarian* iOS 1.0.3（日英双语）、*Angel Beats! -Operation Wars-* iOS 下载器、*Rewrite Ignis Memoria* 安卓版、*Summer Pockets* 2019 年移动版和 *Summer Pockets REFLECTION BLUE* iOS 版。 |
+| `5` | `0` | 移除 `steam` 表单及其接口。新增 64 个移动端表单和下文列出的 FlixEngine 共用接口。使用 `googleplay.check_item_in_hand` 及其 `_result`、`_status`、`_error_msg` 成员。同时生成 `CD_SEL_BLOCK_START` 和 `CD_SEL_BLOCK_END`。 | *FlixEngine*，*Little Busters! SS* 第 5 卷、*planetarian* iOS 1.0.3（日英双语）、*Angel Beats! -Operation Wars-* iOS 下载器、*Rewrite Ignis Memoria* 安卓版、*Summer Pockets* 2019 年移动版和 *Summer Pockets REFLECTION BLUE* iOS 版。 |
 | `6` | `14` | 按源码顺序存放明文 UTF-16LE 字符串（默认 XOR 乘数 `0`）。`global.koe_play_wait` 也不分配已读标记。 | *ムコ取り十番勝負！*、*TheGodofDeath HD*、*ChihayaRolling WE Ver. 1.01*。 |
 | `7` | `2` | 100 个 Z 标签槽位。按源码顺序存放明文 UTF-16LE 字符串（默认 XOR 乘数 `0`）。`global.koe` 不分配已读标记。将 `global.wait_wipe`、`global.exkoe`、`global.exkoe_play_wait_key`、`counter.wait_key`、`pcmch.wait_fade_key`、`mov.play_wait_key` 的返回表单由 `int` 改为 `void`。不在 `global.ruby` 前插入消息块。 | *nanami* / *Kisaragi*（キサラギ）。 |
 | `8` | `5` | 将 `googleplay.check_item_in_hand` 及其 `_result`、`_status`、`_error_msg` 成员改为 `check_item_in_hand_v2` 系列，编号不变。新增 `acknowledge_item`、`acknowledge_item_status` 和 `acknowledge_item_error_msg`。保留选择块的起止标记。 | *FlixEngine*，*LOOPERS*、*Summer Pockets* 后期版本、*LUNARiA* 和 *Summer Pockets REFLECTION BLUE* 安卓版。 |
@@ -234,12 +263,12 @@ SiglusEngine 的加密 `Scene.pck`（包头 `scn_data_exe_angou_mod != 0`）与�
 | `10` | `5` | 只生成 `CD_SEL_BLOCK_START`，保留选择命令的表达式限制。 | *FlixEngine*，*Little Busters! SS* 第 4 卷、*planetarian* iOS 1.0.2（日英双语）。 |
 | `11` | `2` | 允许在 `command` 块外部声明调用局部 `property`。 | *Karumaruka*。 |
 | `12` | `0` | 允许空的全局 `#property` 声明，以保留名为 `U+0000` 的 `int` 属性槽位（反编译亦对应输出空 `#property`）。 | *星逢のプリズムギア*。 |
-| `13` | `8` | `googleplay` 的 `check_item_in_hand_v2`、`get_item_info`、`purchase_item` 和 `use_item` 的返回类型由 `void` 改为 `int`。更改 `keyboard` 的编号和部分 JSON 接口，新增 5 个移动端表单，扩展界面、资源、App Store 验证及 Photon Chat 接口。 | *FlixEngine*，*偽りのアリス* 启动器和主包。 |
+| `13` | `8` | `googleplay` 的 `check_item_in_hand_v2`、`get_item_info`、`purchase_item` 和 `use_item` 的返回类型由 `void` 改为 `int`。将 `global.keyboard` 的元素编号从 `0x000000A7` 改为 `0x01000020`，`keyboard` 表单编号仍为 `1560`。调整部分 JSON 接口，新增 5 个移动端表单，扩展界面、资源、App Store 验证及 Photon Chat 接口。 | *FlixEngine*，*偽りのアリス* 启动器和主包。 |
 | `14` | `2` | 100 个 Z 标签槽位。`global.wait_wipe`、`global.koe_wait_key`、`global.exkoe`、`counter.wait_key`、`pcmch.wait_key`、`pcmch.wait_fade_key` 返回 `void`。不生成选择块，也不施加选择命令表达式限制。`global.koe` 不分配已读标记。允许 `command` 外声明局部 `property`。`&&` 与 `\|\|` 同优先级，左结合。 | *Rewrite* 体验版 Ver. 2.00。 |
 | `15` | `7` | 类型编号改用 `frameaction=1212`、`intlistref=11`。允许 `command` 外声明局部 `property`。`global.wipe(key_skip=...)` 与 `global.mask_wipe(key_skip=...)` 保留整型变量引用，其他整型表达式仍按值传递。`pcmch.wait_key` 返回 `void`。不生成选择块，也不施加选择命令表达式限制。 | *姫剣士エステル* 体验版、*Rewrite* 早期体验版。 |
 | `16` | `9` | Z 标签槽位减至 100 个。无选择块标记，保留选择命令的表达式限制。 | *FlixEngine*，*planetarian* iOS 1.0.0–1.0.1（日语）。 |
 | `17` | `2` | 元素编号 `47` 定义为 `worldlist` 类型的 `global.world` 属性，取代 `global.msgbtn` 命令。 | *Rewrite Harvest festa!*。 |
-| `18` | `15` | 使用早期字节码，仅支持位置实参，直接引用调用局部属性，`l` 属于全局作用域，不自动插入消息块。调整转场、帧动作、窗口、等待、子对象分配和读档等命令的签名或编号。 | *メアメアメアSP* 体验版。 |
+| `18` | `15` | 将全局 `.inc` 双引号字符串中的 ASCII 字母转为小写。使用早期字节码，仅支持位置实参，直接引用调用局部属性，`l` 属于全局作用域，不自动插入消息块。调整转场、帧动作、窗口、等待、子对象分配和读档等命令的签名或编号。 | *メアメアメアSP* 体验版。 |
 
 **如何选择 SiglusEngine 档案**　档案编号用于确定 `test` 的尝试顺序，可能随工具版本变化。参考档案表示定义的复用关系。档案 `1` 和 `2` 对应已知官方版本。其余档案依据可观察的脚本和字节码特征划分，各分支的确切版本关系仍有待确认。
 
@@ -988,7 +1017,9 @@ if  elseif  else  for  while  continue  break  switch  case  default
 
 ### 7.3 Include 声明（`.inc` 与 `#inc_start`..`#inc_end`）
 
-全局 `.inc` 文件与场景 `#inc_start`..`#inc_end` 区域共用同一套声明语法：
+全局 `.inc` 文件与场景内的 `#inc_start`..`#inc_end` 区域共用同一套声明语法。
+
+仅档案 `18` 在全局 `.inc` 去注释阶段将双引号字符串中的 ASCII 大写字母转为小写。例如，`#define music_file "TrackＡ01"` 展开为 `"trackＡ01"`，其中全角 `Ａ` 保持原样。此规则根据内嵌源码与场景字符串表的差异推断，只作用于编译输入中的全局头文件。单引号内容、`.ss` 中的字面量（含场景局部声明）及 OS 段保存的原始源码均保持原样。
 
 ```text
 inc-file    ::= { declaration }
@@ -1103,7 +1134,8 @@ arg            ::= [identifier "="] expr
 
 #### 声明与命令调用语义
 
-- 场景内的 `property` 与 `command` 返回表单默认均为 `int`。仅档案 `4`、`6`、`11`、`14`、`15` 和 `18` 允许在 `command` 外声明 `call` 局部 `property`（其他档案禁止）；每当完成一条 `command` 定义体解析后，编译器退出命令上下文并清空 `call` 作用域（包含嵌套命令定义结束后）。
+- 局部 `property` 的表单与 `command` 的返回表单默认均为 `int`。局部 `property` 允许声明为 `void`，`#property` 指令禁止使用 `void`。命令形参可显式使用 `intref`、`strref`、`intlistref` 或 `strlistref`。
+- 仅档案 `4`、`6`、`11`、`14`、`15` 和 `18` 允许在 `command` 外声明 `call` 局部 `property`。编译器每次解析完 `command` 定义体，都会退出命令上下文并清空 `call` 作用域。嵌套命令定义也遵循这一规则。
 - 声明属性或命令形参中的 `[expr]` 大小表达式必须具有 `int` 表单；对 `intlist` / `strlist` 省略大小时压入默认值 `0`。命令返回值类型仅由表单名决定（忽略索引）。
 - 命令定义分 3 种情况：全局 `.inc` 声明的 `#command` 在整个编译目录内必须**恰有 1 处实现定义**（即使未被调用），且返回表单、参数个数及逐位表单须与声明严格一致；场景内 `#inc_start`..`#inc_end` 声明的局部 `#command` 须在**同一场景内**有签名一致的实现定义；未在全局或场景头声明而直接定义 `command` 时，自动按自身签名注册到当前 `scene` 作用域。
 - 调用命令时按重载签名先后匹配位置实参与命名实参（位置实参重排在全部命名实参之前，组内保持相对顺序）：普通值形参（`int` / `str`）与 `__args` 接受自动解引用传入 `intref` / `strref` 标量引用；显式引用形参与 `__argsref` 须传入引用（在语义阶段 `__argsref` 会将标量值表单记为对应引用表单，但字节码生成阶段对字面量、运算符表达式、跳转和列表报错要求引用）；档案 `15` 保留 `wipe(key_skip=...)` 与 `mask_wipe(key_skip=...)` 的 `intref`。

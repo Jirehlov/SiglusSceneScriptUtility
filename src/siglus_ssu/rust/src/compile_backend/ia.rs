@@ -242,10 +242,12 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
         Err(())
     }
 
-    pub fn strip_comments(&mut self) -> Result<(), ()> {
+    fn strip_comments(&mut self, codes: &RuntimeCodes) -> Result<(), ()> {
         let raw: String = self.text.iter().collect();
         let options = TextCommentOptions {
             case_mode: CaseMode::Lower,
+            lowercase_double_quoted: codes.lowercase_inc_strings
+                && self.parent_form == codes.forms.global.name.as_str(),
             single_quote_mode: SingleQuoteMode::String,
             single_escape_chars: "\"\\n",
             double_escape_chars: "\"\\n",
@@ -1109,7 +1111,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
     }
 
     pub fn step1(&mut self, iad: &mut IaData, scratch: &mut IaScratch) -> Result<(), ()> {
-        self.strip_comments()?;
+        self.strip_comments(&iad.codes)?;
         let mut pos = 0usize;
         let mut line = 1usize;
         let mut loop_count = 0usize;
