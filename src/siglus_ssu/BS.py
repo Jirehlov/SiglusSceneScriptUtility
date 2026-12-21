@@ -271,7 +271,7 @@ def _collect_statement_stats(root, plad, stats, inc_command_cnt, operator_tables
             strings["dialogue_text_lines"] += 1
             continue
         if nt == C.NT_S_NAME:
-            name = plad["str_list"][sen["name"]["name"]["atom"]["opt"]]
+            name = plad["str_list"][sen["name"]["atom"]["opt"]]
             strings["speaker_names"] += 1
             if name:
                 stats["_unique_speakers"].add(name)
@@ -648,10 +648,6 @@ class BS:
 
     @iterative_method
     def bs_sentence_sub(s, node):
-        if node is None:
-            return True
-        if not isinstance(node, dict):
-            return False
         nt = int(node.get("node_type", 0) or 0)
         if nt == C.NT_S_LABEL:
             index = node["label"]["label"]["atom"]["opt"]
@@ -688,9 +684,9 @@ class BS:
         if nt == C.NT_S_COMMAND:
             return s.bs_command(node.get("command"))
         if nt == C.NT_S_TEXT:
-            return s.bs_text(node.get("text"))
+            return s.bs_text(node["text"]["atom"])
         if nt == C.NT_S_NAME:
-            return s.bs_name(node.get("name"))
+            return s.bs_name(node["name"])
         if nt == C.NT_S_EOF:
             return s.bs_eof()
         return False
@@ -1004,33 +1000,26 @@ class BS:
         s.out_scn["scn"].push_i32(form)
         return True
 
-    def bs_text(s, text):
-        if text is None:
-            return True
+    def bs_text(s, atom):
         s.bs_push_msg_block()
-        atom = (text.get("text") or text or {}).get("atom") or {}
-        opt = int(atom.get("opt", 0) or 0)
-        line = int(atom.get("line", 0) or 0)
         s.out_scn["scn"].push_u8(C.CD_PUSH)
         s.out_scn["scn"].push_i32(_fc(C.FM_STR))
-        s.out_scn["scn"].push_i32(opt)
+        s.out_scn["scn"].push_i32(atom["opt"])
         s.out_scn["scn"].push_u8(C.CD_TEXT)
         s.out_scn["scn"].push_i32(s.cur_read_flag_no)
         s.cur_read_flag_no += 1
-        s.out_scn["read_flag_list"].append({"line_no": line})
+        s.out_scn["read_flag_list"].append({"line_no": atom["line"]})
         if s.read_flag_atoms is not None:
-            s.read_flag_atoms.append(int(atom.get("id", -1)))
+            s.read_flag_atoms.append(atom["id"])
         return True
 
     def bs_name(s, name):
-        if name is None:
-            return True
         s.bs_push_msg_block()
-        if not s.bs_literal(name.get("name")):
+        if not s.bs_literal(name):
             return False
         s.out_scn["scn"].push_u8(C.CD_NAME)
         if s.namae_by_text is not None:
-            opt = int(((name.get("name") or {}).get("atom") or {}).get("opt", 0) or 0)
+            opt = name["atom"]["opt"]
             index = s.out_scn["str_sort_index"][opt]
             s.namae_by_text.setdefault(s.out_scn["str_list"][index], opt)
         return True

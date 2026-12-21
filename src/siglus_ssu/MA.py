@@ -127,8 +127,6 @@ class MA:
         for sen in (ss or {}).get("sentense_list", []):
             if not s.ma_sentence(sen):
                 return 0
-        if isinstance(ss, dict):
-            ss["node_form"] = C.FM_VOID
         return 1
 
     @iterative_method
@@ -138,21 +136,24 @@ class MA:
                 return 0
         s.ft.reset_call()
         s.psad["cur_call_prop_cnt"] = 0
-        if isinstance(b, dict):
-            b["node_form"] = C.FM_VOID
         return 1
 
     @iterative_method
     def ma_sentence(s, sen):
         if not isinstance(sen, dict):
             return 0
-        sel = [False]
         t = sen.get("node_type")
-        if t == C.NT_S_LABEL:
-            ok = s.ma_label(sen.get("label"))
-        elif t == C.NT_S_Z_LABEL:
-            ok = s.ma_label(sen.get("z_label"))
-        elif t == C.NT_S_DEF_PROP:
+        if t in (
+            C.NT_S_LABEL,
+            C.NT_S_Z_LABEL,
+            C.NT_S_CONTINUE,
+            C.NT_S_BREAK,
+            C.NT_S_TEXT,
+            C.NT_S_EOF,
+        ):
+            return 1
+        sel = [False]
+        if t == C.NT_S_DEF_PROP:
             ok = s.ma_def_prop(sen.get("def_prop"))
         elif t == C.NT_S_DEF_CMD:
             ok = yield (s.ma_def_cmd, sen.get("def_cmd"))
@@ -166,34 +167,19 @@ class MA:
             ok = yield (s.ma_for, sen.get("For"))
         elif t == C.NT_S_WHILE:
             ok = yield (s.ma_while, sen.get("While"))
-        elif t == C.NT_S_CONTINUE:
-            ok = s.ma_label(sen.get("Continue"))
-        elif t == C.NT_S_BREAK:
-            ok = s.ma_label(sen.get("Break"))
         elif t == C.NT_S_SWITCH:
             ok = yield (s.ma_switch, sen.get("Switch"))
         elif t == C.NT_S_ASSIGN:
             ok = s.ma_assign(sen.get("assign"), sel)
         elif t == C.NT_S_COMMAND:
             ok = s.ma_command(sen.get("command"), sel)
-        elif t == C.NT_S_TEXT:
-            ok = s.ma_label(sen.get("text"))
         elif t == C.NT_S_NAME:
-            ok = s.ma_name(sen.get("name"))
-        elif t == C.NT_S_EOF:
-            ok = s.ma_label(sen.get("eof"))
+            ok = s.ma_literal(sen.get("name"))
         else:
             return 0
         if not ok:
             return 0
-        sen["node_form"] = C.FM_VOID
         sen["is_include_sel"] = bool(sel[0])
-        return 1
-
-    @staticmethod
-    def ma_label(n):
-        if isinstance(n, dict):
-            n["node_form"] = C.FM_VOID
         return 1
 
     def ma_def_prop(s, n, parameter=False):
@@ -204,8 +190,6 @@ class MA:
             )
         if n.get("form") and not s.ma_form(n.get("form")):
             return 0
-        if isinstance(n, dict):
-            n["node_form"] = C.FM_VOID
         u = s.plad.get("unknown_list", [])
         name = u[n.get("name", {}).get("atom", {}).get("opt", 0)] if u else ""
         sz = 0
@@ -251,8 +235,6 @@ class MA:
         if not (yield (s.ma_block, (n or {}).get("block"))):
             return 0
         s.psad["command_in"] = 0
-        if isinstance(n, dict):
-            n["node_form"] = C.FM_VOID
         return 1
 
     def ma_goto(s, n):
@@ -267,7 +249,6 @@ class MA:
                     "TNMSERR_MA_SEL_CANNOT_USE_IN_GOTO",
                     (n.get("Goto") or {}).get("atom"),
                 )
-        n["node_form"] = C.FM_VOID
         return 1
 
     @iterative_method
@@ -293,9 +274,7 @@ class MA:
         if not isinstance(n, dict):
             return 0
         if n.get("node_type") == C.NT_RETURN_WITH_ARG:
-            if not s.ma_exp(n.get("exp"), sel):
-                return 0
-        n["node_form"] = C.FM_VOID
+            return s.ma_exp(n.get("exp"), sel)
         return 1
 
     @iterative_method
@@ -316,7 +295,6 @@ class MA:
             for sen in sub.get("block", []):
                 if not (yield (s.ma_sentence, sen)):
                     return 0
-        n["node_form"] = C.FM_VOID
         return 1
 
     @iterative_method
@@ -343,7 +321,6 @@ class MA:
         for sen in n.get("block", []):
             if not (yield (s.ma_sentence, sen)):
                 return 0
-        n["node_form"] = C.FM_VOID
         return 1
 
     @iterative_method
@@ -364,7 +341,6 @@ class MA:
         for sen in n.get("block", []):
             if not (yield (s.ma_sentence, sen)):
                 return 0
-        n["node_form"] = C.FM_VOID
         return 1
 
     @iterative_method
@@ -412,7 +388,6 @@ class MA:
             for sen in (n.get("Default") or {}).get("block", []):
                 if not (yield (s.ma_sentence, sen)):
                     return 0
-        n["node_form"] = C.FM_VOID
         return 1
 
     def ma_assign(s, n, sel):
@@ -459,7 +434,6 @@ class MA:
                 )
             n["set_flag"] = True
             n["al_id"] = 1
-        n["node_form"] = C.FM_VOID
         return 1
 
     def ma_command(s, n, sel):
@@ -472,7 +446,6 @@ class MA:
                 "TNMSERR_MA_ELEMENT_IS_PROPERTY",
                 s.last_atom((n.get("command") or {}).get("elm_list")),
             )
-        n["node_form"] = C.FM_VOID
         return 1
 
     @iterative_method
@@ -757,26 +730,17 @@ class MA:
                 return s.error(
                     "TNMSERR_MA_DEF_PROP_NOT_INT", (n.get("open_b") or {}).get("atom")
                 )
-        n["node_form"] = C.FM_VOID
         return 1
 
     @iterative_method
     def ma_arg_list(s, n, sel):
         if not isinstance(n, dict):
-            n = {"arg": [], "named_arg_cnt": 0}
-        for a in n.get("arg", []):
-            if not (yield (s.ma_arg, a, sel)):
+            return 1
+        for arg in n.get("arg", []):
+            if not isinstance(arg, dict):
                 return 0
-        n["node_form"] = C.FM_VOID
-        return 1
-
-    @iterative_method
-    def ma_arg(s, n, sel):
-        if not isinstance(n, dict):
-            return 0
-        if not (yield (s.ma_exp, n.get("exp"), sel)):
-            return 0
-        n["node_form"] = (n.get("exp") or {}).get("node_form")
+            if not (yield (s.ma_exp, arg.get("exp"), sel)):
+                return 0
         return 1
 
     def check_arg_list(s, info, real):
@@ -877,14 +841,6 @@ class MA:
             ex = a.get("exp")
             if isinstance(ex, dict):
                 ex["tmp_form"] = forms[i]
-        return 1
-
-    def ma_name(s, n):
-        if not isinstance(n, dict):
-            return 0
-        if not s.ma_literal(n.get("name")):
-            return 0
-        n["node_form"] = C.FM_VOID
         return 1
 
     @staticmethod

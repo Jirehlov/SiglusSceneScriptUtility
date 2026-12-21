@@ -4,7 +4,7 @@ from .common import iterative_method, normalize_atom
 
 
 def N(ln, **k):
-    return {"node_line": ln, "node_form": 0, "node_type": 0, "node_sub_type": 0, **k}
+    return {"node_line": ln, "node_type": 0, **k}
 
 
 def statement_blocks(sentence, node_type):
@@ -33,13 +33,8 @@ class SA:
         s.piad = piad
         s.plad = plad
         s.atom_list = s.plad["atom_list"]
-        s.label_list = [
-            {"name": x.get("name", ""), "line": x.get("line", 0), "exist": False}
-            for x in s.plad.get("label_list", [])
-        ]
-        s.z_label_list = [
-            {"line": -1, "exist": False} for _ in range(C.TNM_Z_LABEL_CNT)
-        ]
+        s.defined_labels = [False] * len(plad.get("label_list", []))
+        s.defined_z_labels = [False] * C.TNM_Z_LABEL_CNT
         s.last = {
             "type": "TNMSERR_SA_NONE",
             "atom": normalize_atom(s.atom_list[0]),
@@ -215,8 +210,9 @@ class SA:
         try:
             p = i
             err = s.last
-            sen = N(s._a(p).get("line", 0), is_include_sel=False)
-            parser = s._sentence_parsers.get(s._a(p).get("type"))
+            atom = s._a(p)
+            sen = N(atom.get("line", 0), is_include_sel=False)
+            parser = s._sentence_parsers.get(atom.get("type"))
             if parser is not None:
                 fn, nt, ky = parser
                 ok, p2, x = yield (getattr(s, fn), p)
@@ -244,13 +240,11 @@ class SA:
                 sen["node_type"] = C.NT_S_TEXT
                 s.last = err
                 return 1, p2, sen
-            ok, p2, ef = s.sa_atom(p, C.LA_T["EOF"])
-            if ok:
-                sen["eof"] = ef
+            if atom.get("type") == C.LA_T["EOF"]:
                 sen["node_type"] = C.NT_S_EOF
                 s.last = err
-                return 1, p2, sen
-            return s.error("TNMSERR_SA_SENTENCE_ILLEGAL", s._a(p)), i, None
+                return 1, p + 1, sen
+            return s.error("TNMSERR_SA_SENTENCE_ILLEGAL", atom), i, None
         finally:
             s.nesting -= 1
 
@@ -261,11 +255,10 @@ class SA:
         if not ok:
             return 0, i, None
         idx = lb["atom"].get("opt", 0)
-        if 0 <= idx < len(s.label_list) and s.label_list[idx].get("exist"):
-            return s.error("TNMSERR_SA_LABEL_OVERLAPPED", lb["atom"]), i, None
-        if 0 <= idx < len(s.label_list):
-            s.label_list[idx]["line"] = lb["node_line"]
-            s.label_list[idx]["exist"] = True
+        if 0 <= idx < len(s.defined_labels):
+            if s.defined_labels[idx]:
+                return s.error("TNMSERR_SA_LABEL_OVERLAPPED", lb["atom"]), i, None
+            s.defined_labels[idx] = True
         s.last = err
         return 1, p, N(s._a(i).get("line", 0), label=lb)
 
@@ -276,15 +269,13 @@ class SA:
         if not ok:
             return 0, i, None
         zi = z["atom"].get("opt", 0)
-        if 0 <= zi < C.TNM_Z_LABEL_CNT and s.z_label_list[zi].get("exist"):
-            return s.error("TNMSERR_SA_Z_LABEL_OVERLAPPED", z["atom"]), i, None
-        if 0 <= zi < C.TNM_Z_LABEL_CNT:
-            s.z_label_list[zi]["line"] = z["node_line"]
-            s.z_label_list[zi]["exist"] = True
+        if 0 <= zi < len(s.defined_z_labels):
+            if s.defined_z_labels[zi]:
+                return s.error("TNMSERR_SA_Z_LABEL_OVERLAPPED", z["atom"]), i, None
+            s.defined_z_labels[zi] = True
         li = z["atom"].get("subopt", -1)
-        if 0 <= li < len(s.label_list):
-            s.label_list[li]["line"] = z["node_line"]
-            s.label_list[li]["exist"] = True
+        if 0 <= li < len(s.defined_labels):
+            s.defined_labels[li] = True
         s.last = err
         return 1, p, N(s._a(i).get("line", 0), z_label=z)
 
@@ -328,7 +319,6 @@ class SA:
             open_p=None,
             close_p=None,
             prop_list=[],
-            comma_list=[],
             form=None,
             block=None,
             cmd_id=0,
@@ -351,10 +341,9 @@ class SA:
                     ok, p, cp = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
                     if ok:
                         break
-                    ok, p, c = s.sa_atom(p, C.LA_T["COMMA"])
-                    if not ok:
+                    if s._a(p).get("type") != C.LA_T["COMMA"]:
                         return s.error("TNMSERR_SA_DEF_CMD_NO_COMMA", s._a(p)), i, None
-                    n["comma_list"].append(c)
+                    p += 1
             n["close_p"] = cp
         ok, p, _ = s.sa_atom(p, C.LA_T["COLON"])
         if ok:
@@ -1184,19 +1173,14 @@ class SA:
         )
 
     def sa_name(s, i):
-        p = i
-        err = s.last
-        ok, p, os = s.sa_atom(p, C.LA_T["OPEN_SUMI"])
-        if not ok:
+        if s._a(i).get("type") != C.LA_T["OPEN_SUMI"]:
             return 0, i, None
-        ok, p, nm = s.sa_atom(p, C.LA_T["VAL_STR"])
+        ok, p, nm = s.sa_atom(i + 1, C.LA_T["VAL_STR"])
         if not ok:
             return s.error("TNMSERR_SA_NAME_ILLEGAL_NAME", s._a(p)), i, None
-        ok, p, cs = s.sa_atom(p, C.LA_T["CLOSE_SUMI"])
-        if not ok:
+        if s._a(p).get("type") != C.LA_T["CLOSE_SUMI"]:
             return s.error("TNMSERR_SA_NAME_NO_CLOSE_SUMI", s._a(p)), i, None
-        s.last = err
-        return 1, p, N(s._a(i).get("line", 0), open_s=os, close_s=cs, name=nm)
+        return 1, p + 1, nm
 
     def sa_literal(s, i):
         tp = s._a(i).get("type")
@@ -1256,20 +1240,20 @@ class SA:
         if not ok:
             return 0, sad
         s.clear()
-        for i, x in enumerate(s.label_list):
-            if not x.get("exist"):
+        for i, defined in enumerate(s.defined_labels):
+            if not defined:
                 s.error(
                     "TNMSERR_SA_LABEL_NOT_EXIST",
                     {
                         "id": 0,
-                        "line": x["line"],
+                        "line": s.plad["label_list"][i].get("line", 0),
                         "type": C.LA_T["LABEL"],
                         "opt": i,
                         "subopt": 0,
                     },
                 )
                 return 0, sad
-        if not s.z_label_list[0].get("exist"):
+        if not s.defined_z_labels[0]:
             s.error("TNMSERR_SA_Z_LABEL_00_NOT_EXIST")
             return 0, sad
         if any(not cmd["is_defined"] for cmd in s.piad["commands"].values()):

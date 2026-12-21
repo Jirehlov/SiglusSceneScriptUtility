@@ -898,47 +898,48 @@ def _pck_add_forwarded_dialogues(program, rows, read_scene):
     acyclic = dict(program.direct_dialogue_scopes())
     expected = dict.fromkeys(acyclic, 0)
     unreadable = False
-    history = None
-    int_form = C.resolve_form_code(C.FM_INT)
-    prefix = struct.pack("<BBi", C.CD_ELM_POINT, C.CD_PUSH, int_form)
-    if program.history_entries:
-        history = prefix + struct.pack("<i", C.ELM_GLOBAL_FARCALL)[:-1]
+    history = bool(program.history_entries)
+    scanned_all = len(program.indexed_scenes) == len(rows)
     candidates = defaultdict(set)
     while pending or history:
-        local = defaultdict(dict)
-        shared = {}
+        commands = {}
         for scope in pending:
             number, start, _ = scope
             for command in program.commands_at(number, start):
-                code = C.create_elm_code(C.ELM_OWNER_USER_CMD, 0, command)
-                patterns = (
-                    shared if command < program.global_commands else local[number]
-                )
-                patterns[command] = prefix + struct.pack("<i", code), scope
+                owner = None if command < program.global_commands else number
+                commands[owner, command] = scope
         pending = set()
-        if shared or local or history:
+        if not scanned_all and (history or any(sn is None for sn, _ in commands)):
             for number, row in enumerate(rows):
-                patterns = shared | local.get(number, {})
-                if not (patterns or history):
+                if number in program.indexed_scenes:
                     continue
                 if "texts" not in row or not (blob := read_scene(number)):
                     unreadable = True
                     continue
-                matched = set()
-                for cmd, (signature, scope) in patterns.items():
-                    if scope in expected:
-                        count = blob.count(signature[1:])
-                        if not count:
-                            continue
-                        expected[scope] += count
-                    if signature in blob:
-                        matched.add(cmd)
-                if matched:
-                    candidates[number].update(matched)
-                    pending.update(program.note_forwarded_calls(number, matched))
-                elif history and history in blob:
-                    candidates.setdefault(number, set())
-        history = None
+                program.index_dialogue_calls(number, blob)
+            scanned_all = True
+        matched = defaultdict(set)
+        if history:
+            for number in program.farcall_scenes:
+                matched[number] = set()
+            history = False
+        for (owner, command), scope in commands.items():
+            code = C.create_elm_code(C.ELM_OWNER_USER_CMD, 0, command)
+            uses = program.command_uses.get(struct.pack("<i", code))
+            if not uses or (owner is not None and owner not in uses):
+                continue
+            numbers = uses if owner is None else (owner,)
+            for number in numbers:
+                count, called = uses[number]
+                if scope in expected:
+                    expected[scope] += count
+                if called:
+                    matched[number].add(command)
+        for number in sorted(matched):
+            calls = matched[number]
+            candidates[number].update(calls)
+            if calls:
+                pending.update(program.note_forwarded_calls(number, calls))
     completed = dict.fromkeys(acyclic, 0)
     for number, commands in candidates.items():
         rows[number]["texts"].extend(

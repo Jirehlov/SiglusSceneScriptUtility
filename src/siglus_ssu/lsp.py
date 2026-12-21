@@ -2168,8 +2168,7 @@ def semantic_tokens_for_result(
     unused_macro_symbol_ids: set[str],
     position_encoding: str,
 ) -> list[int]:
-    candidates: list[tuple[int, int, int, int, int, int, int]] = []
-    order = 0
+    candidates: list[tuple[int, int, int, int, int, int]] = []
     identity = _path_identity(result.path)
 
     def modifiers_for(symbol_id: str, kind: str, declaration: bool) -> int:
@@ -2213,14 +2212,12 @@ def semantic_tokens_for_result(
         modifiers: int,
         priority: int,
     ) -> None:
-        nonlocal order
         token_type_id = SEMANTIC_TOKEN_TYPE_INDEX.get(token_type)
         if token_type_id is None or end_char <= start_char:
             return
         candidates.append(
-            (priority, order, line, start_char, end_char, token_type_id, modifiers)
+            (priority, line, start_char, end_char, token_type_id, modifiers)
         )
-        order += 1
 
     for occurrence in occurrences_for_result(result):
         if (
@@ -2255,7 +2252,7 @@ def semantic_tokens_for_result(
             add_token(token.line, token.start_char, token.end_char, "type", 0, 10)
     selected: dict[tuple[int, int, int], tuple[int, int]] = {}
     starts: dict[int, list[int]] = {}
-    for _, _, line, start_char, _, _, _ in candidates:
+    for _, line, start_char, _, _, _ in candidates:
         starts.setdefault(line, []).append(start_char)
     starts = {line: sorted(set(values)) for line, values in starts.items()}
     occupied: dict[int, list[int | None]] = {
@@ -2263,13 +2260,12 @@ def semantic_tokens_for_result(
     }
     for (
         _priority,
-        _order,
         line,
         start_char,
         end_char,
         token_type_id,
         modifiers,
-    ) in sorted(candidates, key=lambda item: (-item[0], item[2], item[3], item[1])):
+    ) in sorted(candidates, key=lambda item: (-item[0], item[1], item[2])):
         coordinates = starts[line]
         ranges = occupied[line]
         index = bisect_left(coordinates, end_char)
@@ -2322,13 +2318,14 @@ def semantic_tokens_for_result(
 def _scene_references(
     result: AnalysisResult, symbols: tuple[str, ...]
 ) -> list[SymbolOccurrence]:
+    wanted = set(symbols)
     if result.native_link is not None:
         table = result.native_link[2]
-        groups = {i for i, group in enumerate(table.symbols) if group[0] in symbols}
+        groups = {i for i, group in enumerate(table.symbols) if group[0] in wanted}
         items = table.occurrences(groups)
     else:
         items = (
-            item for item in occurrences_for_result(result) if item.symbol_id in symbols
+            item for item in occurrences_for_result(result) if item.symbol_id in wanted
         )
     return sorted(items, key=_occurrence_position)
 
@@ -3009,18 +3006,24 @@ class DirectoryLinkDiagnosticsEntry:
             self.occurrences.pop(symbol, None)
         self.include_occurrences = None
 
-    def occurrences_for(self, symbol: str) -> list[SymbolOccurrence]:
-        cached = self.occurrences.get(symbol)
-        if cached is not None:
-            return cached
-        sources = self.occurrence_sources.get(symbol)
-        if not sources:
-            return []
-        found = []
+    def occurrences_for(self, *symbols: str) -> list[SymbolOccurrence]:
+        if len(symbols) == 1 and symbols[0] in self.occurrences:
+            return self.occurrences[symbols[0]]
+        groups = {}
+        found = {}
+        for symbol in symbols:
+            if symbol in self.occurrences or symbol in found:
+                continue
+            sources = self.occurrence_sources.get(symbol)
+            if sources:
+                found[symbol] = []
+                for path, indices in sources.items():
+                    groups.setdefault(path, []).extend(indices)
         seen = set()
-        for path in sorted(sources, key=self.file_order.__getitem__):
-            for item in self.file_occurrences[path].occurrences(set(sources[path])):
+        for path in sorted(groups, key=self.file_order.__getitem__):
+            for item in self.file_occurrences[path].occurrences(set(groups[path])):
                 marker = (
+                    item.symbol_id,
                     item.path,
                     item.line,
                     item.start_char,
@@ -3029,10 +3032,16 @@ class DirectoryLinkDiagnosticsEntry:
                 )
                 if marker not in seen:
                     seen.add(marker)
-                    found.append(item)
-        found.sort(key=_occurrence_position)
-        self.occurrences[symbol] = found
-        return found
+                    found[item.symbol_id].append(item)
+        for items in found.values():
+            items.sort(key=_occurrence_position)
+        self.occurrences.update(found)
+        if len(symbols) == 1:
+            return self.occurrences.get(symbols[0], [])
+        return sorted(
+            chain.from_iterable(self.occurrences.get(key, ()) for key in symbols),
+            key=_occurrence_position,
+        )
 
     def command_records(self, symbol: str) -> Iterable[DefinitionRecord]:
         sources = self.command_sources.get(symbol, {})
@@ -6143,13 +6152,8 @@ class SSLanguageServer:
         else:
             if entry is None:
                 refs = _scene_references(result, symbols)
-            elif len(symbols) == 1:
-                refs = entry.occurrences_for(symbols[0])
             else:
-                refs = sorted(
-                    chain.from_iterable(entry.occurrences_for(key) for key in symbols),
-                    key=_occurrence_position,
-                )
+                refs = entry.occurrences_for(*symbols)
             if not include_declaration:
                 refs = [item for item in refs if not item.definition]
             ranges = _occurrence_ranges(refs, self.position_encoding, text_for_path)

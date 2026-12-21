@@ -492,7 +492,6 @@ def _test_one(
     timings = []
     status = "PENDING"
     detail = ""
-    original_blob = b""
     result_profile = None
     result_allow_invalid = None
     result_backend = None

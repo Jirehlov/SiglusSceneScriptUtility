@@ -868,23 +868,28 @@ def _py_png_idat(data, width, height, chips):
         if y in events:
             active.symmetric_difference_update(events[y])
             sources = [chips[i] for i in sorted(active)]
-            spans = sorted((x * 4, w * 4) for x, _, w, _, _ in sources)
+            spans = []
+            for left, right in sorted(
+                (x * 4, (x + w) * 4) for x, _, w, _, _ in sources
+            ):
+                if spans and left <= spans[-1][1]:
+                    spans[-1] = spans[-1][0], max(right, spans[-1][1])
+                else:
+                    spans.append((left, right))
         if not sources:
             continue
         for x, top, w, _, offset in sources:
             length = w * 4
             pos = offset + (y - top) * length
             line[x * 4 : x * 4 + length] = view[pos : pos + length]
-        line[::4], line[2::4] = line[2::4], line[::4]
         base = y * pitch + 1
-        for x, length in spans:
-            start = max(base + x, cursor)
-            end = base + x + length
-            if start < end:
-                gap(start - cursor)
-                pending.extend(line[start - base : end - base])
-                flush(False)
-                cursor = end
+        for left, right in spans:
+            gap(base + left - cursor)
+            pixels = line[left:right]
+            pixels[::4], pixels[2::4] = pixels[2::4], pixels[::4]
+            pending.extend(pixels)
+            flush(False)
+            cursor = base + right
     gap(pitch * height - cursor)
     flush(True)
     output.extend(b"\x01\x00\x00\xff\xff")

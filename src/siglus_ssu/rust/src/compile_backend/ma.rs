@@ -517,8 +517,7 @@ impl<'a> SemanticAnalyzer<'a> {
             if info.kind == ElementKind::Command {
                 let mut argument_selection = false;
                 for argument in &mut element.args.args {
-                    argument.value.temp_form =
-                        self.small_expression(&mut argument.value, &mut argument_selection)?;
+                    self.small_expression(&mut argument.value, &mut argument_selection)?;
                 }
                 self.finish_command_element(element, &info, argument_selection, selection)?;
             }
@@ -611,8 +610,7 @@ impl<'a> SemanticAnalyzer<'a> {
         let form = match &mut node.payload {
             AstPayload::Goto { kind, args, .. } => {
                 for argument in &mut args.args {
-                    argument.value.temp_form =
-                        self.small_expression(&mut argument.value, selection)?;
+                    self.small_expression(&mut argument.value, selection)?;
                 }
                 match kind {
                     GotoKind::Gosub => self.codes.forms.int.code,
@@ -1496,12 +1494,11 @@ impl<'a, 'data: 'a> SemanticSession<'a, 'data> {
             let arguments = &mut input.0;
             let selection = &mut input.1;
             for argument in &mut arguments.args {
-                let form = semantic_try!(
+                semantic_try!(
                     self,
                     input,
                     semantic_step!(self, executor, analyze_node(&mut argument.value, selection))
                 );
-                argument.value.temp_form = form;
             }
             Ok(())
         };

@@ -9829,7 +9829,7 @@ fn source_slice(text: &SourceText, start: usize, end: usize) -> SourceText {
         Arc::new(Text::new(text.chars[start..end].to_vec()))
     }
 }
-fn source_top_positions(chars: &[u32]) -> impl Iterator<Item = usize> + '_ {
+fn source_depths(chars: &[u32]) -> impl Iterator<Item = (usize, i64)> + '_ {
     let mut depth = 0i64;
     let mut quoted = false;
     let mut escape = false;
@@ -9857,17 +9857,35 @@ fn source_top_positions(chars: &[u32]) -> impl Iterator<Item = usize> + '_ {
             } else if matches!(code, 41 | 93 | 125) {
                 depth -= 1;
             }
-            (depth == 0).then_some(index)
+            Some((index, depth))
         })
 }
-fn trim_source_parens(mut chars: &[u32]) -> &[u32] {
-    chars = trim_source_chars(chars);
-    while chars.first() == Some(&40) && chars.last() == Some(&41) {
-        if source_top_positions(chars)
-            .any(|index| matches!(chars[index], 41 | 93 | 125) && index + 1 != chars.len())
-        {
-            break;
+fn source_top_positions(chars: &[u32]) -> impl Iterator<Item = usize> + '_ {
+    source_depths(chars).filter_map(|(index, depth)| (depth == 0).then_some(index))
+}
+fn trim_source_parens(chars: &[u32]) -> &[u32] {
+    let mut chars = trim_source_chars(chars);
+    if chars.first() != Some(&40) || chars.last() != Some(&41) {
+        return chars;
+    }
+    let mut suffix = chars.len() - 1;
+    while chars[suffix - 1] == 41 || is_space(chars[suffix - 1]) {
+        suffix -= 1;
+    }
+    let mut layers = chars.len();
+    for (index, depth) in source_depths(chars) {
+        if !matches!(chars[index], 41 | 93 | 125) {
+            continue;
         }
+        if depth == 0 && index + 1 < chars.len() {
+            return chars;
+        }
+        if index < suffix {
+            layers = layers.min(depth as usize);
+        }
+    }
+    while layers > 0 && chars.first() == Some(&40) && chars.last() == Some(&41) {
+        layers -= 1;
         chars = trim_source_chars(&chars[1..chars.len() - 1]);
     }
     chars

@@ -1278,7 +1278,8 @@ def _relations_hold(facts):
 
     def root(term):
         while (parent := parents.get(term, term)) != term:
-            term = parent
+            parents[term] = parents[parent]
+            term = parents[term]
         return term
 
     for predicate, truth in predicates:
@@ -1303,7 +1304,13 @@ def _relations_hold(facts):
                 return _EQUAL_INT_RESULTS[term.opcode]
         return result
 
-    relations = {}
+    outgoing = defaultdict(dict)
+    incoming = defaultdict(dict)
+
+    def add_relation(a, b, gap):
+        if gap > outgoing[a].get(b, -1):
+            outgoing[a][b] = incoming[b][a] = gap
+
     differences = []
     for predicate, truth in predicates:
         a, b = map(root, predicate.operands)
@@ -1317,7 +1324,7 @@ def _relations_hold(facts):
                 a, b = b, a
             if a == b and truth:
                 return False
-            relations[a, b] = max(relations.get((a, b), 0), int(truth))
+            add_relation(a, b, int(truth))
     domains = {}
     strings = defaultdict(set)
     bindings = dict(facts)
@@ -1342,16 +1349,13 @@ def _relations_hold(facts):
                 min(prior.stop, bound.stop),
                 prior.excluded | bound.excluded,
             )
-    groups = set(map(root, parents))
-    for middle in groups:
-        left = [(a, gap) for (a, b), gap in relations.items() if b == middle]
-        right = [(b, gap) for (a, b), gap in relations.items() if a == middle]
-        for a, first in left:
-            for b, second in right:
+    for middle in incoming.keys() & outgoing.keys():
+        for a, first in incoming[middle].items():
+            for b, second in outgoing[middle].items():
                 gap = first + second
                 if a == b and gap:
                     return False
-                relations[a, b] = max(relations.get((a, b), 0), gap)
+                add_relation(a, b, gap)
     numeric = {
         root(term)
         for predicate, _ in predicates
@@ -1360,17 +1364,18 @@ def _relations_hold(facts):
     }
     limits = {group: domains.get(group, _IntRange()) for group in numeric}
     lower = {group: bound.start for group, bound in limits.items()}
+    for a, values in strings.items():
+        for b, gap in outgoing.get(a, {}).items():
+            if a in numeric and b in numeric:
+                continue
+            opcode = C.OP_LESS if gap else C.OP_LESS_EQUAL
+            if any(
+                _compare_strings(opcode, left, right) == 0
+                for left in values
+                for right in strings.get(b, ())
+            ):
+                return False
     pending = deque(numeric)
-    ordered = defaultdict(list)
-    for (a, b), gap in relations.items():
-        if a in numeric and b in numeric:
-            ordered[a].append((b, gap))
-        elif any(
-            _compare_strings(C.OP_LESS if gap else C.OP_LESS_EQUAL, left, right) == 0
-            for left in strings.get(a, ())
-            for right in strings.get(b, ())
-        ):
-            return False
     while pending:
         group = pending.popleft()
         bound = limits[group]
@@ -1380,8 +1385,8 @@ def _relations_hold(facts):
         if bottom >= bound.stop:
             return False
         lower[group] = bottom
-        for other, gap in ordered[group]:
-            if bottom + gap > lower[other]:
+        for other, gap in outgoing.get(group, {}).items():
+            if other in lower and bottom + gap > lower[other]:
                 lower[other] = bottom + gap
                 pending.append(other)
     fixed = {
@@ -1393,7 +1398,7 @@ def _relations_hold(facts):
         == 1
     }
     distinct = all(
-        not ((a, b) in relations and (b, a) in relations)
+        not (b in outgoing.get(a, ()) and a in outgoing.get(b, ()))
         and not (a in fixed and b in fixed and fixed[a] == fixed[b])
         and not any(
             _compare_strings(C.OP_EQUAL, left, right) == 1
@@ -1402,12 +1407,10 @@ def _relations_hold(facts):
         )
         for a, b in differences
     )
-    return distinct and _finite_disequalities_hold(
-        differences, limits, lower, relations
-    )
+    return distinct and _finite_disequalities_hold(differences, limits, lower, outgoing)
 
 
-def _finite_disequalities_hold(differences, limits, lower, relations):
+def _finite_disequalities_hold(differences, limits, lower, outgoing):
     small = {
         group
         for a, b in differences
@@ -1433,8 +1436,9 @@ def _finite_disequalities_hold(differences, limits, lower, relations):
             choices[group] = values
     ordered = [
         (a, b, gap)
-        for (a, b), gap in relations.items()
-        if a in choices and b in choices
+        for a in choices
+        for b, gap in outgoing.get(a, {}).items()
+        if b in choices
     ]
     for values in product(*choices.values()):
         binding = dict(zip(choices, values))
@@ -3100,6 +3104,14 @@ class _ScriptProgram:
                     for element in elements
                 )
 
+            self.indexed_scenes = set()
+            self.command_uses = defaultdict(dict)
+            self.farcall_scenes = set()
+            self.farcall_marker = signature(C.ELM_GLOBAL_FARCALL)[:-1]
+            push = signature(C.create_elm_code(C.ELM_OWNER_USER_CMD, 0, 0))
+            self.command_push_pattern = re.compile(
+                re.escape(push[1:-4]) + b"(.." + re.escape(push[-2:]) + b")", re.DOTALL
+            )
             self.name_marker = signature(C.ELM_GLOBAL_NAMAE)
             self.history_markers = (
                 signature(C.ELM_GLOBAL_MSGBK, C.ELM_MSGBK_ADD_NAMAE),
@@ -3403,7 +3415,21 @@ class _ScriptProgram:
             i += 1
         return True
 
+    def index_dialogue_calls(self, sn, blob):
+        self.indexed_scenes.add(sn)
+        if self.farcall_marker in blob:
+            self.farcall_scenes.add(sn)
+        for match in self.command_push_pattern.finditer(blob):
+            uses = self.command_uses[match[1]]
+            count, called = uses.get(sn, (0, False))
+            pos = match.start()
+            uses[sn] = (
+                count + 1,
+                called or (pos > 0 and blob[pos - 1] == C.CD_ELM_POINT),
+            )
+
     def note_dialogue_commands(self, sn, blob):
+        self.index_dialogue_calls(sn, blob)
         names = self.name_marker in blob
         history = all(marker in blob for marker in self.history_markers)
         if not (names or history):

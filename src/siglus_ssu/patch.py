@@ -656,18 +656,12 @@ def _pe32_patch_header(data: bytes):
 
 
 def _add_lang_string_section(data: bytearray, texts, changes):
-    unique = []
-    for text in texts:
-        text = str(text)
-        if text not in unique:
-            unique.append(text)
+    unique = dict.fromkeys(map(str, texts))
     if not unique:
         return {}
     blob = bytearray()
     string_offsets = {}
     for text in unique:
-        if len(blob) & 1:
-            blob.append(0)
         string_offsets[text] = len(blob)
         blob.extend(_utf16z(text))
     original_layout = parse_pe32_layout(bytes(data))

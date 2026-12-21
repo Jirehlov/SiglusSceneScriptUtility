@@ -111,9 +111,17 @@ pub fn encode<'py>(
                 spans.clear();
                 for &index in &active {
                     let (x, _, w, _, _) = chips[index];
-                    spans.push((usize::from(x) * 4, usize::from(w) * 4));
+                    let left = usize::from(x) * 4;
+                    spans.push((left, left + usize::from(w) * 4));
                 }
                 spans.sort_unstable();
+                spans.dedup_by(|next, prev| {
+                    if next.0 > prev.1 {
+                        return false;
+                    }
+                    prev.1 = prev.1.max(next.1);
+                    true
+                });
             }
             for &index in &active {
                 let (x, top, w, _, offset) = chips[index];
@@ -133,14 +141,10 @@ pub fn encode<'py>(
                 }
             }
             let base = y * pitch + 1;
-            for &(x, len) in &spans {
-                let start = (base + x).max(cursor);
-                let end = base + x + len;
-                if start < end {
-                    stream.gap(start - cursor)?;
-                    stream.store(&line[start - base..end - base])?;
-                    cursor = end;
-                }
+            for &(left, right) in &spans {
+                stream.gap(base + left - cursor)?;
+                stream.store(&line[left..right])?;
+                cursor = base + right;
             }
         }
         stream.gap(size - cursor)?;

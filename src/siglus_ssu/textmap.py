@@ -187,15 +187,9 @@ def _collect_compiled_string_kinds(root, atom_type_map, unknown_list):
             continue
         nt = node.get("node_type")
         if nt == C.NT_S_TEXT:
-            _add(
-                ((node.get("text") or {}).get("atom") or {}),
-                TEXTMAP_KIND_DIALOGUE,
-            )
+            _add(node["text"]["atom"], TEXTMAP_KIND_DIALOGUE)
         elif nt == C.NT_S_NAME:
-            _add(
-                ((((node.get("name") or {}).get("name") or {}).get("atom")) or {}),
-                TEXTMAP_KIND_NAME,
-            )
+            _add(node["name"]["atom"], TEXTMAP_KIND_NAME)
         elif nt == C.NT_SMP_LITERAL:
             _add(
                 (((node.get("Literal") or {}).get("atom")) or {}),

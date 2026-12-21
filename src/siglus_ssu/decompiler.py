@@ -595,7 +595,7 @@ def _expr_to_source(expr):
     return "".join(out)
 
 
-def _top_level_chars(text):
+def _expression_positions(text):
     depth = 0
     in_str = False
     esc = False
@@ -615,18 +615,36 @@ def _top_level_chars(text):
             depth += 1
         elif ch in ")]}":
             depth -= 1
-        if depth == 0:
-            yield i, ch
+        if depth == 0 or ch in ")]}":
+            yield i, ch, depth
 
 
 @functools.lru_cache(maxsize=65536)
 def _strip_outer_parens(expr):
     s = str(expr or "").strip(C.UNICODE_WHITESPACE)
-    while s.startswith("(") and s.endswith(")"):
-        if any(ch in ")]}" and i != len(s) - 1 for i, ch in _top_level_chars(s)):
-            break
-        s = s[1:-1].strip(C.UNICODE_WHITESPACE)
-    return s
+    if not s.startswith("(") or not s.endswith(")"):
+        return s
+    suffix = len(s) - 1
+    while s[suffix - 1] == ")" or s[suffix - 1] in C.UNICODE_WHITESPACE:
+        suffix -= 1
+    layers = len(s)
+    for i, ch, depth in _expression_positions(s):
+        if ch not in ")]}":
+            continue
+        if depth == 0 and i < len(s) - 1:
+            return s
+        if i < suffix:
+            layers = min(layers, depth)
+    left, right = 0, len(s)
+    while layers and left < right and s[left] == "(" and s[right - 1] == ")":
+        layers -= 1
+        left += 1
+        right -= 1
+        while left < right and s[left] in C.UNICODE_WHITESPACE:
+            left += 1
+        while left < right and s[right - 1] in C.UNICODE_WHITESPACE:
+            right -= 1
+    return s[left:right]
 
 
 def _parse_int_literal(expr):
@@ -642,8 +660,8 @@ def _parse_int_literal(expr):
 @functools.lru_cache(maxsize=65536)
 def _split_top_assign(expr):
     s = str(expr or "").strip(C.UNICODE_WHITESPACE)
-    for i, ch in _top_level_chars(s):
-        if ch != "=":
+    for i, ch, depth in _expression_positions(s):
+        if depth or ch != "=":
             continue
         prev = s[i - 1] if i > 0 else ""
         next_ch = s[i + 1] if i + 1 < len(s) else ""
@@ -661,8 +679,8 @@ def _split_top_binary(expr, op):
     s = _strip_outer_parens(expr)
     if op not in s:
         return None, None
-    for i, ch in _top_level_chars(s):
-        if ch not in "()[]{}" and s.startswith(op, i):
+    for i, ch, depth in _expression_positions(s):
+        if not depth and ch not in "()[]{}" and s.startswith(op, i):
             left = s[:i].strip(C.UNICODE_WHITESPACE)
             right = s[i + len(op) :].strip(C.UNICODE_WHITESPACE)
             if left and right:

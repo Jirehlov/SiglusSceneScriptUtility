@@ -6,7 +6,7 @@ use super::ast::{
 use super::codes::RuntimeCodes;
 use super::form_table::{ArgInfo, ArgList, ElementInfo, ElementKind, create_elm_code};
 use super::ia::{CommandArg, IaData, IncCommand};
-use super::la::{Atom, LexResult};
+use super::la::{Atom, LabelDef, LexResult};
 
 type ParseResult<T> = Result<Option<(usize, T)>, ()>;
 
@@ -16,19 +16,14 @@ pub struct SyntaxErrorInfo {
     pub atom: Atom,
 }
 
-#[derive(Clone)]
-struct LabelState {
-    line: usize,
-    exists: bool,
-}
-
 pub struct SyntaxAnalyzer<'lex, 'src> {
     codes: &'lex RuntimeCodes,
     atoms: &'lex [Atom],
     string_count: usize,
     unknowns: &'src [String],
-    labels: Vec<LabelState>,
-    z_labels: Vec<bool>,
+    label_defs: &'lex [LabelDef],
+    defined_labels: Vec<bool>,
+    defined_z_labels: Vec<bool>,
     pub last: Option<SyntaxErrorInfo>,
     pub warnings: Vec<(Atom, &'static str)>,
     nesting: usize,
@@ -37,21 +32,14 @@ pub struct SyntaxAnalyzer<'lex, 'src> {
 
 impl<'lex, 'src> SyntaxAnalyzer<'lex, 'src> {
     pub fn new(lex: &'lex LexResult, unknowns: &'src [String], codes: &'lex RuntimeCodes) -> Self {
-        let z_label_count = codes.la.z_label_count;
         Self {
             codes,
             atoms: &lex.atom_list,
             string_count: lex.str_list.len(),
             unknowns,
-            labels: lex
-                .label_list
-                .iter()
-                .map(|label| LabelState {
-                    line: label.line,
-                    exists: false,
-                })
-                .collect(),
-            z_labels: vec![false; z_label_count],
+            label_defs: &lex.label_list,
+            defined_labels: vec![false; lex.label_list.len()],
+            defined_z_labels: vec![false; codes.la.z_label_count],
             last: None,
             warnings: Vec::new(),
             nesting: 0,
@@ -148,12 +136,11 @@ impl<'lex, 'src> SyntaxAnalyzer<'lex, 'src> {
             return Ok(None);
         };
         let label_index = atom.opt.max(0) as usize;
-        if let Some(label) = self.labels.get_mut(label_index) {
-            if label.exists {
+        if let Some(defined) = self.defined_labels.get_mut(label_index) {
+            if *defined {
                 return self.fail("TNMSERR_SA_LABEL_OVERLAPPED", index);
             }
-            label.line = atom.line;
-            label.exists = true;
+            *defined = true;
         }
         Ok(Some((
             next,
@@ -166,16 +153,15 @@ impl<'lex, 'src> SyntaxAnalyzer<'lex, 'src> {
             return Ok(None);
         };
         let z_index = atom.opt.max(0) as usize;
-        if let Some(exists) = self.z_labels.get_mut(z_index) {
-            if *exists {
+        if let Some(defined) = self.defined_z_labels.get_mut(z_index) {
+            if *defined {
                 return self.fail("TNMSERR_SA_Z_LABEL_OVERLAPPED", index);
             }
-            *exists = true;
+            *defined = true;
         }
         let label_index = atom.subopt.max(0) as usize;
-        if let Some(label) = self.labels.get_mut(label_index) {
-            label.line = atom.line;
-            label.exists = true;
+        if let Some(defined) = self.defined_labels.get_mut(label_index) {
+            *defined = true;
         }
         Ok(Some((
             next,
@@ -305,17 +291,12 @@ impl<'lex, 'src> SyntaxAnalyzer<'lex, 'src> {
     }
 
     fn validate(&mut self, iad: &IaData) -> Result<(), ()> {
-        if let Some((index, label)) = self
-            .labels
-            .iter()
-            .enumerate()
-            .find(|(_, label)| !label.exists)
-        {
+        if let Some(index) = self.defined_labels.iter().position(|&defined| !defined) {
             self.set_error(
                 "TNMSERR_SA_LABEL_NOT_EXIST",
                 Atom {
                     id: 0,
-                    line: label.line,
+                    line: self.label_defs[index].line,
                     atom_type: self.codes.la.label,
                     opt: index as i32,
                     subopt: 0,
@@ -323,7 +304,7 @@ impl<'lex, 'src> SyntaxAnalyzer<'lex, 'src> {
             );
             return Err(());
         }
-        if !self.z_labels.first().copied().unwrap_or(false) {
+        if !self.defined_z_labels.first().copied().unwrap_or(false) {
             return self.fail("TNMSERR_SA_Z_LABEL_00_NOT_EXIST", 0);
         }
         if iad
