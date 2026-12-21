@@ -481,6 +481,7 @@ siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 #### 支持的 LSP 能力
 
 - 初始化响应中的 `capabilities.experimental.siglusConstProfile` 给出 `--const-profile` 解析后的编号，使用服务器默认配置时为 `null`。
+- 自动补全与悬停提示使用当前档案的内置命令签名，显示编号最小的一组位置参数，跳过命名参数表。多个别名共用命令编号时，悬停提示按源码中的名称显示对应签名。
 - **位置编码协商**：`utf-8`、`utf-16`、`utf-32`。
 - **文档与工作区同步**：全量文档同步（`didOpen`/`didChange`/`didSave`/`didClose`，含未保存缓冲区与同目录 `.inc`），以及 `workspace/didChangeWatchedFiles`。客户端支持动态注册时，服务器会请求客户端监视 `.ss` 和 `.inc` 文件。外部变更不会覆盖编辑器中已打开的缓冲区。
 - **推送与拉取诊断**：`textDocument/publishDiagnostics` 与 `textDocument/diagnostic`；基于当前文档所在目录的 `.ss` 与 `.inc` 检查链接状态，在打开/保存/关闭未保存文件或编辑时自动刷新或复用缓存。

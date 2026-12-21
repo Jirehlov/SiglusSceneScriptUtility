@@ -995,7 +995,7 @@ def _binding_symbol_id(path: str, kind: str, identity: str) -> str:
 
 
 @lru_cache(maxsize=32)
-def _unexpanded_tokens(text: str, inc: bool) -> dict[str, Any] | None:
+def _unexpanded_tokens(text: str, inc: bool, _profile: int) -> dict[str, Any] | None:
     from .LA import source_tokens
 
     return _silent_stdout_call(source_tokens, _analysis_source_text(text), inc)
@@ -1020,7 +1020,7 @@ def _compiler_source_tokens_by_line(
             token.kind = "directive"
             out.setdefault(token.line, []).append(token)
     lad = result.lad or _unexpanded_tokens(
-        result.text, result.path.lower().endswith(".inc")
+        result.text, result.path.lower().endswith(".inc"), C.CONST_PROFILE
     )
     spans = lad.get("atom_span_list") if isinstance(lad, dict) else None
     atoms = lad.get("atom_list") if isinstance(lad, dict) else None
@@ -2449,46 +2449,33 @@ def document_symbols_to_lsp(
     return out
 
 
-@cache
-def _builtin_records() -> dict[str, list[DefinitionRecord]]:
+@lru_cache(maxsize=1)
+def _builtin_records(_profile: int) -> dict[str, list[DefinitionRecord]]:
     from . import const as C
-
-    from .MA import FormTable
+    from .common import system_element_definitions
 
     out: dict[str, list[DefinitionRecord]] = {}
-    ft = FormTable()
-    ft.create_system_form_table()
-    for form_name, form_info in (ft.form_map_by_name or {}).items():
-        bucket = (form_info or {}).get("element_map_by_name") or {}
-        for name, info in bucket.items():
-            kind = (
-                "command"
-                if int(info.get("type", 0) or 0) == C.ET_COMMAND
-                else "property"
-            )
-            arg_map = info.get("arg_map") or {}
-            arg0 = []
-            if isinstance(arg_map, dict) and 0 in arg_map:
-                arg0 = (arg_map[0] or {}).get("arg_list") or []
-            signature = ""
-            if kind == "command":
-                signature = f"{name}{_render_arg_list(arg0)} -> {_format_form(info.get('form', C.FM_INT))}"
-            detail = (
-                signature
-                if signature
-                else f"{name}: {_format_form(info.get('form', C.FM_INT))}"
-            )
-            rec = DefinitionRecord(
-                name=str(name),
-                path="",
-                line=1,
-                kind=kind,
-                detail=detail,
-                scope=str(form_name),
-                symbol_id=f"element:{form_name}:{info['code']}",
-                signature=signature,
-            )
-            _append_definition(out, rec)
+    for parent, info in system_element_definitions():
+        name = info["name"]
+        form = _format_form(info["form"])
+        kind = "command" if info["type"] == C.ET_COMMAND else "property"
+        signature = ""
+        if kind == "command":
+            arg_map = info["arg_map"]
+            primary = min(key for key in arg_map if key >= 0)
+            args = arg_map[primary]["arg_list"]
+            signature = f"{name}{_render_arg_list(args)} -> {form}"
+        rec = DefinitionRecord(
+            name=name,
+            path="",
+            line=1,
+            kind=kind,
+            detail=signature or f"{name}: {form}",
+            scope=parent,
+            symbol_id=f"element:{parent}:{info['code']}",
+            signature=signature,
+        )
+        _append_definition(out, rec)
     return out
 
 
@@ -2527,20 +2514,17 @@ def _matching_definitions(
         yield from definitions[key]
 
 
-@cache
-def _builtin_symbols() -> dict[str, list[DefinitionRecord]]:
-    return _index_definition_symbols(chain.from_iterable(_builtin_records().values()))
-
-
-@cache
-def _completion_tables() -> tuple[list[str], list[tuple[str, int]], list[str]]:
+@lru_cache(maxsize=1)
+def _completion_tables(
+    profile: int,
+) -> tuple[list[str], list[tuple[str, int]], list[str]]:
     from . import const as C
 
     from .LA import KEYWORDS
 
     return (
         sorted(KEYWORDS),
-        _completion_key_index(_builtin_records()),
+        _completion_key_index(_builtin_records(profile)),
         sorted(C._FORM_CODE),
     )
 
@@ -2594,6 +2578,8 @@ def completion_items(
     character: int,
     position_encoding: str = POSITION_ENCODING_UTF16,
 ) -> list[dict[str, Any]]:
+    from . import const as C
+
     token, rng, token_kind, _ = _token_range_kind_at_position(
         result, line, character, position_encoding
     )
@@ -2630,7 +2616,7 @@ def completion_items(
             if label.startswith(prefix):
                 add(label, COMPLETION_KIND_KEYWORD, DIRECTIVE_DOCS.get(label, ""))
         return items
-    keywords, builtin_keys, form_names = _completion_tables()
+    keywords, builtin_keys, form_names = _completion_tables(C.CONST_PROFILE)
     for name in keywords:
         if not prefix or name.startswith(prefix):
             add(name, COMPLETION_KIND_KEYWORD, KEYWORD_DOCS.get(name, ""))
@@ -2650,7 +2636,7 @@ def completion_items(
     for rec in chain(
         result.project.completion_definitions(prefix),
         _matching_definitions(local_defs, prefix),
-        _matching_definitions(_builtin_records(), prefix, builtin_keys),
+        _matching_definitions(_builtin_records(C.CONST_PROFILE), prefix, builtin_keys),
     ):
         if rec.visibility is not None:
             start, end = rec.visibility
@@ -2746,6 +2732,8 @@ def _cursor_definitions(
     *,
     hover: bool = False,
 ) -> Iterable[DefinitionRecord]:
+    from . import const as C
+
     for occurrence in occurrences:
         symbol = occurrence.symbol_id
         if not hover and symbol.startswith("cmd:"):
@@ -2769,9 +2757,14 @@ def _cursor_definitions(
                         end_char=item.end_char,
                     )
             continue
+        if symbol.startswith("element:"):
+            if hover:
+                builtins = _builtin_records(C.CONST_PROFILE)
+                for record in builtins.get(ascii_lower(occurrence.name), ()):
+                    if record.symbol_id == symbol:
+                        yield record
+            continue
         yield from _definition_records(result, symbol)
-        if hover:
-            yield from _builtin_symbols().get(symbol, ())
 
 
 def _definition_locations(
@@ -2837,7 +2830,7 @@ def definition_locations_for_occurrences(
 
 
 TEXT_DOCUMENT_SYNC_FULL = 1
-LSP_INDEX_CACHE_VERSION = 46
+LSP_INDEX_CACHE_VERSION = 47
 _SCENE_LOCAL_PREFIXES = (
     "label:",
     "cmdlocal:",
@@ -2885,6 +2878,7 @@ class DirectoryLinkDiagnosticsEntry:
     file_unmapped_bindings: dict[str, list[str]]
     occurrences: dict[str, list[SymbolOccurrence]]
     diagnostics: dict[str, list[SourceDiagnostic]]
+    missing_commands: list[str] = field(default_factory=list)
     revision: int = 0
     cached_diagnostics: dict[str, list[SourceDiagnostic]] = field(default_factory=dict)
     deferred_inputs: dict[str, dict[str, str]] | None = None
@@ -2902,7 +2896,7 @@ class DirectoryLinkDiagnosticsEntry:
         default_factory=dict
     )
     file_order: dict[str, int] = field(default_factory=dict, init=False)
-    _diagnostics_by_identity: dict[str, list[SourceDiagnostic]] | None = field(
+    _paths_by_identity: dict[str, str] | None = field(
         default=None, init=False, repr=False, compare=False
     )
     reference_ranges: OrderedDict[
@@ -2910,13 +2904,26 @@ class DirectoryLinkDiagnosticsEntry:
     ] = field(default_factory=OrderedDict, init=False, repr=False, compare=False)
 
     def diagnostics_for_path(self, path: str) -> list[SourceDiagnostic]:
+        if not self.diagnostics and not self.missing_commands:
+            return []
         path = os.path.abspath(path)
-        items = self.diagnostics.get(path)
-        if items is not None:
+        if path not in self.file_signatures:
+            if self._paths_by_identity is None:
+                self._paths_by_identity = {}
+                for source in self.file_signatures:
+                    self._paths_by_identity.setdefault(_path_identity(source), source)
+            path = self._paths_by_identity.get(_path_identity(path))
+            if path is None:
+                return []
+        items = self.diagnostics.get(path, [])
+        if not self.missing_commands or not path.lower().endswith(".ss"):
             return items
-        if self._diagnostics_by_identity is None:
-            self._diagnostics_by_identity = _index_paths_by_identity(self.diagnostics)
-        return self._diagnostics_by_identity.get(_path_identity(path), [])
+        result = items.copy()
+        result.extend(
+            SourceDiagnostic(path, 1, message, code="LINK")
+            for message in self.missing_commands
+        )
+        return result
 
     def ensure_occurrences(self, directory: str, document: str | None = None) -> bool:
         inputs = self.deferred_inputs
@@ -3737,8 +3744,13 @@ class SSLanguageServer:
             "utf-8"
         )
         header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
-        self._stdout.write(header)
-        self._stdout.write(raw)
+        for part in (header, raw):
+            pending = memoryview(part)
+            while pending:
+                written = self._stdout.write(pending)
+                if not written:
+                    raise BrokenPipeError("LSP output stream stopped accepting data")
+                pending = pending[written:]
         self._stdout.flush()
 
     def request_id_key(self, msg_id: Any) -> Any | None:
@@ -4254,8 +4266,11 @@ class SSLanguageServer:
             )
             raw_unmapped_by_name = _cache_names(payload.get("file_unmapped_bindings"))
             raw_diagnostics = payload.get("diagnostics")
+            missing_commands = payload.get("missing_commands")
             if (
                 not isinstance(raw_diagnostics, dict)
+                or not isinstance(missing_commands, list)
+                or not all(isinstance(message, str) for message in missing_commands)
                 or not all(
                     isinstance(value, bool)
                     for value in raw_has_diagnostics_by_name.values()
@@ -4380,6 +4395,7 @@ class SSLanguageServer:
                 file_unmapped_bindings=file_unmapped_bindings,
                 occurrences={},
                 diagnostics=diagnostics,
+                missing_commands=missing_commands,
                 revision=revision,
                 cached_diagnostics=cached_diagnostics,
                 deferred_inputs=inputs if document is not None else None,
@@ -4478,6 +4494,7 @@ class SSLanguageServer:
                 name_by_path[path]: entry.file_unmapped_bindings.get(path, [])
                 for path in paths
             },
+            "missing_commands": entry.missing_commands,
             "diagnostics": {
                 _cache_file_name_from_path(path): [
                     _source_diagnostic_to_cache(diagnostic)
@@ -5027,6 +5044,7 @@ class SSLanguageServer:
             previous_occurrences, previous_commands, chain(removed_paths, dirty_paths)
         )
         diagnostics: dict[str, list[SourceDiagnostic]] = {}
+        missing_commands = []
         command_names = project_entry.project.link_command_names
         if command_names and not any(entry.file_has_diagnostics.values()):
             from .linker import command_link_errors
@@ -5048,23 +5066,24 @@ class SSLanguageServer:
             for command_id, message in command_link_errors(
                 list(command_names.values()), chain(defined_ids, duplicate_ids)
             ):
-                sources = entry.command_sources.get(symbols[command_id], {})
-                locations = [
-                    (
-                        path,
-                        record.line
-                        if _path_identity(record.path) == _path_identity(path)
-                        else 1,
-                    )
-                    for path in sorted(sources, key=entry.file_order.__getitem__)
-                    for _, record in sources[path]
-                ] or [(path, 1) for path in scene_paths]
-                for path, line in locations:
-                    diagnostics.setdefault(path, []).append(
-                        SourceDiagnostic(path, line, message, code="LINK")
-                    )
+                sources = entry.command_sources.get(symbols[command_id])
+                if not sources:
+                    if scene_paths:
+                        missing_commands.append(message)
+                    continue
+                for path in sorted(sources, key=entry.file_order.__getitem__):
+                    identity = _path_identity(path)
+                    items = diagnostics.setdefault(path, [])
+                    for _, record in sources[path]:
+                        line = (
+                            record.line
+                            if _path_identity(record.path) == identity
+                            else 1
+                        )
+                        items.append(SourceDiagnostic(path, line, message, code="LINK"))
         entry.revision += 1
         entry.diagnostics = diagnostics
+        entry.missing_commands = missing_commands
         self.link_diagnostics_cache[directory] = entry
         self.save_persistent_link_diagnostics(
             directory, paths, entry, project_entry.project
@@ -6298,6 +6317,7 @@ class SSLanguageServer:
             project.build_error
             or any(entry.file_has_diagnostics.values())
             or entry.diagnostics
+            or entry.missing_commands
             or any(path not in entry.file_signatures for path in paths)
         ):
             return "Rename requires a workspace that compiles completely."

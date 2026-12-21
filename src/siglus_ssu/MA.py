@@ -189,13 +189,12 @@ class MA:
             identity = info["name"]
         s.bindings[atom["id"]] = (kind, identity, False, False)
 
-    def error(s, t, a=None, **kw):
+    def error(s, t, a, *, qname=""):
         s.last = {
             "type": t,
             "atom": normalize_atom(a) if a is not None else s.last.get("atom"),
+            "qname": qname,
         }
-        if kw:
-            s.last.update(kw)
         return 0
 
     def _atoms(s, x, r):
@@ -769,50 +768,22 @@ class MA:
         u = s.plad.get("unknown_list", [])
         els = n.get("element") or [{}]
         e0 = els[0]
-        elm_chain = []
-        for i, el in enumerate(els):
-            if not isinstance(el, dict):
-                elm_chain.append("")
-                continue
-            el["_elm_pos"] = i
-            if el.get("node_type") == C.NT_ELM_ELEMENT:
-                atom = (el.get("name") or {}).get("atom") or {}
-                try:
-                    opt = int(atom.get("opt", 0) or 0)
-                except (TypeError, ValueError):
-                    opt = -1
-                elm_chain.append(u[opt] if 0 <= opt < len(u) else "")
-                continue
-            if el.get("node_type") == C.NT_ELM_ARRAY:
-                elm_chain.append("array")
-                continue
-            elm_chain.append("")
-        for el in els:
-            if isinstance(el, dict):
-                el["_elm_chain"] = elm_chain
         name = u[(e0.get("name") or {}).get("atom", {}).get("opt", 0)] if u else ""
         info, pf = s.ft.find(name)
         if not info:
-            is_cmd = isinstance(e0, dict) and e0.get("arg_list") is not None
             return s.error(
                 "TNMSERR_MA_ELEMENT_UNKNOWN",
                 (e0.get("name") or {}).get("atom"),
                 qname=(str(C.FM_GLOBAL) + "." + str(name)) if name else str(name),
-                parent_form=C.FM_GLOBAL,
-                element_name=name,
-                elm_chain=elm_chain,
-                unknown_pos=0,
-                expected_type=(C.ET_COMMAND if is_cmd else C.ET_PROPERTY),
             )
-        else:
-            n["parent_form_code"] = pf
-            parent = pf
-            for el in els:
-                if not (yield (s.ma_element, parent, el, sel)):
-                    return 0
-                n["node_form"] = el.get("node_form")
-                n["element_type"] = el.get("element_type")
-                parent = n["node_form"]
+        n["parent_form_code"] = pf
+        parent = pf
+        for el in els:
+            if not (yield (s.ma_element, parent, el, sel)):
+                return 0
+            n["node_form"] = el.get("node_form")
+            n["element_type"] = el.get("element_type")
+            parent = n["node_form"]
         if n.get("element_type") == C.ET_PROPERTY:
             f = n.get("node_form")
             if f == C.FM_INT:
@@ -838,13 +809,6 @@ class MA:
                     "TNMSERR_MA_ELEMENT_UNKNOWN",
                     (n.get("name") or {}).get("atom"),
                     qname=(str(parent) + "." + str(name)) if parent else str(name),
-                    parent_form=parent,
-                    element_name=name,
-                    elm_chain=n.get("_elm_chain"),
-                    unknown_pos=n.get("_elm_pos", 0),
-                    expected_type=(
-                        C.ET_COMMAND if n.get("arg_list") is not None else C.ET_PROPERTY
-                    ),
                 )
             n["node_form"] = info.get("form")
             n["element_code"] = info.get("code", 0)

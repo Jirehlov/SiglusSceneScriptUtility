@@ -10,7 +10,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
+from itertools import batched, islice
+from operator import itemgetter
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -193,19 +196,37 @@ def _download_file(
     raise RuntimeError(f"failed to download {url}: {last_error}")
 
 
+def _select_shard(items, shard, size):
+    index, count = shard
+    if count == 1:
+        return items
+    if count > len(items):
+        raise ValueError(f"cannot split {len(items)} samples into {count} shards")
+    ranked = sorted(enumerate(map(size, items)), key=itemgetter(1), reverse=True)
+    loads = [0] * count
+    selected = []
+    for group in batched(ranked, count):
+        order = sorted(range(count), key=loads.__getitem__)
+        for slot, (position, weight) in zip(order, group):
+            loads[slot] += weight
+            if slot == index - 1:
+                selected.append(position)
+    return [items[position] for position in sorted(selected)]
+
+
 def _prepare_samples(
     repo: str,
     ref: str,
     subdir: str,
     work_dir: Path,
+    tree,
+    entries,
     *,
     profiles_from="",
     report_json="",
 ) -> list[Path]:
     from siglus_ssu.path_policy import check_output_inputs
 
-    tree = _tree_entries(repo, ref)
-    entries = _pck_entries(tree, subdir)
     pcks = [work_dir.joinpath(*_remote_path_parts(item["path"])) for item in entries]
     for path in pcks:
         _check_download_target(work_dir, path)
@@ -236,7 +257,8 @@ def _prepare_samples(
         f"samples: repo={repo} ref={ref} subdir={subdir} "
         f"pck={len(entries)} bytes={total_size}"
     )
-    for item, dest in zip(entries, pcks):
+
+    def download(item, dest):
         _download_file(
             _raw_url(repo, ref, item["path"]),
             dest,
@@ -244,6 +266,10 @@ def _prepare_samples(
             str(item.get("sha") or ""),
             work_dir,
         )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for _ in pool.map(download, entries, pcks):
+            pass
     return pcks
 
 
@@ -272,9 +298,28 @@ def _command_prefix(command: str | None) -> list[str]:
     return [sys.executable, "-m", "siglus_ssu"]
 
 
-def _run_test_command(cmd, expected_status: str) -> int:
-    print(f"running: {' '.join(cmd)}")
-    completed = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+def _run_test_commands(pool, cases, jobs):
+    if jobs > 1:
+        cases.sort(key=lambda case: case[0].stat().st_size, reverse=True)
+    remaining = iter(cases)
+    pending = {}
+    while True:
+        for path, profile, allow_invalid, report, cmd in islice(
+            remaining, jobs - len(pending)
+        ):
+            print(f"running: {' '.join(cmd)}", flush=True)
+            future = pool.submit(
+                subprocess.run, cmd, capture_output=True, text=True, errors="replace"
+            )
+            pending[future] = (path, profile, allow_invalid, report)
+        if not pending:
+            return
+        done, _ = wait(pending, return_when=FIRST_COMPLETED)
+        for future in done:
+            yield (*pending.pop(future), future.result())
+
+
+def _check_test_result(completed, expected_status: str) -> int:
     if completed.stdout:
         sys.stdout.write(completed.stdout)
     if completed.stderr:
@@ -345,6 +390,7 @@ def _run_siglus_test(
     profiles_from="",
     report_json="",
     backend=None,
+    jobs=1,
 ) -> int:
     from siglus_ssu.common import iter_directory_key_paths, open_atomic_output
     from siglus_ssu.path_policy import check_output_inputs, validate_input_paths
@@ -365,14 +411,16 @@ def _run_siglus_test(
         if profiles_from
         else [(const_profile, False)] * len(pcks)
     )
-    report_results = []
+    report_results = {}
+    status = expected_status or ("PAYLOAD_SAME" if decompile else "")
     rc = 0
     report_dir = (
         tempfile.TemporaryDirectory()
         if report_path is not None or backend
         else nullcontext()
     )
-    with report_dir as tmp:
+    with report_dir as tmp, ThreadPoolExecutor(max_workers=jobs) as pool:
+        cases = []
         for index, (path, (profile, allow_invalid)) in enumerate(
             zip(pcks, profiles), 1
         ):
@@ -387,8 +435,10 @@ def _run_siglus_test(
             if child_report is not None:
                 cmd.extend(["--report-json", str(child_report)])
             cmd.append(str(path))
-            status = expected_status or ("PAYLOAD_SAME" if decompile else "")
-            rc = _run_test_command(cmd, status)
+            cases.append((path, profile, allow_invalid, child_report, cmd))
+        for index, result in enumerate(_run_test_commands(pool, cases, jobs), 1):
+            path, profile, allow_invalid, child_report, completed = result
+            rc = _check_test_result(completed, status)
             if child_report is not None:
                 if child_report.is_file():
                     report = json.loads(child_report.read_text(encoding="utf-8"))
@@ -396,13 +446,26 @@ def _run_siglus_test(
                     if not isinstance(rows, list) or len(rows) != 1:
                         raise ValueError(f"expected one test result for {path}")
                     if report_path is not None:
-                        report_results.extend(rows)
-                    actual_backend = rows[0].get("compile_backend")
-                    if rc == 0 and backend and actual_backend != backend:
-                        sys.stderr.write(
-                            f"expected {backend} compilation for {path.name}, got {actual_backend}\n"
-                        )
-                        rc = 1
+                        report_results[path] = rows[0]
+                    if rc == 0:
+                        expected = {}
+                        if backend:
+                            expected["compile_backend"] = backend
+                        if status:
+                            expected.update(
+                                status=status,
+                                profile=profile,
+                                allow_invalid=allow_invalid and not decompile,
+                            )
+                            if report.get("decompile") is not decompile:
+                                raise ValueError(f"wrong test mode for {path}")
+                        for key, value in expected.items():
+                            actual = rows[0].get(key)
+                            if type(actual) is not type(value) or actual != value:
+                                sys.stderr.write(
+                                    f"{path.name}: expected {key}={value!r}, got {actual!r}\n"
+                                )
+                                rc = 1
                 elif rc == 0:
                     raise RuntimeError("test did not write the requested JSON report")
             if rc != 0:
@@ -423,7 +486,10 @@ def _run_siglus_test(
             report_path, "w", encoding="utf-8", newline="\r\n"
         ) as output:
             json.dump(
-                {"decompile": decompile, "results": report_results},
+                {
+                    "decompile": decompile,
+                    "results": [report_results[p] for p in pcks if p in report_results],
+                },
                 output,
                 ensure_ascii=False,
                 indent=2,
@@ -444,6 +510,17 @@ def main(argv=None) -> int:
     parser.add_argument("--subdir", default=DEFAULT_SUBDIR)
     parser.add_argument("--work-dir", default=DEFAULT_WORK_DIR)
     parser.add_argument("--samples-dir", default="")
+    parser.add_argument(
+        "--shard",
+        type=int,
+        nargs=2,
+        metavar=("INDEX", "COUNT"),
+        default=(1, 1),
+        help="Run one size-balanced shard (1-based index).",
+    )
+    parser.add_argument(
+        "--jobs", type=int, default=1, help="Maximum concurrent sample processes."
+    )
     parser.add_argument("--command", default="")
     parser.add_argument("--backend", choices=("rust", "python"))
     parser.add_argument("--serial", action="store_true")
@@ -460,6 +537,10 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     from siglus_ssu import CONST_PROFILE_IDS
 
+    if not 1 <= args.shard[0] <= args.shard[1]:
+        parser.error("--shard requires 1 <= INDEX <= COUNT")
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     if args.const_profile is not None and args.const_profile not in CONST_PROFILE_IDS:
         parser.error("invalid --const-profile")
     if args.decompile and args.report_json:
@@ -468,6 +549,13 @@ def main(argv=None) -> int:
     if args.samples_dir:
         samples_dir = Path(args.samples_dir).resolve()
         pcks = _find_pcks(samples_dir)
+        if args.shard[1] > 1:
+            from siglus_ssu.path_policy import check_output_inputs, validate_input_paths
+
+            validate_input_paths(pcks)
+            if args.report_json and not (args.list_only or args.download_only):
+                check_output_inputs([args.report_json], pcks)
+            pcks = _select_shard(pcks, args.shard, lambda path: path.stat().st_size)
         profile_path = samples_dir.parent / "profiles.json"
         if args.list_only:
             for path in pcks:
@@ -476,8 +564,20 @@ def main(argv=None) -> int:
             return 0
     else:
         work_dir = Path(args.work_dir).resolve()
+        tree = _tree_entries(args.repo, args.ref)
+        entries = _pck_entries(tree, args.subdir)
+        if (
+            args.shard[1] > 1
+            and args.report_json
+            and not (args.list_only or args.download_only)
+        ):
+            from siglus_ssu.path_policy import check_output_inputs
+
+            check_output_inputs(
+                [args.report_json], [work_dir / item["path"] for item in entries]
+            )
+        entries = _select_shard(entries, args.shard, itemgetter("size"))
         if args.list_only:
-            entries = _pck_entries(_tree_entries(args.repo, args.ref), args.subdir)
             for item in entries:
                 print(f"{item['path']}\t{item['size']}\t{item['sha']}")
             print(f"total={len(entries)}")
@@ -487,6 +587,8 @@ def main(argv=None) -> int:
             args.ref,
             args.subdir,
             work_dir,
+            tree,
+            entries,
             profiles_from=args.profiles_from,
             report_json="" if args.download_only else args.report_json,
         )
@@ -508,6 +610,7 @@ def main(argv=None) -> int:
         or (str(profile_path) if args.const_profile is None else ""),
         report_json=args.report_json,
         backend=args.backend,
+        jobs=args.jobs,
     )
 
 

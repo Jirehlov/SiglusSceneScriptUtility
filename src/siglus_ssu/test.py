@@ -95,7 +95,7 @@ def _format_timings(timings) -> str:
     return " ".join(parts) if parts else "none"
 
 
-def _print_tail(stage: str, stdout_text: str, stderr_text: str) -> None:
+def _format_tail(stage: str, stdout_text: str, stderr_text: str) -> str:
     lines = []
     if stderr_text.strip(C.UNICODE_WHITESPACE):
         lines.append(f"  {stage} stderr:")
@@ -103,8 +103,7 @@ def _print_tail(stage: str, stdout_text: str, stderr_text: str) -> None:
     if stdout_text.strip(C.UNICODE_WHITESPACE):
         lines.append(f"  {stage} stdout:")
         lines.extend("    " + line for line in stdout_text.splitlines()[-24:])
-    if lines:
-        sys.stderr.write("\n".join(lines) + "\n")
+    return "\n".join(lines) + "\n" if lines else ""
 
 
 def _payload_stdout(stdout_text: str) -> str:
@@ -266,39 +265,22 @@ def _compare_rebuilt_pck(
     return "PAYLOAD_SAME" if payload_ok else "FAIL", detail, out, err, counts
 
 
-def _payload_rank(attempt) -> tuple:
-    counts = (attempt or {}).get("payload_counts")
-    if not isinstance(counts, dict):
-        return (2, sys.maxsize, sys.maxsize, sys.maxsize, sys.maxsize, 0)
-    same = int(counts.get("same", 0) or 0)
-    text_only = int(counts.get("text_only", 0) or 0)
-    real_diff = int(counts.get("real_diff", 0) or 0)
-    unavailable = int(counts.get("unavailable", 0) or 0)
-    bad = text_only + real_diff + unavailable
+def _payload_failure_rank(attempt) -> tuple:
+    counts = attempt["payload_counts"]
+    profile = attempt["profile"]
+    if counts is None:
+        return (1, profile)
+    text_only = counts["text_only"]
+    real_diff = counts["real_diff"]
+    unavailable = counts["unavailable"]
     return (
-        0 if bool((attempt or {}).get("payload_ok")) else 1,
-        bad,
+        0,
+        text_only + real_diff + unavailable,
         real_diff,
         unavailable,
         text_only,
-        -same,
-    )
-
-
-def _best_payload_attempt(attempts):
-    compared = [
-        attempt
-        for attempt in attempts or ()
-        if bool((attempt or {}).get("payload_compared"))
-    ]
-    if not compared:
-        return None
-    return min(
-        compared,
-        key=lambda attempt: (
-            _payload_rank(attempt),
-            int((attempt or {}).get("profile", 0) or 0),
-        ),
+        -counts["same"],
+        profile,
     )
 
 
@@ -319,13 +301,13 @@ def _compile_payload_attempt(
         os.remove(rebuilt_pck)
     started = time.perf_counter()
     set_shuffle_seed(1)
-    compile_args = []
-    if serial:
-        compile_args.append("--serial")
+    options = []
     if allow_invalid:
-        compile_args.extend(["--charset", "utf8", "--allow-invalid"])
+        options = ["--charset", "utf8", "--allow-invalid"]
     elif decompile:
-        compile_args.extend(["--charset", "utf8", "--no-lzss"])
+        options = ["--charset", "utf8", "--no-lzss"]
+    compile_args = ["--serial"] if serial else []
+    compile_args.extend(options)
     compile_args.extend([extract_dir, rebuilt_pck])
     stats = {}
     rc, out, err = _capture(
@@ -336,21 +318,19 @@ def _compile_payload_attempt(
         rebuilt_read_path = resolve_read_path(rebuilt_pck, kind="file")
     except (FileNotFoundError, NotADirectoryError):
         rebuilt_read_path = ""
-    ok = rc == 0 and bool(rebuilt_read_path)
     if rc == 0 and not rebuilt_read_path:
         err = (err.rstrip("\r\n") + "\nrebuilt .pck not found\n").lstrip("\n")
     attempt = {
         "profile": profile,
         "allow_invalid": allow_invalid,
-        "decompile": decompile,
+        "options": "".join(f" {arg}" for arg in options),
         "compile_backend": stats.get("backend"),
         "rc": rc,
-        "ok": ok,
-        "stdout": out,
-        "stderr": err,
         "elapsed": elapsed,
     }
-    if not ok:
+    if rc != 0 or not rebuilt_read_path:
+        stage = f"compile profile={profile:d}{attempt['options']}"
+        attempt["error"] = _format_tail(stage, out, err)
         return attempt
     payload_started = time.perf_counter()
     if decompile:
@@ -369,20 +349,17 @@ def _compile_payload_attempt(
             original_blob,
             read_paths=read_paths,
         )
-        payload_ok = result != "FAIL"
     payload_elapsed = max(0.0, time.perf_counter() - payload_started)
     attempt.update(
         {
-            "payload_compared": True,
-            "payload_ok": payload_ok,
             "result": result,
             "payload_detail": detail,
-            "payload_stdout": payload_out,
-            "payload_stderr": payload_err,
-            "payload_counts": counts,
             "payload_elapsed": payload_elapsed,
         }
     )
+    if result == "FAIL":
+        attempt["payload_counts"] = counts
+        attempt["payload_output"] = (payload_out, payload_err)
     return attempt
 
 
@@ -396,6 +373,8 @@ def _compile_payload_with_profile_fallback(
     read_paths=None,
 ):
     attempts = []
+    best = None
+    best_rank = None
     z_label_count = None
     for path in iter_files_by_ext(extract_dir, [".dat"], recursive=False):
         try:
@@ -419,15 +398,16 @@ def _compile_payload_with_profile_fallback(
             read_paths=read_paths,
         )
         attempts.append(attempt)
-        if attempt.get("payload_ok"):
-            return True, profile, attempts, attempt
-    best = _best_payload_attempt(attempts)
-    return (
-        bool(best and best.get("payload_ok")),
-        (int(best["profile"]) if best else None),
-        attempts,
-        best,
-    )
+        if "result" not in attempt:
+            continue
+        if attempt["result"] != "FAIL":
+            return attempts, attempt
+        rank = _payload_failure_rank(attempt)
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            best = attempt.copy()
+        del attempt["payload_output"]
+    return attempts, best
 
 
 def _decompile_payload(
@@ -458,17 +438,14 @@ def _decompile_payload(
         if rc == 0:
             rc = 1
             err += "\ndecompilation produced no .ss files\n"
-        attempt = {
+        return {
             "profile": profile,
             "stage": "decompile",
             "rc": rc,
-            "ok": False,
-            "stdout": out,
-            "stderr": err,
+            "error": _format_tail(f"decompile profile={profile:d}", out, err),
             "elapsed": 0.0,
             "decompile_elapsed": decompile_elapsed,
         }
-        return False, profile, [attempt], None
     attempt = _compile_payload_attempt(
         original_pck,
         original_blob,
@@ -481,51 +458,21 @@ def _decompile_payload(
     )
     attempt["decompile_elapsed"] = decompile_elapsed
     attempt["source_ss"] = source_count
-    return (
-        bool(attempt.get("payload_ok")),
-        profile,
-        [attempt],
-        attempt if attempt.get("payload_compared") else None,
-    )
+    return attempt
 
 
 def _format_compile_attempts(attempts) -> str:
     parts = []
-    for attempt in attempts or ():
-        profile = int((attempt or {}).get("profile", 0) or 0)
-        rc = int((attempt or {}).get("rc", 0) or 0)
-        stage = "decompile_rc" if (attempt or {}).get("stage") == "decompile" else "rc"
-        text = f"profile={profile:d} {stage}={rc:d}"
-        if (attempt or {}).get("allow_invalid"):
-            text += " --charset utf8 --allow-invalid"
-        elif (attempt or {}).get("decompile"):
-            text += " --charset utf8 --no-lzss"
-        if bool((attempt or {}).get("payload_compared")):
-            result = str((attempt or {}).get("result") or "FAIL")
-            detail = str((attempt or {}).get("payload_detail") or "")
-            text += f" result={result}"
-            if detail:
-                text += f" ({detail})"
+    for attempt in attempts:
+        stage = "decompile_rc" if attempt.get("stage") == "decompile" else "rc"
+        text = f"profile={attempt['profile']:d} {stage}={attempt['rc']:d}"
+        text += attempt.get("options", "")
+        if "result" in attempt:
+            text += f" result={attempt['result']}"
+            if attempt["payload_detail"]:
+                text += f" ({attempt['payload_detail']})"
         parts.append(text)
     return ", ".join(parts)
-
-
-def _print_compile_errors(attempts) -> None:
-    for attempt in attempts or ():
-        profile = int((attempt or {}).get("profile", 0) or 0)
-        operation = (
-            "decompile" if (attempt or {}).get("stage") == "decompile" else "compile"
-        )
-        stage = f"{operation} profile={profile:d}"
-        if (attempt or {}).get("allow_invalid"):
-            stage += " --charset utf8 --allow-invalid"
-        elif (attempt or {}).get("decompile"):
-            stage += " --charset utf8 --no-lzss"
-        _print_tail(
-            stage,
-            str((attempt or {}).get("stdout") or ""),
-            str((attempt or {}).get("stderr") or ""),
-        )
 
 
 def _test_one(
@@ -594,7 +541,7 @@ def _test_one(
             _record_timing(timings, "extract", step_started)
             if rc != 0:
                 print("  extract: failed")
-                _print_tail("extract", out, err_text)
+                sys.stderr.write(_format_tail("extract", out, err_text))
                 status = "FAIL"
                 detail = "extract failed"
                 if err_text.strip(C.UNICODE_WHITESPACE):
@@ -605,7 +552,7 @@ def _test_one(
                 extract_dir = _find_extract_dir(tmp_root)
                 if not extract_dir:
                     print("  extract: failed (output directory not found)")
-                    _print_tail("extract", out, err_text)
+                    sys.stderr.write(_format_tail("extract", out, err_text))
                     status = "FAIL"
                     detail = "extract output directory not found"
                 else:
@@ -617,35 +564,32 @@ def _test_one(
 
         if status == "PENDING":
             rebuilt_pck = os.path.join(extract_dir, os.path.basename(path))
-            if decompile:
-                result = _decompile_payload(
-                    path,
-                    original_blob,
-                    extract_dir,
-                    rebuilt_pck,
-                    serial=serial,
-                    profile=const_profile,
-                    read_paths=read_paths,
-                )
-            elif const_profile is not None:
-                attempt = _compile_payload_attempt(
-                    path,
-                    original_blob,
-                    extract_dir,
-                    rebuilt_pck,
-                    serial=serial,
-                    profile=const_profile,
-                    allow_invalid=allow_invalid,
-                    read_paths=read_paths,
-                )
-                result = (
-                    bool(attempt.get("payload_ok")),
-                    const_profile,
-                    [attempt],
-                    attempt if attempt.get("payload_compared") else None,
-                )
+            if const_profile is not None:
+                if decompile:
+                    attempt = _decompile_payload(
+                        path,
+                        original_blob,
+                        extract_dir,
+                        rebuilt_pck,
+                        serial=serial,
+                        profile=const_profile,
+                        read_paths=read_paths,
+                    )
+                else:
+                    attempt = _compile_payload_attempt(
+                        path,
+                        original_blob,
+                        extract_dir,
+                        rebuilt_pck,
+                        serial=serial,
+                        profile=const_profile,
+                        allow_invalid=allow_invalid,
+                        read_paths=read_paths,
+                    )
+                attempts = [attempt]
+                selected_attempt = attempt if "result" in attempt else None
             else:
-                result = _compile_payload_with_profile_fallback(
+                attempts, selected_attempt = _compile_payload_with_profile_fallback(
                     path,
                     original_blob,
                     extract_dir,
@@ -653,41 +597,26 @@ def _test_one(
                     serial=serial,
                     read_paths=read_paths,
                 )
-            payload_ok, selected_profile, attempts, selected_attempt = result
             if decompile:
                 _append_timing(
                     timings,
                     "decompile",
                     sum(float(a.get("decompile_elapsed", 0.0)) for a in attempts),
                 )
-            compile_elapsed = sum(
-                float((attempt or {}).get("elapsed", 0.0) or 0.0)
-                for attempt in attempts or ()
-            )
-            _append_timing(
-                timings,
-                "compile",
-                compile_elapsed,
-            )
-            payload_elapsed = sum(
-                float((attempt or {}).get("payload_elapsed", 0.0) or 0.0)
-                for attempt in attempts or ()
-            )
+            _append_timing(timings, "compile", sum(a["elapsed"] for a in attempts))
+            payload_elapsed = sum(a.get("payload_elapsed", 0.0) for a in attempts)
             if payload_elapsed > 0.0:
                 _append_timing(timings, "payload", payload_elapsed)
             attempt_text = _format_compile_attempts(attempts)
             if selected_attempt is None:
-                stage = (
-                    "decompile"
-                    if decompile
-                    and all(a.get("stage") == "decompile" for a in attempts)
-                    else "compile"
-                )
+                stage = attempts[0].get("stage", "compile")
                 print(f"  {stage}: failed attempts={attempt_text}")
-                _print_compile_errors(attempts)
+                for attempt in attempts:
+                    sys.stderr.write(attempt["error"])
                 status = "FAIL"
                 detail = f"{stage} failed"
             else:
+                selected_profile = selected_attempt["profile"]
                 if decompile:
                     print(
                         f"  decompile: ok profile={int(selected_profile):d} "
@@ -697,29 +626,30 @@ def _test_one(
                     f"  compile: ok {os.path.basename(rebuilt_pck)} "
                     f"profile={int(selected_profile):d} attempts={attempt_text}"
                 )
-                detail_text = str(selected_attempt.get("payload_detail") or "")
+                detail_text = selected_attempt["payload_detail"]
                 if selected_attempt.get("allow_invalid"):
                     detail_text = f"--charset utf8 --allow-invalid {detail_text}".strip(
                         C.UNICODE_WHITESPACE
                     )
-                if not payload_ok:
+                result = selected_attempt["result"]
+                if result == "FAIL":
                     print(
                         f"  payload: failed profile={int(selected_profile):d} "
                         f"{detail_text}"
                     )
-                    _print_tail(
-                        f"compare profile={int(selected_profile):d}",
-                        _payload_stdout(
-                            str(selected_attempt.get("payload_stdout") or "")
-                        ),
-                        str(selected_attempt.get("payload_stderr") or ""),
+                    stdout, stderr = selected_attempt["payload_output"]
+                    sys.stderr.write(
+                        _format_tail(
+                            f"compare profile={selected_profile:d}",
+                            _payload_stdout(stdout),
+                            stderr,
+                        )
                     )
                     status = "FAIL"
                     detail = f"profile={int(selected_profile):d} {detail_text}".strip(
                         C.UNICODE_WHITESPACE
                     )
                 else:
-                    result = str(selected_attempt.get("result") or "PAYLOAD_SAME")
                     print(
                         f"  result: {result} profile={int(selected_profile):d} {detail_text}"
                     )

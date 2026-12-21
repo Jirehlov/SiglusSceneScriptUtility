@@ -6,12 +6,16 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
-  pck-samples:
-    name: Rust PCK Samples
+  build:
+    name: Build Rust PCK test wheel
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    outputs:
+      samples_ref: ${{ steps.plan.outputs.ref }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
 
@@ -24,39 +28,104 @@ jobs:
           enable-cache: true
           python-version: "3.14"
 
-      - name: Cache pck samples
+      - name: Pin sample revision and plan shards
+        id: plan
+        shell: bash
+        run: |
+          uv sync --locked --no-install-project
+          echo "toolchain=$(rustc -V | cut -d' ' -f2)-$(.venv/bin/python -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+          ref=$(git ls-remote --exit-code https://github.com/Jirehlov/pck-samples.git refs/heads/main | cut -f1)
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          .venv/bin/python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+
+          shards = [
+              {"subdir": subdir, "index": index, "count": count}
+              for subdir, count in [(0, 2), (1, 6), (2, 1)]
+              for index in range(1, count + 1)
+          ]
+          print("matrix=" + json.dumps({"include": shards}))
+          PY
+
+      - name: Cache Rust dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ runner.temp }}/pck-cargo/registry
+            ${{ runner.temp }}/pck-target/release
+          key: pck-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.plan.outputs.toolchain }}-${{ hashFiles('src/siglus_ssu/rust/Cargo.*', 'uv.lock') }}
+
+      - name: Build wheel with locked dependencies
+        env:
+          CARGO_HOME: ${{ runner.temp }}/pck-cargo
+          CARGO_TARGET_DIR: ${{ runner.temp }}/pck-target
+        run: |
+          uv run --no-sync maturin build --release --locked --interpreter "$PWD/.venv/bin/python" --out dist
+          cargo clean --locked --manifest-path src/siglus_ssu/rust/Cargo.toml --release --package siglus_ssu_native
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pck-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  samples:
+    needs: build
+    name: PCK ${{ matrix.subdir }} (${{ matrix.index }}/${{ matrix.count }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJSON(needs.build.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.0.1
+        with:
+          enable-cache: true
+          python-version: "3.14"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: pck-wheel
+          path: dist
+
+      - name: Install the test wheel
+        run: |
+          uv sync --locked --no-install-project
+          uv pip install --python .venv/bin/python --no-deps dist/*.whl
+
+      - name: Cache verified samples for this shard
         uses: actions/cache@v6
         with:
           path: .cache/pck-samples
-          key: pck-samples-0-1-2-main-v1
-          restore-keys: |
-            pck-samples-0-1-2-main-
-            pck-samples-0-1-main-
+          key: pck-v2-${{ matrix.subdir }}-${{ matrix.index }}-of-${{ matrix.count }}-${{ needs.build.outputs.samples_ref }}
 
-      - name: Install dependencies
-        run: uv sync --locked
-
-      - name: Run exact pck samples
+      - name: Check embedded sources and decompile round trips
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: uv run --no-sync python scripts/run_pck_samples_test.py --work-dir .cache/pck-samples --subdir 0 --serial --expected-status EXACT --command siglus-ssu --backend rust
+          SAMPLES_REF: ${{ needs.build.outputs.samples_ref }}
+          SUBDIR: ${{ matrix.subdir }}
+          SHARD: ${{ matrix.index }}
+          SHARD_COUNT: ${{ matrix.count }}
+        run: |
+          samples=(uv run --no-sync python scripts/run_pck_samples_test.py
+                   --command siglus-ssu --backend rust --jobs 2 --ref "$SAMPLES_REF"
+                   --subdir "$SUBDIR" --shard "$SHARD" "$SHARD_COUNT")
+          case "$SUBDIR" in
+            0) "${samples[@]}" --serial --expected-status EXACT ;;
+            1) "${samples[@]}" --expected-status PAYLOAD_SAME ;;
+            2) ;;
+            *) exit 1 ;;
+          esac
+          "${samples[@]}" --decompile --expected-status PAYLOAD_SAME
 
-      - name: Run payload-same pck samples
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: uv run --no-sync python scripts/run_pck_samples_test.py --work-dir .cache/pck-samples --subdir 1 --expected-status PAYLOAD_SAME --command siglus-ssu --backend rust
-
-      - name: Decompile exact pck samples with preset profiles
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: uv run --no-sync python scripts/run_pck_samples_test.py --work-dir .cache/pck-samples --subdir 0 --decompile --expected-status PAYLOAD_SAME --command siglus-ssu --backend rust
-
-      - name: Decompile payload-same pck samples with preset profiles
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: uv run --no-sync python scripts/run_pck_samples_test.py --work-dir .cache/pck-samples --subdir 1 --decompile --expected-status PAYLOAD_SAME --command siglus-ssu --backend rust
-
-      - name: Decompile pck samples without usable original sources
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: uv run --no-sync python scripts/run_pck_samples_test.py --work-dir .cache/pck-samples --subdir 2 --decompile --expected-status PAYLOAD_SAME --command siglus-ssu --backend rust
+  pck-samples:
+    name: Rust PCK Samples
+    needs: [build, samples]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every shard to pass
+        run: test "${{ needs.build.result }}" = success && test "${{ needs.samples.result }}" = success

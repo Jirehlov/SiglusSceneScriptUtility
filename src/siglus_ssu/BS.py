@@ -366,9 +366,8 @@ def _collect_tree_stats(root, stats, operator_tables):
             if "named_arg_cnt" in node:
                 expressions["named_args"] += node["named_arg_cnt"]
             for key, value in reversed(node.items()):
-                if key in ("atom", "_elm_chain"):
-                    continue
-                pending.append(value)
+                if key != "atom":
+                    pending.append(value)
         elif isinstance(node, list):
             for value in reversed(node):
                 pending.append(value)

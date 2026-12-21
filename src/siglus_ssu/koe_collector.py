@@ -7,6 +7,7 @@ from collections import Counter, OrderedDict, defaultdict, deque, namedtuple
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
 from itertools import chain, product
+from types import SimpleNamespace
 
 from . import const as C
 from . import dat
@@ -135,6 +136,7 @@ def _bundle_relpath(bundle, scene_root: str):
 
 
 def _iter_scene_bundles(scene_root: str, explicit_angou: str, read_paths):
+    koe_filter = _operand_tables(C.CONST_PROFILE).koe_filter
     pck_name = os.path.basename(scene_root)
     if os.path.isfile(scene_root) and ascii_lower(pck_name).endswith(".pck"):
         read_paths.add(scene_root)
@@ -164,7 +166,7 @@ def _iter_scene_bundles(scene_root: str, explicit_angou: str, read_paths):
                     scene_name=scene_name,
                     emit_text=False,
                     trace_profile="koe",
-                    koe_filter=_KOE_FILTER,
+                    koe_filter=koe_filter,
                 )
             except Exception:
                 bundle = None
@@ -206,7 +208,7 @@ def _iter_scene_bundles(scene_root: str, explicit_angou: str, read_paths):
             dat_path,
             emit_text=False,
             trace_profile="koe",
-            koe_filter=_KOE_FILTER,
+            koe_filter=koe_filter,
         )
         if not isinstance(bundle, dict):
             raise ValueError(f"koe: failed to disassemble scene: {dat_path}")
@@ -245,16 +247,12 @@ _PLAYBACK_WAITS = frozenset(
 )
 _NON_BMP = re.compile("[\ud800-\udfff\U00010000-\U0010ffff]")
 _STRING_OPERATIONS = {
-    "math.tostr_by_code": (C.FM_STR, ((C.FM_INT,),)),
-    "str.cnt": (C.FM_INT, ((),)),
-    "str.mid": (C.FM_STR, ((C.FM_INT,), (C.FM_INT, C.FM_INT))),
-    "str.search": (C.FM_INT, ((C.FM_STR,),)),
+    "math.tostr_by_code": (1,),
+    "str.cnt": (0,),
+    "str.mid": (1, 2),
+    "str.search": (1,),
 }
-_DIALOGUE_OPERATIONS = {
-    "str.left": (C.FM_STR, ((C.FM_INT,),)),
-    "math.tostr": (C.FM_STR, ((C.FM_INT,),)),
-    "math.limit": (C.FM_INT, ((C.FM_INT, C.FM_INT, C.FM_INT),)),
-}
+_DIALOGUE_OPERATIONS = {"str.left": (1,), "math.tostr": (1,), "math.limit": (3,)}
 _LIST_FORMS = {
     C.FM_INT: (C.FM_INTLIST, C.FM_INTLISTREF),
     C.FM_STR: (C.FM_STRLIST, C.FM_STRLISTREF),
@@ -494,22 +492,12 @@ _IGNORED_TRACE_COMMANDS = tuple(
         }
     )
 )
-_STAGE_RECEIVERS = (C.ELM_GLOBAL_BACK, C.ELM_GLOBAL_FRONT, C.ELM_GLOBAL_NEXT)
-_LAYOUT_PROPERTIES = frozenset(
-    {C.ELM_OBJECT_DISP, C.ELM_OBJECT_WIPE_COPY, C.ELM_OBJECT_TR, C.ELM_OBJECT_LAYER}
+_IGNORED_DIALOGUE_COMMANDS = tuple(
+    name for name in _IGNORED_TRACE_COMMANDS if name not in _DIALOGUE_OPERATIONS
 )
-_KOE_FILTER = (
-    _IGNORED_TRACE_COMMANDS,
-    bytes(sorted(_STACK_ONLY)),
-    (C.ELM_GLOBAL_CUR_CALL, *_STAGE_RECEIVERS),
-)
-_DIALOGUE_FILTER = (
-    tuple(name for name in _KOE_FILTER[0] if name not in _DIALOGUE_OPERATIONS),
-    *_KOE_FILTER[1:],
-)
-_HISTORY_FILTER = tuple(
+_IGNORED_HISTORY_COMMANDS = tuple(
     name
-    for name in _DIALOGUE_FILTER[0]
+    for name in _IGNORED_DIALOGUE_COMMANDS
     if name not in ("object.create", "script.set_auto_mode_moji_cnt")
 )
 _INT_UNARY = {
@@ -629,7 +617,7 @@ class _MessageWindow:
         if len(stage) == 1:
             stage = (
                 C.ELM_GLOBAL_STAGE,
-                _STAGE_RECEIVERS.index(stage[0]),
+                _operand_tables(C.CONST_PROFILE).stage_receivers.index(stage[0]),
             )
         return (
             self
@@ -1592,30 +1580,60 @@ _FACT_TRANSFERS = {
 
 
 @lru_cache(maxsize=12)
-def _operand_tables(_profile):
-    form_code = C.resolve_form_code
-    return (
-        frozenset(
-            code
-            for _, parent, ret, name, _, _, code, _ in C.SYSTEM_ELEMENT_DEFS
-            if parent == C.FM_GLOBAL
-            and ret in (C.FM_INTLIST, C.FM_INTLISTREF)
-            and len(name) == 1
-            and name in "abcdefglmxz"
-        ),
-        {
-            name: (
-                form_code(form),
-                tuple(tuple(map(form_code, args)) for args in overloads),
+def _operand_tables(profile):
+    elements = scn_expression_tables(profile).elements
+    form_code = C._FORM_CODE
+    list_forms = {
+        form_code[form]: tuple(map(form_code.__getitem__, forms))
+        for form, forms in _LIST_FORMS.items()
+    }
+    flag_banks = frozenset(
+        code
+        for (_, code), info in elements.items()
+        if info["parent"] == C.FM_GLOBAL
+        and info["ret"] in list_forms[form_code[C.FM_INT]]
+        and len(info["name"]) == 1
+        and info["name"] in "abcdefglmxz"
+    )
+    arities = _STRING_OPERATIONS | _DIALOGUE_OPERATIONS
+    operations = {
+        info["q"]: (
+            info["ret"],
+            {
+                key: tuple(form_code[arg["form"]] for arg in spec["arg_list"])
+                for key, spec in info["arg_map"].items()
+                if key >= 0 and len(spec["arg_list"]) in arities[info["q"]]
+            },
+        )
+        for info in elements.values()
+        if info["q"] in arities
+    }
+    stages = (C.ELM_GLOBAL_BACK, C.ELM_GLOBAL_FRONT, C.ELM_GLOBAL_NEXT)
+    roots = (C.ELM_GLOBAL_CUR_CALL, *stages)
+    dialogue_roots = (
+        *roots,
+        *flag_banks,
+        C.ELM_GLOBAL_S,
+        C.ELM_GLOBAL_M,
+        C.ELM_GLOBAL_EXCALL,
+    )
+    stack_ops = bytes(sorted(_STACK_ONLY))
+    return SimpleNamespace(
+        flag_banks=flag_banks,
+        operations=operations,
+        list_forms=list_forms,
+        stage_receivers=stages,
+        layout_properties=frozenset(
+            (
+                C.ELM_OBJECT_DISP,
+                C.ELM_OBJECT_WIPE_COPY,
+                C.ELM_OBJECT_TR,
+                C.ELM_OBJECT_LAYER,
             )
-            for name, (form, overloads) in (
-                _STRING_OPERATIONS | _DIALOGUE_OPERATIONS
-            ).items()
-        },
-        {
-            form_code(form): tuple(map(form_code, list_forms))
-            for form, list_forms in _LIST_FORMS.items()
-        },
+        ),
+        koe_filter=(_IGNORED_TRACE_COMMANDS, stack_ops, roots),
+        dialogue_filter=(_IGNORED_DIALOGUE_COMMANDS, stack_ops, dialogue_roots),
+        history_filter=(_IGNORED_HISTORY_COMMANDS, stack_ops, dialogue_roots),
     )
 
 
@@ -1644,14 +1662,15 @@ class _Operands:
         self.scene_properties = {
             offset + row["code"]: row["form"] for row in bundle["meta"]["scn_prop_defs"]
         }
-        self.flag_banks, operations, list_forms = _operand_tables(C.CONST_PROFILE)
+        self.tables = _operand_tables(C.CONST_PROFILE)
+        self.flag_banks = self.tables.flag_banks
         self.call_banks = {self.str_form: C.ELM_CALL_K}
         if not C.EARLY_BYTECODE:
             self.call_banks[self.int_form] = C.ELM_CALL_L
         self.cur_call = C.ELM_GLOBAL_CUR_CALL
         history = dialogue or any(row[1] == _HISTORY_TEXT for row in commands)
-        self.string_operations = operations
-        self.list_forms = list_forms if history else {}
+        self.string_operations = self.tables.operations
+        self.list_forms = self.tables.list_forms if history else {}
         self.string_banks = {C.ELM_GLOBAL_S, C.ELM_GLOBAL_M} if history else set()
 
     def integer_at(self, pc):
@@ -1783,7 +1802,11 @@ class _Operands:
         ):
             return False
         stage, subscript = self.pushed_int(i - 4), self.pushed_int(i - 1)
-        return stage in _STAGE_RECEIVERS and subscript is not None and subscript >= 0
+        return (
+            stage in self.tables.stage_receivers
+            and subscript is not None
+            and subscript >= 0
+        )
 
     def switch_operand(self, i, floor, form, depth):
         if i - 1 < floor or self.integer_at(self.offsets[i]) != form:
@@ -1860,11 +1883,11 @@ class _Operands:
                 return None, i
             overload, count = I32_PAIR_STRUCT.unpack_from(self.data, pc + 1)
             output, overloads = spec
-            if output != form or not 0 <= overload < len(overloads):
-                return None, i
-            forms = overloads[overload]
+            forms = overloads.get(overload)
             if (
-                count != len(forms)
+                output != form
+                or forms is None
+                or count != len(forms)
                 or named
                 or any(
                     I32_STRUCT.unpack_from(self.data, pc + 9 + k * 4)[0] != arg
@@ -1983,7 +2006,7 @@ class _Operands:
         ):
             return None
         stage = self.pushed_int(end - 2)
-        if stage in _STAGE_RECEIVERS and self.ops[end - 3] == C.CD_ELM_POINT:
+        if stage in self.tables.stage_receivers and self.ops[end - 3] == C.CD_ELM_POINT:
             return _MessageWindow((stage,), number)
         stage, end = self.scalar(end - 2, floor, self.int_form)
         if (
@@ -2103,6 +2126,15 @@ class _Operands:
 def _has_entry_in_range(entries, start, end):
     index = bisect_left(entries, start)
     return index < len(entries) and entries[index] < end
+
+
+def _sites_between(sites, start, end):
+    first = bisect_right(sites, start, key=operator.itemgetter(0))
+    for index in range(first, len(sites)):
+        site = sites[index]
+        if site[0] >= end:
+            break
+        yield site
 
 
 class _ScriptScene:
@@ -2363,7 +2395,7 @@ class _ScriptScene:
                                 self.local_writes[len(self.events)] = slot
                         elif (
                             (len(path) == 5 or dialogue and len(path) > 5)
-                            and path[0] in _STAGE_RECEIVERS
+                            and path[0] in reader.tables.stage_receivers
                             and path[1] == C.ELM_STAGE_OBJECT
                             and path[2] == C.ELM_ARRAY
                         ):
@@ -2371,7 +2403,7 @@ class _ScriptScene:
                             if (
                                 not dialogue
                                 and forms[0] == reader.int_ref
-                                and path[4] in _LAYOUT_PROPERTIES
+                                and path[4] in reader.tables.layout_properties
                             ):
                                 self.layout_sites.add(len(self.events))
                 else:
@@ -2988,6 +3020,7 @@ class _DialogueScenes(OrderedDict):
         scene = None
         if blob:
             name = self.context["scene_names"][number]
+            tables = _operand_tables(C.CONST_PROFILE)
             bundle = dat.dat_disassembly_bundle(
                 blob,
                 name + ".dat",
@@ -2997,17 +3030,9 @@ class _DialogueScenes(OrderedDict):
                 emit_text=False,
                 trace_profile="koe",
                 koe_filter=(
-                    _HISTORY_FILTER
+                    tables.history_filter
                     if all(marker in blob for marker in self.history_markers)
-                    else _DIALOGUE_FILTER[0],
-                    _DIALOGUE_FILTER[1],
-                    (
-                        *_DIALOGUE_FILTER[2],
-                        *_operand_tables(C.CONST_PROFILE)[0],
-                        C.ELM_GLOBAL_S,
-                        C.ELM_GLOBAL_M,
-                        C.ELM_GLOBAL_EXCALL,
-                    ),
+                    else tables.dialogue_filter
                 ),
             )
             if bundle and bundle["complete"]:
@@ -3493,11 +3518,12 @@ class _ScriptProgram:
     def history_renderer(self, sn, record, end, body):
         scene = self.scenes[sn]
         first = scene.events[record].pc
-        limits = [
-            (pc, operand)
-            for pc, operand in scene.message_timing
-            if first < pc < end and isinstance(operand, _CallArgument)
-        ]
+        limits = []
+        for site in _sites_between(scene.message_timing, first, end):
+            if isinstance(site[1], _CallArgument):
+                limits.append(site)
+                if len(limits) == 2:
+                    break
         timing = end
         cutoff = scene.index(end)
         timed = False
@@ -3551,8 +3577,8 @@ class _ScriptProgram:
             control = self.controls(renderer)
             if control is None or control[0] or control[2]:
                 continue
-            for pc, operand in scene.object_creates:
-                if not ins.pc < pc < timing or buffer not in _references(operand):
+            for pc, operand in _sites_between(scene.object_creates, ins.pc, timing):
+                if buffer not in _references(operand):
                     continue
                 stored = ((buffer, True),)
                 for j in range(i + 2, scene.index(pc)):

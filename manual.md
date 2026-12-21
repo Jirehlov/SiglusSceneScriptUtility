@@ -481,6 +481,7 @@ siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 #### Supported LSP Capabilities
 
 - The initialization response reports the resolved `--const-profile` number in `capabilities.experimental.siglusConstProfile`, or `null` when the server uses its default.
+- Completion and hover use the active profile’s built-in command signatures. They show the positional parameter list with the lowest ID and skip the named parameter list. When aliases share a command code, hover shows the signature for the name used in the source.
 - **Position encoding negotiation**: `utf-8`, `utf-16`, `utf-32`.
 - **Document and workspace sync**: Full text sync (`didOpen`/`didChange`/`didSave`/`didClose`, including unsaved buffers and sibling `.inc` files) and `workspace/didChangeWatchedFiles`. When the client supports dynamic registration, the server asks it to watch `.ss` and `.inc` files. External changes leave open editor buffers intact.
 - **Push and pull diagnostics**: `textDocument/publishDiagnostics` and `textDocument/diagnostic`, checking linking across sibling `.ss` and `.inc` files and refreshing or reusing cached workspace diagnostics on open/save/close and unsaved edits.
