@@ -2,7 +2,7 @@
 
 > **仅支持 CLI：** 本项目仅支持 `siglus-ssu` 命令行接口，不提供也不支持直接导入或调用 Python 模块，亦不对由此产生的任何问题负责。
 
-**版本：** 0.6.0
+**版本：** 0.6.1
 
 **仓库地址：** [GitHub](https://github.com/Jirehlov/SiglusSceneScriptUtility)
 

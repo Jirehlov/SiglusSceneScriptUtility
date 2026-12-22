@@ -3,9 +3,11 @@
 All notable changes to this project will be documented in this file.
 
 
-## [Unreleased]
+## [v0.6.1] - 2026-12-22
 
 - Expanded support for early SiglusEngine and mobile FlixEngine builds. Several engine profiles were split or renumbered. When upgrading from 0.6.0, check saved `--const-profile` arguments and the VS Code setting `siglusSS.constProfile` against the [profile table](manual.md#4-engine-constant-profiles---const-profile).
+- The language server now uses the active engine profile for built-in command signatures in completions and hover text.
+- `-s --play` now lists tracks in `#BGM` ID order when playing a directory. Registrations that share an audio file keep their own start and loop points. When multiple formats are available, the player picks one file in order of preference (PCM WAV, NWA, OGG, OWP).
 
 
 ## [v0.6.0] - 2026-12-18

@@ -2,7 +2,7 @@
 
 > **CLI only:** This project supports only the `siglus-ssu` command-line interface, provides no support for direct Python module imports or calls, and accepts no responsibility for any resulting issues.
 
-**Version:** 0.6.0
+**Version:** 0.6.1
 
 **Repository:** [GitHub](https://github.com/Jirehlov/SiglusSceneScriptUtility)
 

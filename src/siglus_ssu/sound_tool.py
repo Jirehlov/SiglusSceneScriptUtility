@@ -693,7 +693,6 @@ class _RunningPlayback:
     plan: _PlaybackPlan
     process: subprocess.Popen
     started_at: float
-    paused: bool = False
     paused_at: float | None = None
     paused_total: float = 0.0
 
@@ -709,7 +708,7 @@ def _format_player_time(seconds: float) -> str:
 
 def _get_playback_elapsed_seconds(current: _RunningPlayback) -> float:
     end_time = time.monotonic()
-    if current.paused and current.paused_at is not None:
+    if current.paused_at is not None:
         end_time = current.paused_at
     return max(end_time - current.started_at - current.paused_total, 0.0)
 
@@ -1041,14 +1040,14 @@ def _switch_playback(
     current_index: int,
     current: _RunningPlayback | None,
     ffplay_path: str,
-    reporter=eprint,
+    screen,
 ):
     if not ffplay_path:
         raise RuntimeError("ffplay not found in PATH")
     plan = _build_playback_plan(entries[current_index])
     running = _start_playback_process(plan, ffplay_path)
     _stop_running_playback(current)
-    reporter(
+    screen.set_message(
         f"play [{current_index + 1}/{len(entries)}] {plan.entry.display_name}: start {plan.start_sample}, loop {plan.repeat_sample}..{plan.end_sample}"
     )
     return running
@@ -1175,9 +1174,6 @@ class _PlayerScreen:
         line = prefix + _tail_terminal_text(self.buffer, visible)
         return line, width
 
-    def _prompt_cursor(self, row: int, col: int) -> str:
-        return f"\x1b[{row};{col}H"
-
     def _read_windows_char(self):
         import msvcrt
 
@@ -1216,35 +1212,22 @@ class _PlayerScreen:
                 break
         return None
 
-    def _read_char(self):
-        if os.name == "nt":
-            return self._read_windows_char()
-        return self._read_posix_char()
-
-    def read_event(self):
-        ch = self._read_char()
+    def read_command(self) -> str | None:
+        ch = self._read_windows_char() if os.name == "nt" else self._read_posix_char()
         if ch is None:
             return None
         if ch in ("\r", "\n"):
             text = self.buffer
             self.buffer = ""
-            return "command", text
-        if ch == "\x03":
-            return "interrupt", None
-        if ch == "\x04":
-            if not self.buffer:
-                return "stop", None
-            return None
+            return text
+        if ch == "\x03" or (ch == "\x04" and not self.buffer):
+            return "stop"
         if ch in ("\b", "\x7f"):
-            if self.buffer:
-                self.buffer = self.buffer[:-1]
-            return "edit", None
-        if ch == "\t":
+            self.buffer = self.buffer[:-1]
+        elif ch == "\t":
             self.buffer += " "
-            return "edit", None
-        if ch >= " ":
+        elif ch >= " ":
             self.buffer += ch
-            return "edit", None
         return None
 
     def render(
@@ -1255,7 +1238,7 @@ class _PlayerScreen:
     ) -> None:
         width, height = self._get_size()
         lines = []
-        paused = bool(current and current.paused)
+        paused = current is not None and current.paused_at is not None
         if current is not None:
             resource_path = os.path.abspath(current.plan.entry.path)
         else:
@@ -1270,7 +1253,7 @@ class _PlayerScreen:
             position_sec = position_sample / float(plan.sample_rate)
             end_sec = plan.end_sample / float(plan.sample_rate)
             progress = position_sample / float(plan.end_sample)
-            if current.paused:
+            if paused:
                 state_text = "paused"
             elif phase == "first":
                 state_text = "first-pass"
@@ -1311,7 +1294,7 @@ class _PlayerScreen:
             ("\x1b[2J\x1b[H" if size != self._last_size else "\x1b[H")
             + self._compose_lines(lines)
             + "\x1b[J"
-            + self._prompt_cursor(height, prompt_col)
+            + f"\x1b[{height};{prompt_col}H"
         )
         if frame == self._last_frame:
             return
@@ -1328,80 +1311,52 @@ def _handle_player_action(
     current_index: int,
     current: _RunningPlayback,
     ffplay_path: str,
-    reporter,
-    list_handler,
-    view_handler,
+    screen: _PlayerScreen,
 ):
-    if action == "noop":
-        return current_index, current, None
+    total = len(entries)
     if action == "help":
-        reporter(_format_playlist_help(len(entries) > 1))
-        return current_index, current, None
-    if action == "list":
-        list_handler(entries, current_index)
-        return current_index, current, None
-    if action in ("page_up", "page_down", "top", "bottom"):
-        view_handler(action, entries)
-        return current_index, current, None
-    if action == "toggle_pause":
-        if current.paused:
+        screen.set_message(_format_playlist_help(total > 1))
+    elif action == "list":
+        screen.focus_current(total, current_index)
+        screen.set_message(f"playlist {current_index + 1}/{total} visible")
+    elif action == "page_up":
+        screen.scroll_pages(total, -1)
+    elif action == "page_down":
+        screen.scroll_pages(total, 1)
+    elif action == "top":
+        screen.scroll_to_top()
+    elif action == "bottom":
+        screen.scroll_to_bottom(total)
+    elif action == "toggle_pause":
+        if current.paused_at is not None:
             _control_process(current.process, "resume")
-            if current.paused_at is not None:
-                current.paused_total += max(time.monotonic() - current.paused_at, 0.0)
-            current.paused = False
+            current.paused_total += max(time.monotonic() - current.paused_at, 0.0)
             current.paused_at = None
-            reporter(
-                f"resumed [{current_index + 1}/{len(entries)}] {current.plan.entry.display_name}"
+            state = "resumed"
+        else:
+            _control_process(current.process, "suspend")
+            current.paused_at = time.monotonic()
+            state = "paused"
+        screen.set_message(
+            f"{state} [{current_index + 1}/{total}] {current.plan.entry.display_name}"
+        )
+    elif action in ("prev", "next", "play"):
+        if action == "prev":
+            value = current_index - 1
+        elif action == "next":
+            value = current_index + 1
+        if value < 0:
+            screen.set_message("already at the first track")
+        elif value >= total:
+            screen.set_message(
+                "already at the last track"
+                if action == "next"
+                else f"playlist index out of range: {value + 1}"
             )
-            return current_index, current, None
-        _control_process(current.process, "suspend")
-        current.paused = True
-        current.paused_at = time.monotonic()
-        reporter(
-            f"paused [{current_index + 1}/{len(entries)}] {current.plan.entry.display_name}"
-        )
-        return current_index, current, None
-    if action == "stop":
-        reporter("playback stopped")
-        return current_index, current, 0
-    if action == "prev":
-        if current_index == 0:
-            reporter("already at the first track")
-            return current_index, current, None
-        current_index -= 1
-        current = _switch_playback(
-            entries,
-            current_index,
-            current,
-            ffplay_path,
-            reporter=reporter,
-        )
-        return current_index, current, None
-    if action == "next":
-        if current_index + 1 >= len(entries):
-            reporter("already at the last track")
-            return current_index, current, None
-        current_index += 1
-        current = _switch_playback(
-            entries,
-            current_index,
-            current,
-            ffplay_path,
-            reporter=reporter,
-        )
-        return current_index, current, None
-    if value >= len(entries):
-        reporter(f"playlist index out of range: {value + 1}")
-        return current_index, current, None
-    current_index = value
-    current = _switch_playback(
-        entries,
-        current_index,
-        current,
-        ffplay_path,
-        reporter=reporter,
-    )
-    return current_index, current, None
+        else:
+            current = _switch_playback(entries, value, current, ffplay_path, screen)
+            current_index = value
+    return current_index, current
 
 
 def _run_interactive_player(entries, ffplay_path: str) -> int:
@@ -1412,31 +1367,9 @@ def _run_interactive_player(entries, ffplay_path: str) -> int:
         current = None
         has_playlist = len(entries) > 1
         screen.focus_current(len(entries), current_index)
-        screen.set_message(_format_playlist_help(has_playlist))
-
-        def _screen_list(items, index):
-            screen.focus_current(len(items), index)
-            screen.set_message(f"playlist {index + 1}/{len(items)} visible")
-
-        def _screen_view(action_name, items):
-            if action_name == "page_up":
-                screen.scroll_pages(len(items), -1)
-                return
-            if action_name == "page_down":
-                screen.scroll_pages(len(items), 1)
-                return
-            if action_name == "top":
-                screen.scroll_to_top()
-                return
-            screen.scroll_to_bottom(len(items))
-
         try:
             current = _switch_playback(
-                entries,
-                current_index,
-                current,
-                ffplay_path,
-                reporter=screen.set_message,
+                entries, current_index, current, ffplay_path, screen
             )
             while True:
                 if current.process.poll() is not None:
@@ -1444,47 +1377,34 @@ def _run_interactive_player(entries, ffplay_path: str) -> int:
                         f"ffplay exited unexpectedly with code {current.process.returncode}"
                     )
                 screen.render(entries, current_index, current)
-                event = screen.read_event()
-                if event is None:
+                command = screen.read_command()
+                if command is None:
                     continue
-                kind, payload = event
-                if kind == "edit":
-                    continue
-                if kind == "interrupt":
-                    screen.set_message("playback stopped")
-                    screen.render(entries, current_index, current)
-                    return 0
-                if kind == "stop":
-                    screen.set_message("playback stopped")
-                    screen.render(entries, current_index, current)
-                    return 0
                 try:
+                    action, value = _parse_player_command(command, has_playlist)
+                    if action == "stop":
+                        break
                     old_index = current_index
-                    action, value = _parse_player_command(payload, has_playlist)
-                    current_index, current, exit_code = _handle_player_action(
+                    current_index, current = _handle_player_action(
                         action,
                         value,
                         entries,
                         current_index,
                         current,
                         ffplay_path,
-                        screen.set_message,
-                        _screen_list,
-                        _screen_view,
+                        screen,
                     )
                     if current_index != old_index:
                         screen.focus_current(len(entries), current_index)
-                    if exit_code is not None:
-                        screen.render(entries, current_index, current)
-                        return exit_code
                 except Exception as exc:
                     screen.set_message(f"error: {exc}")
         except KeyboardInterrupt:
-            screen.set_message("playback stopped")
-            screen.render(entries, current_index, current)
-            return 0
+            pass
         finally:
             _stop_running_playback(current)
+        screen.set_message("playback stopped")
+        screen.render(entries, current_index, None)
+        return 0
 
 
 def _extract_one(src_path, outputs, entries, trim_table, ffmpeg_path, tmp_dir):
