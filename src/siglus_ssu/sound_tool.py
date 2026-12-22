@@ -348,6 +348,7 @@ _BGM_RE = re.compile(
 
 @dataclass(frozen=True)
 class _BgmLoopEntry:
+    index: int
     name: str
     start_sample: int
     end_sample: int
@@ -373,6 +374,7 @@ def _parse_bgm_table(gameexe_ini_text: str):
         entries[index] = (
             filename,
             _BgmLoopEntry(
+                index=index,
                 name=_BGM_ESCAPE.sub(r"\1", match["name"]),
                 start_sample=start,
                 end_sample=end,
@@ -588,7 +590,6 @@ def _build_ffplay_audio_filter(
 
 @dataclass(frozen=True)
 class _PreparedPlaybackInput:
-    base_name: str
     play_path: str
     tmp_dir: str
     total_sample_cnt: int
@@ -599,6 +600,17 @@ class _PreparedPlaybackInput:
 def _prepare_playback_input(src_path: str) -> _PreparedPlaybackInput:
     base_name, ext = os.path.splitext(os.path.basename(src_path))
     ext = windows_filename_key(ext)
+    if ext == ".wav":
+        import wave
+
+        with open_read(src_path) as f, wave.open(f, "rb") as wav:
+            return _PreparedPlaybackInput(
+                play_path=src_path,
+                tmp_dir="",
+                total_sample_cnt=wav.getnframes(),
+                sample_rate=wav.getframerate(),
+                channel_layout={1: "mono", 2: "stereo"}.get(wav.getnchannels(), ""),
+            )
     if ext in (".owp", ".ogg"):
         ogg = sound.decode_owp_to_ogg_bytes(src_path)
         sample_rate, total_sample_cnt, _ = sound.ogg_sample_info(ogg, for_playback=True)
@@ -615,7 +627,6 @@ def _prepare_playback_input(src_path: str) -> _PreparedPlaybackInput:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 raise
         return _PreparedPlaybackInput(
-            base_name=base_name,
             play_path=play_path,
             tmp_dir=tmp_dir,
             total_sample_cnt=total_sample_cnt,
@@ -646,7 +657,6 @@ def _prepare_playback_input(src_path: str) -> _PreparedPlaybackInput:
                 ),
             )
             return _PreparedPlaybackInput(
-                base_name=base_name,
                 play_path=play_path,
                 tmp_dir=tmp_dir,
                 total_sample_cnt=total_sample_cnt,
@@ -656,20 +666,19 @@ def _prepare_playback_input(src_path: str) -> _PreparedPlaybackInput:
         except Exception:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
-    raise RuntimeError("unsupported file type (expected .nwa, .owp, or .ogg)")
+    raise RuntimeError(f"unsupported audio extension: {ext}")
 
 
 @dataclass(frozen=True)
 class _PlaybackEntry:
     path: str
     display_name: str
-    base_name: str
+    bgm: _BgmLoopEntry
 
 
 @dataclass(frozen=True)
 class _PlaybackPlan:
     entry: _PlaybackEntry
-    bgm_name: str
     play_path: str
     tmp_dir: str
     start_sample: int
@@ -687,16 +696,6 @@ class _RunningPlayback:
     paused: bool = False
     paused_at: float | None = None
     paused_total: float = 0.0
-
-
-def _make_playback_entry(path: str, root: str = "") -> _PlaybackEntry:
-    display_name = (
-        os.path.relpath(path, root)
-        if root and os.path.isdir(root)
-        else os.path.basename(path)
-    )
-    base_name = os.path.splitext(os.path.basename(path))[0]
-    return _PlaybackEntry(path=path, display_name=display_name, base_name=base_name)
 
 
 def _format_player_time(seconds: float) -> str:
@@ -736,38 +735,51 @@ def _build_progress_bar(progress: float, width: int) -> str:
     return "=" * filled + ">" + "." * (width - filled - 1)
 
 
-def _collect_playback_entries(inp: str):
-    src_is_dir = os.path.isdir(inp)
-    if not src_is_dir:
+def _collect_playback_entries(inp: str, table):
+    if not os.path.isdir(inp):
         if missing_input_file(inp):
             return [], 1
-        ext = windows_filename_key(os.path.splitext(inp)[1])
-        if ext not in (".nwa", ".owp", ".ogg"):
+        filename = os.path.basename(inp)
+        base_name, ext = os.path.splitext(filename)
+        if windows_filename_key(ext) not in (".nwa", ".owp", ".ogg"):
             eprint(
                 "error: unsupported file type for --play (expected .nwa, .owp, or .ogg)"
             )
             return [], 1
-        return [_make_playback_entry(inp)], None
+        try:
+            bgm = _resolve_bgm_entry(table, base_name)
+        except RuntimeError as exc:
+            eprint(f"skip {filename}: {exc}")
+            return [], 1
+        return [_PlaybackEntry(inp, filename, bgm)], None
+
+    priority = (".wav", ".nwa", ".ogg", ".owp")
     files, rc = collect_batch_files(
-        inp,
-        True,
-        [".nwa", ".owp", ".ogg"],
-        "no supported audio files found",
+        inp, True, priority, "no supported audio files found"
     )
     if rc is not None:
         return [], rc
-    return [_make_playback_entry(path, inp) for path in files], None
-
-
-def _filter_playback_entries(entries, trim_table):
-    playable = []
-    skipped = []
-    for entry in entries:
-        if windows_filename_key(entry.base_name) in trim_table:
-            playable.append(entry)
+    selected = {}
+    for path in files:
+        base_name, ext = os.path.splitext(os.path.basename(path))
+        key = windows_filename_key(base_name)
+        if key not in table:
+            eprint(
+                f"skip {os.path.relpath(path, inp)}: no #BGM.* entry for file name: {base_name}"
+            )
             continue
-        skipped.append(entry)
-    return playable, skipped
+        rank = priority.index(windows_filename_key(ext))
+        if key not in selected or rank < selected[key][0]:
+            selected[key] = rank, path
+
+    entries = []
+    for key, (_, path) in selected.items():
+        filename = os.path.relpath(path, inp)
+        for bgm in table[key]:
+            label = f"#BGM.{bgm.index} {bgm.name}  {filename}"
+            entries.append(_PlaybackEntry(path, label, bgm))
+    entries.sort(key=lambda entry: entry.bgm.index)
+    return entries, None
 
 
 def _format_playlist_help(has_playlist: bool) -> str:
@@ -823,7 +835,7 @@ def _terminal_text_cells(text: str) -> list[tuple[str, int]]:
 
 
 def _fit_terminal_text(text: str, width: int) -> str:
-    clean = str(text or "").replace("\r", " ").replace("\n", " ")
+    clean = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(text or ""))
     cells = _terminal_text_cells(clean)
     if sum(cell_width for _, cell_width in cells) <= width:
         return clean
@@ -938,10 +950,10 @@ def _default_play_gameexe_path(inp: str) -> str:
     return min(candidates, key=priority, default=exact)
 
 
-def _build_playback_plan(entry: _PlaybackEntry, trim_table) -> _PlaybackPlan:
+def _build_playback_plan(entry: _PlaybackEntry) -> _PlaybackPlan:
     prepared = _prepare_playback_input(entry.path)
     try:
-        bgm_entry = _resolve_bgm_entry(trim_table, prepared.base_name)
+        bgm_entry = entry.bgm
         start_pos = bgm_entry.start_sample
         end_pos = bgm_entry.end_sample
         rep_pos = bgm_entry.repeat_sample
@@ -953,7 +965,6 @@ def _build_playback_plan(entry: _PlaybackEntry, trim_table) -> _PlaybackPlan:
         )
         return _PlaybackPlan(
             entry=entry,
-            bgm_name=bgm_entry.name,
             play_path=prepared.play_path,
             tmp_dir=prepared.tmp_dir,
             start_sample=start_pos,
@@ -1029,17 +1040,16 @@ def _switch_playback(
     entries,
     current_index: int,
     current: _RunningPlayback | None,
-    trim_table,
     ffplay_path: str,
     reporter=eprint,
 ):
     if not ffplay_path:
         raise RuntimeError("ffplay not found in PATH")
-    plan = _build_playback_plan(entries[current_index], trim_table)
+    plan = _build_playback_plan(entries[current_index])
     running = _start_playback_process(plan, ffplay_path)
     _stop_running_playback(current)
     reporter(
-        f"play [{current_index + 1}/{len(entries)}] {plan.entry.display_name} #{plan.bgm_name}: start {plan.start_sample}, loop {plan.repeat_sample}..{plan.end_sample}"
+        f"play [{current_index + 1}/{len(entries)}] {plan.entry.display_name}: start {plan.start_sample}, loop {plan.repeat_sample}..{plan.end_sample}"
     )
     return running
 
@@ -1269,7 +1279,7 @@ class _PlayerScreen:
             bar_width = min(width - 24, 60)
             lines.append(
                 _fit_terminal_text(
-                    f"bgm {plan.bgm_name}  state {state_text}  start {_format_player_time(plan.start_sample / plan.sample_rate)}  loop {_format_player_time(plan.repeat_sample / plan.sample_rate)}  end {_format_player_time(end_sec)}",
+                    f"bgm {plan.entry.bgm.name}  state {state_text}  start {_format_player_time(plan.start_sample / plan.sample_rate)}  loop {_format_player_time(plan.repeat_sample / plan.sample_rate)}  end {_format_player_time(end_sec)}",
                     width,
                 )
             )
@@ -1317,7 +1327,6 @@ def _handle_player_action(
     entries,
     current_index: int,
     current: _RunningPlayback,
-    trim_table,
     ffplay_path: str,
     reporter,
     list_handler,
@@ -1364,7 +1373,6 @@ def _handle_player_action(
             entries,
             current_index,
             current,
-            trim_table,
             ffplay_path,
             reporter=reporter,
         )
@@ -1378,7 +1386,6 @@ def _handle_player_action(
             entries,
             current_index,
             current,
-            trim_table,
             ffplay_path,
             reporter=reporter,
         )
@@ -1391,14 +1398,13 @@ def _handle_player_action(
         entries,
         current_index,
         current,
-        trim_table,
         ffplay_path,
         reporter=reporter,
     )
     return current_index, current, None
 
 
-def _run_interactive_player(entries, trim_table, ffplay_path: str) -> int:
+def _run_interactive_player(entries, ffplay_path: str) -> int:
     with _PlayerScreen() as screen:
         if not screen.enabled:
             raise RuntimeError("interactive --play requires a TTY terminal")
@@ -1429,7 +1435,6 @@ def _run_interactive_player(entries, trim_table, ffplay_path: str) -> int:
                 entries,
                 current_index,
                 current,
-                trim_table,
                 ffplay_path,
                 reporter=screen.set_message,
             )
@@ -1462,7 +1467,6 @@ def _run_interactive_player(entries, trim_table, ffplay_path: str) -> int:
                         entries,
                         current_index,
                         current,
-                        trim_table,
                         ffplay_path,
                         screen.set_message,
                         _screen_list,
@@ -1705,26 +1709,17 @@ def main(argv) -> int:
             eprint(f"Gameexe source not found: {trim_path}")
             return 1
         ffplay_path = shutil.which("ffplay") or ""
-        trim_table, rc = _load_bgm_table(trim_path, explicit_angou)
+        table, rc = _load_bgm_table(trim_path, explicit_angou)
         if rc is not None:
             return rc
-        entries, rc = _collect_playback_entries(inp)
+        entries, rc = _collect_playback_entries(inp, table)
         if rc is not None:
             return rc
-        entries, skipped = _filter_playback_entries(entries, trim_table)
-        for entry in skipped:
-            eprint(
-                f"skip {entry.display_name}: no #BGM.* entry for file name: {entry.base_name}"
-            )
         if not entries:
             eprint("error: no playable audio files matched #BGM.* entries")
             return 1
         try:
-            return _run_interactive_player(
-                entries,
-                trim_table=trim_table,
-                ffplay_path=ffplay_path,
-            )
+            return _run_interactive_player(entries, ffplay_path)
         except Exception as exc:
             eprint(f"error: {exc}")
             return 1

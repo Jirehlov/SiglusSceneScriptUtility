@@ -137,6 +137,7 @@ def _usage():
         f"  {p} -s --a <input_file.(nwa|ovk|owp)> [input_file_2.ovk]\n"
         f"  {p} -s --c <input_ogg|input_dir> <output_dir>\n"
         f"  {p} -s --play <input_file.(nwa|owp|ogg)|input_dir> [path_to_Gameexe.dat|Gameexe.ini] [--angou VALUE]\n"
+        "    directory playback: ascending #BGM IDs, one track per registration (PCM WAV > NWA > OGG > OWP)\n"
         "\n"
         "DB mode:\n"
         f"  {p} -d --x <input_dir|input_file> <output_dir>\n"

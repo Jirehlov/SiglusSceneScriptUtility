@@ -759,7 +759,12 @@ siglus-ssu -s --play <input_file.(nwa|owp|ogg)|input_dir> [Gameexe.dat|Gameexe.i
 
 #### `#BGM.*` Parsing and Interactive `--play` Player
 
-`--trim` and `--play` parse `#BGM.*` loop definitions: CRLF/LF/CR act as line breaks outside quotes while quoted strings preserve Unicode, whitespace, and lone CRs and unescape `\"` and `\\`; spaces/tabs are allowed around the dot in `#BGM.0` and after integer signs; the last definition per ID wins; filenames match audio stems via fixed case mapping (see [Section 2](#path-case-policy-write-safety-and-lock-directories)), and when multiple entries reference the same file, candidates are checked in ascending ID order for an ASCII-folded registration name matching the audio stem, falling back to the lowest ID. Playback runs from `start` through `end` (`-1` or beyond EOF means EOF) and loops back to `repeat`. When Gameexe is omitted in `--play`, checks the parent of the audio directory for `Gameexe.dat` via fixed case mapping, then files in that same parent directory starting with `Gameexe` and containing `.` (preferring `Gameexe.ini`, other `.ini`, then `.dat`). Unmatched tracks are skipped with a diagnostic; `--play` requires an interactive TTY with `ffplay` and `psutil`.
+`--trim` and `--play` read `#BGM.N` loop definitions. Outside quotes, CRLF, LF and CR separate lines. Quoted strings preserve Unicode, whitespace and lone CRs, and support `\"` and `\\` escapes. Spaces and tabs are allowed around the dot in `#BGM.0` and after integer signs. The last definition for each ID wins. The filename field matches the audio filename without its extension using the [fixed case mapping](#path-case-policy-write-safety-and-lock-directories).
+
+- **Directory playback** recursively scans the input directory. Each registration with a matching file gets its own playlist entry in ascending numeric ID order, with its own start, end and repeat points. The list shows the playlist position, `#BGM.N`, registration name and relative file path. For the same filename stem, the player prefers PCM WAV, then NWA, OGG and OWP. Ties within a format use the first path in lexicographic order. Unregistered files are skipped with a diagnostic.
+- **Single-file playback and `--trim`** select one registration for the specified file. Among registrations for that file, the lowest ID whose registration name matches the filename stem ignoring ASCII case wins. If none match by name, the lowest ID for the file wins.
+
+Playback starts at `start` and jumps back to `repeat` at `end` (`-1` or a value beyond EOF means EOF). If you omit Gameexe, `--play` searches the parent of the audio directory for `Gameexe.dat` using the fixed case mapping. It then considers filenames in that directory starting with `Gameexe` and containing a dot, preferring `Gameexe.ini`, other `.ini` files and then other `.dat` files. Playback requires an interactive TTY, `ffplay` and `psutil`.
 
 | Command | Description (ASCII only; track/view navigation commands require multi-track playlist; `N` is positive ASCII digits `0`–`9`) |
 | :--- | :--- |
@@ -768,7 +773,7 @@ siglus-ssu -s --play <input_file.(nwa|owp|ogg)|input_dir> [Gameexe.dat|Gameexe.i
 | `h` / `help` / `?` | Show help |
 | `b` / `back` / `prev` / `previous` | Previous playlist track |
 | `n` / `next` | Next playlist track |
-| `play N` / `go N` / `goto N` / `jump N` | Jump to track `N` (1-based) |
+| `play N` / `go N` / `goto N` / `jump N` | Jump to playlist position `N` (1-based, independent of the `#BGM` ID) |
 | `l` / `list` / `playlist` | Center playlist view on current track |
 | `u` / `d` | Page playlist view up / down |
 | `gg` / `G` | Scroll to top / bottom of playlist (only `G` is case-sensitive) |
