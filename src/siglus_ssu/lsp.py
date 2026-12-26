@@ -2875,7 +2875,10 @@ class DocumentState:
 
     @property
     def overlay_active(self) -> bool:
-        return self.opened and (self.file_state is None or self.text != self.disk_text)
+        return self.opened and (
+            self.file_state is None
+            or _analysis_source_text(self.text) != self.disk_text
+        )
 
 
 @dataclass(slots=True)
@@ -5075,7 +5078,9 @@ class SSLanguageServer:
             pending = []
             for path, doc in scan_docs:
                 entry.file_signatures[path] = self.document_source_signature(doc)
-                entry.file_digests[path] = _source_digest(doc.text)
+                entry.file_digests[path] = _source_digest(
+                    _analysis_source_text(doc.text)
+                )
                 if (
                     doc.native_analysis is not None
                     and doc.native_analysis.native_link is not None
@@ -5314,6 +5319,11 @@ class SSLanguageServer:
         self, doc: DocumentState, previous: tuple[Any, ...] | None
     ) -> None:
         if previous == self.document_source_signature(doc):
+            if any(
+                result is not None and result.text != doc.text
+                for result in (doc.base_analysis, doc.native_analysis)
+            ):
+                self.clear_document_cache(doc)
             self.publish_diagnostics(doc)
             return
         self.clear_document_cache(doc)
@@ -5729,7 +5739,7 @@ class SSLanguageServer:
             if had_overlay or doc.file_state != state:
                 doc.file_state = state
                 doc.disk_text = _read_text(doc.path) if state is not None else ""
-                doc.text = doc.disk_text
+            doc.text = doc.disk_text
         self.refresh_document(doc, old_signature)
 
     def load_document_request(

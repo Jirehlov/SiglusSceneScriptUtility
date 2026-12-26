@@ -688,7 +688,7 @@ class CharacterAnalizer:
                         if st == p:
                             self.error(
                                 self.m_line,
-                                f"The {len(real)}-th macro argument is empty.",
+                                f"Macro argument {len(real) + 1} is empty.",
                             )
                             return None
                         real.append(text[st:p])
@@ -706,7 +706,7 @@ class CharacterAnalizer:
                         elif st == p:
                             self.error(
                                 self.m_line,
-                                f"The {len(real)}-th macro argument is empty.",
+                                f"Macro argument {len(real) + 1} is empty.",
                             )
                             return None
                         else:

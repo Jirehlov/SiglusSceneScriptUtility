@@ -59,7 +59,7 @@ class IncAnalyzer:
             newline_double_message="Found newline inside double quotes.",
             unclosed_single_message="Single quote is not closed.",
             unclosed_double_message="Double quote is not closed.",
-            unclosed_block_message=" Comment (/*) is not closed.",
+            unclosed_block_message="Comment (/*) is not closed.",
             allow_trailing_escape_eof=True,
             with_map=self.sidecar,
             map_source_id=self.source_id if not self.input_source_map else None,
@@ -310,7 +310,7 @@ class IncAnalyzer:
                 return None, i, line, 0
             al.append(arg)
             if defx and not arg["def_exist"]:
-                self.err(line, str(len(al)) + "-th argument requires a default value.")
+                self.err(line, f"Argument {len(al)} requires a default value.")
                 return None, i, line, 0
             if arg["def_exist"]:
                 defx = True
@@ -672,7 +672,7 @@ class IncAnalyzer:
             if not ok:
                 return i, line, 0
             if has_declared_name(self.iad, nm):
-                self.err(line, nm + " is declared twice.")
+                self.err(name_line, nm + " is declared twice.")
                 return i, line, 0
             self.iad["name_set"].add(nm)
             rep = {
@@ -708,10 +708,10 @@ class IncAnalyzer:
             if not ok:
                 return i, line, 0
             if not nm.startswith("@"):
-                self.err(line, "#macro name must start with '@'.")
+                self.err(name_line, "#macro name must start with '@'.")
                 return i, line, 0
             if has_declared_name(self.iad, nm):
-                self.err(line, nm + " is declared twice.")
+                self.err(name_line, nm + " is declared twice.")
                 return i, line, 0
             self.iad["name_set"].add(nm)
             rep = {
@@ -760,7 +760,7 @@ class IncAnalyzer:
             source_map.extend([None] * (len(after) - len(source_map)))
         t = ca.analize_line(after, self.iad, source_map)
         if t is None:
-            self.err(line2, ca.get_error_str())
+            self.err(line, ca.get_error_str())
             return i2, line2, 0
         if isinstance(self.t, str):
             self.t = _ExpansionBuffer(self.t)
@@ -828,11 +828,11 @@ class IncAnalyzer:
             if not ok:
                 return 0
             if has_declared_name(self.iad, name):
-                self.err(line, name + " is declared twice.")
+                self.err(ln, name + " is declared twice.")
                 return 0
             self.iad["name_set"].add(name)
             if form == C.FM_VOID:
-                self.err(line, "Property of type void cannot be declared.")
+                self.err(ln, "Property of type void cannot be declared.")
                 return 0
             pid = self.iad["property_cnt"]
             self.iad["property_cnt"] = pid + 1

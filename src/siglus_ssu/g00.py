@@ -278,6 +278,11 @@ def _decode_g00_main_layer(path, cut_index, type2_archives, reuse):
     )["center"]
 
 
+def _warn_overwrite(path: Path):
+    if path.is_file():
+        print(f"[WARN] overwriting existing file: {path}", file=sys.stderr)
+
+
 def merge_g00_files(g00_paths, output_dir=None, trim: bool = False):
     specs = [_parse_g00_spec(x) for x in g00_paths]
     ps = [str(path) for path, _, _ in specs]
@@ -306,6 +311,7 @@ def merge_g00_files(g00_paths, output_dir=None, trim: bool = False):
     if trim:
         base_img, _cropped = _trim_image_edges(base_img)
     check_output_inputs([out_path], ps)
+    _warn_overwrite(out_path)
     with open_atomic_output(out_path) as output:
         base_img.save(output, "PNG")
     return out_path
@@ -1486,6 +1492,7 @@ def _create_g00_files(targets, type_opt, *, use_sidecars=True):
 
     for out_path, kind, image, layout_path, layout in plans:
         data = _build_g00_from_image(image, kind, layout, decode_image)
+        _warn_overwrite(out_path)
         with open_atomic_output(out_path) as output:
             output.write(data)
         _print_create_report(out_path, kind, data, source=image, layout=layout_path)
@@ -1502,6 +1509,8 @@ def _update_g00_file(base_path, out_path, updates, type_opt):
         report = {}
         data = _apply_updates_to_g00(base_bytes, updates, type_opt, report)
         changed = data != base_bytes
+        if not in_place:
+            _warn_overwrite(out_path)
         if changed or not in_place:
             with open_atomic_output(
                 out_path, expected=base_bytes if in_place else None

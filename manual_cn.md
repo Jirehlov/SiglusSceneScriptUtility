@@ -317,7 +317,7 @@ siglus-ssu -c --test-shuffle [seed0] [--set-shuffle SEED] [--csv <seed_csv>] [--
 | `--serial` | 串行编译 `.ss` 场景脚本，打包阶段仍可多线程执行。优先级高于 `--max-workers`。 |
 | `--max-workers N` | 将并行**场景编译**限制为正整数 `N` 个工作线程（打包/链接阶段独立使用默认线程数 `max(1, min(CPU // 2, 16))`）。省略时编译与打包阶段均使用默认值，且在 Rust 后端预打包阶段并发共享两组池；Python 后端在 Windows 上限为 `61`。 |
 | `--set-shuffle SEED` | 启用场景字符串表乱序并设置 MSVCRand 初始种子（`0`–`0xFFFFFFFF`，十进制或十六进制）。自动启用 `--serial`，不可与 `--tmp` 同用。 |
-| `--tmp <tmp_dir>` | 复用目录进行增量编译（通过 [第 2 节](#路径大小写策略写入安全与锁目录) 所述 `_compile.lockdir` 加锁，不可并发共享）。当版本号、串/并行模式、编码设置、`--allow-invalid`、`--string-xor-multiplier`、常量表或 `.inc` 变更时整库失效；串行构建从首个变化的场景起重编后续场景以保持乱序链，未变化原始源码的压缩加密块亦会复用。不可与 `--check`、`--debug`、`--dat-repack`、`--no-angou`、`--no-lzss`、`--set-shuffle`、`--test-shuffle`、`--csv`、`--gei` 或全局 `--const-profile` 同用。 |
+| `--tmp <tmp_dir>` | 复用目录进行增量编译（通过 [第 2 节](#路径大小写策略写入安全与锁目录) 所述 `_compile.lockdir` 加锁，不可并发共享）。版本号、串/并行模式、编码设置、`--allow-invalid`、`--string-xor-multiplier`、常量表或 `.inc` 文件变更时，会重新编译所有场景。编译器在检查缓存时删除 `_source_hashes.json`，在链接成功后、发布输出前重新写入。如果编译在这两步之间失败或中断，下次构建会重新编译所有场景。串行构建从首个变化的场景起重编后续场景以保持乱序链。未变化的原始源码仍可复用 OS 段中已压缩加密的源码块。不可与 `--check`、`--debug`、`--dat-repack`、`--no-angou`、`--no-lzss`、`--set-shuffle`、`--test-shuffle`、`--csv`、`--gei` 或全局 `--const-profile` 同用。 |
 | `--test-shuffle [seed0]` | 从 `seed0`（默认 `0`；省略 `seed0` 时若有 `--set-shuffle` 则用其值作起点）向上限 `0xFFFFFFFF` 最多检索 `2^31` 个候选种子（仅最高位不同的 32 位种子排列相同），寻找使每个编译场景的字符串索引顺序与 `<test_dir>` 中全部参考 `.dat` 一致的连续种子链（按固定大小写映射匹配场景名，见 [第 2 节](#路径大小写策略写入安全与锁目录)）。需提供 3 个位置路径参数 `<input_dir> <output_pck\|output_dir> <test_dir>`；未找到匹配链时不发布 PCK 和 CSV。不可与 `--check`、`--tmp`、`--gei`、`--dat-repack` 同用。 |
 | `--csv <seed_csv>` | 配合 `--test-shuffle` 使用，与链接后的 `.pck` 一并写入各对象起止种子 CSV（列：`object,initial_seed,initial_seed_hex,final_seed,final_seed_hex,matched`；保留路径空白；目标为目录时写入 `test_shuffle_seeds.csv`）。不可与 `--tmp` 同用。 |
 | `--gei` | 仅编译 `Gameexe.ini` 生成 `<output_dir>/Gameexe.dat`。输入为不含 `Gameexe.ini` 的目录时发出警告并跳过生成。常规编译中 `Gameexe.ini` 同样可选（缺失则跳过，空文件警告后仍编译）。不可与 `--check`、`--tmp`、`--test-shuffle`、`--dat-repack` 同用。 |
@@ -501,7 +501,7 @@ siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 
 #### 选项与缓存目录
 
-- `--serial`：禁用默认并行工作区扫描（仅单线程扫描）。
+- `--serial`：逐个分析工作区中的场景，不再并行分析。检查索引缓存时仍可能用多个线程读取文件。
 - `--read-sav <read.sav>`：在悬停提示中展示已读状态，并开放 `siglus/readFlags`、`siglus/setReadFlag` 与 `siglus/setReadFlags` 协议请求（存档文件尚未存在时服务器也可正常启动）。
 - **索引缓存目录**：可通过环境变量 `SIGLUS_SSU_LSP_CACHE_DIR` 覆盖；不兼容的旧索引会自动重建。保存新索引时，仅清理经元数据确认属于本工具、超过 30 天未使用的 SQLite 索引文件。默认路径依次为：
   - Windows：`%LOCALAPPDATA%\siglus_ssu\lsp-index` → `%APPDATA%\siglus_ssu\lsp-index`；
@@ -695,6 +695,7 @@ siglus-ssu -g --c [--type N] [--refer <ref_g00|ref_dir>] <input_png|input_jpeg|i
 - **`--c`（全新创建与参考更新）**：
   - `--type N`（别名 `--t N`）：在创建模式指定目标类型（`0`、`2`、`3`），或在 `--refer` 更新模式校验参考文件类型。
   - **创建模式（无 `--refer`）**默认将 PNG 编为 Type 0，JPEG 编为 Type 3。`--type 2` 接受 PNG、JPEG 或 `.json`/`.jsonc` 布局文件。传入单张图片时，工具会自动查找 `.g00.json`、`.g00.jsonc`、`.type2.json`、`.type2.jsonc`、`.json` 或 `.jsonc` 侧车布局，找不到时创建单个 Cut。传入目录时仅处理直接下层文件，指定 `--type 2` 时优先处理布局文件。直接用图片创建时拒绝 `_cut###` 后缀。省略输出路径时写到输入文件旁。
+  - **覆盖已有文件**：输出参数指向已存在的文件时，无论扩展名是什么，都会把 G00 写入该文件。覆盖已有文件前会显示警告，然后继续执行。`--m` 覆盖已有 PNG 时也会警告。就地更新参考文件时不警告。
   - **更新模式（`--refer <ref_g00|ref_dir>`）**下，目录输入须传参考目录，单张图片可传参考文件或目录。在目录中查找参考文件时使用[固定大小写映射](#路径大小写策略写入安全与锁目录)。使用 `<basename>_cut###.png` 指定要更新的 Cut。已有输出目录即使名以 `.g00` 结尾也按目录处理。输出不得覆盖输入图片及其他目标的参考文件。省略输出路径时**就地更新参考文件**。就地更新时，Type 0–2 按像素判断是否改动，Type 3 按 JPEG 字节判断，内容相同则跳过重写。
 
 #### Type 2 布局 JSON / JSONC 规范
@@ -895,7 +896,7 @@ siglus-ssu -e <path_to_engine> <scene_name> <label>
 
 - `<path_to_engine>`：引擎可执行文件路径；创建或复用同目录 `work_YYYYMMDD`，以引擎所在目录为工作目录启动引擎并立即返回（保留 `work_YYYYMMDD`）。
 - `<scene_name>`：非空纯场景名（不能是纯空白或包含目录路径；可选带 `.ss` 后缀）。
-- `<label>`：非负十进制整数（可带 `#`、`z`、`#z` 前缀，不区分大小写）。实际传参 `/work_dir=<...> /start=<scene> /z_no=<N> /end_start`。
+- `<label>`：非负十进制整数（可带 `#`、`z`、`#z` 前缀，不区分大小写）。实际传参 `/work_dir="<...>" /start="<scene>" /z_no=<N> /end_start`。引擎要求字符串参数加双引号，并把其中的 `\` 写成 `\\`。
 
 #### 示例
 
@@ -1006,6 +1007,7 @@ if  elseif  else  for  while  continue  break  switch  case  default
 - 档案 `3`、`4`、`6`、`7`、`14`–`16`、`18` 有 100 个 Z 标签槽位，编号为 `0`–`99`。其余档案有 1000 个槽位，编号为 `0`–`999`。词法器将 `#z` 后接一至三位数字且编号在范围内的标签识别为 **`Z_LABEL`**。只有档案 `4` 要求恰好两位数字，因此 `#z01` 是 Z 标签，`#z1` 和 `#z001` 均为普通标签。其他符合 `label` 的写法均识别为普通 **`LABEL`**。
 - Z 标签**定义**按十进制编号占用槽位。在接受多种位数的档案中，同时定义 `#z1` 和 `#z01` 会产生冲突。标签**引用**按 ASCII 小写折叠后的完整拼写查找。
 - 每个场景**必须存在 Z 标签 `0` 号（如 `#z00`）的定义**；所有标签定义在当前场景内须唯一，所有引用须在本场景内可解析。
+- 标签名不能以 `ifdef`、`elseifdef`、`else`、`endif`、`inc_start` 或 `inc_end` 开头（不区分大小写）。预处理早于词法分析，只按前缀识别 `.ss` 中引号和注释以外的 `#else` 等指令，因此会把 `#else_route` 读成 `#else` 和 `_route`。`#route_else` 可以正常使用。
 
 #### 整数、字符与字符串字面量
 
@@ -1143,7 +1145,7 @@ arg            ::= [identifier "="] expr
 - 局部 `property` 的表单与 `command` 的返回表单默认均为 `int`。局部 `property` 允许声明为 `void`，`#property` 指令禁止使用 `void`。命令形参可显式使用 `intref`、`strref`、`intlistref` 或 `strlistref`。
 - 仅档案 `4`、`6`、`11`、`14`、`15` 和 `18` 允许在 `command` 外声明 `call` 局部 `property`。编译器每次解析完 `command` 定义体，都会退出命令上下文并清空 `call` 作用域。嵌套命令定义也遵循这一规则。
 - 声明属性或命令形参中的 `[expr]` 大小表达式必须具有 `int` 表单；对 `intlist` / `strlist` 省略大小时压入默认值 `0`。命令返回值类型仅由表单名决定（忽略索引）。
-- 命令定义分 3 种情况：全局 `.inc` 声明的 `#command` 在整个编译目录内必须**恰有 1 处实现定义**（即使未被调用），且返回表单、参数个数及逐位表单须与声明严格一致；场景内 `#inc_start`..`#inc_end` 声明的局部 `#command` 须在**同一场景内**有签名一致的实现定义；未在全局或场景头声明而直接定义 `command` 时，自动按自身签名注册到当前 `scene` 作用域。
+- 命令定义分 3 种情况：全局 `.inc` 声明的 `#command` 在整个编译目录内必须**恰有 1 处实现定义**（即使未被调用），且返回表单、参数个数及逐位表单须与声明严格一致；场景内 `#inc_start`..`#inc_end` 声明的局部 `#command` 须在**同一场景内**有实现定义，调用按声明的签名检查，编译器不核对定义与声明的签名是否一致；未在全局或场景头声明而直接定义 `command` 时，自动按自身签名注册到当前 `scene` 作用域。
 - 调用命令时按重载签名先后匹配位置实参与命名实参（位置实参重排在全部命名实参之前，组内保持相对顺序）：普通值形参（`int` / `str`）与 `__args` 接受自动解引用传入 `intref` / `strref` 标量引用；显式引用形参与 `__argsref` 须传入引用（在语义阶段 `__argsref` 会将标量值表单记为对应引用表单，但字节码生成阶段对字面量、运算符表达式、跳转和列表报错要求引用）；档案 `15` 保留 `wipe(key_skip=...)` 与 `mask_wipe(key_skip=...)` 的 `intref`。
 - 调用点看到的是命令声明的返回表单；编译器仅检查 `return(expr)` 中表达式自身合法性，不强制要求其返回表单与命令签名声明完全一致。
 

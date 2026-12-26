@@ -1347,7 +1347,9 @@ def compile_one_pipeline(
         log_stage("CA", ss_path, ctx)
     t = time.time()
     if not ca.analize_file(scn, iad, pcad):
-        raise RuntimeError(fmt_err("UNK_ERROR", ca.get_error_line()))
+        raise RuntimeError(
+            f"{display_name} line({ca.get_error_line()}): {ca.get_error_str()}"
+        )
     if record_time:
         record_stage_time(ctx, "CA", time.time() - t)
     tmp = ctx.get("tmp_path") or "."
@@ -1362,7 +1364,7 @@ def compile_one_pipeline(
     if record_time:
         record_stage_time(ctx, "LA", time.time() - t)
     if err:
-        raise RuntimeError(fmt_err("UNK_ERROR", err["line"]))
+        raise RuntimeError(f"{display_name} line({err['line']}): {err['str']}")
     if log:
         log_stage("SA", ss_path, ctx)
     t = time.time()

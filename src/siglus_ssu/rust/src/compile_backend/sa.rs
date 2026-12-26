@@ -606,7 +606,7 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
             let name = self.syntax.unknown_name(&atom).to_owned();
             if self.iad.form_table.form_code_of(&name).is_none() {
                 return (
-                    self.syntax.fail("TNMSERR_SA_DEF_PROP_ILLEGAL_FORM", pos),
+                    self.syntax.fail("TNMSERR_SA_DEF_PROP_ILLEGAL_FORM", index),
                     self,
                 );
             }
@@ -624,18 +624,13 @@ impl<'a, 'lex, 'src> SyntaxSession<'a, 'lex, 'src> {
                 ) else {
                     return (Ok(None), self);
                 };
-                let Some((after_close, _close)) = self
-                    .syntax
-                    .accept(after_exp, self.syntax.codes.la.close_bracket)
-                else {
-                    let kind = "TNMSERR_SA_DEF_PROP_NO_CLOSE_BRACKET";
-                    if let Some(error) = self.syntax.last.as_mut() {
-                        error.kind = kind.to_string();
-                    } else {
-                        self.syntax.set_error(kind, self.syntax.atom(0));
-                    }
-                    return (Ok(None), self);
-                };
+                let (after_close, _close) = expect_token!(
+                    self,
+                    after_exp,
+                    close_bracket,
+                    "TNMSERR_SA_DEF_PROP_NO_CLOSE_BRACKET",
+                    pos
+                );
                 pos = after_close;
                 array_index = Some(Box::new(expression));
             }

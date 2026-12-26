@@ -2476,7 +2476,9 @@ class _Decompiler:
         calls = [
             (ev, flag_lines[ev["read_flag"]])
             for ev in events
-            if ev["op"] == "CD_COMMAND" and ev["read_flag"] in range(len(flag_lines))
+            if ev["op"] == "CD_COMMAND"
+            and ev["read_flag"] is not None
+            and ev["read_flag"] in range(len(flag_lines))
         ]
         current = events[0]["line"]
         if all(line <= current for _, line in calls):

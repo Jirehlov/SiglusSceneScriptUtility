@@ -762,7 +762,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                         if start == pos {
                             return self.error(
                                 self.current_line,
-                                format!("The {}-th macro argument is empty.", actual.len()),
+                                format!("Macro argument {} is empty.", actual.len() + 1),
                             );
                         }
                         actual.push(MappedText {
@@ -779,7 +779,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                         } else if start == pos {
                             return self.error(
                                 self.current_line,
-                                format!("The {}-th macro argument is empty.", actual.len()),
+                                format!("Macro argument {} is empty.", actual.len() + 1),
                             );
                         } else {
                             actual.push(MappedText {

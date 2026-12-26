@@ -255,7 +255,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
             newline_double_message: "Found newline inside double quotes.",
             unclosed_single_message: "Single quote is not closed.",
             unclosed_double_message: "Double quote is not closed.",
-            unclosed_block_message: " Comment (/*) is not closed.",
+            unclosed_block_message: "Comment (/*) is not closed.",
             allow_trailing_escape_eof: true,
             with_map: self.sidecar,
             ..TextCommentOptions::default()
@@ -602,7 +602,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
             if has_default && !arg.def_exist {
                 return self.err(
                     line,
-                    format!("{}-th argument requires a default value.", args.len() + 1),
+                    format!("Argument {} requires a default value.", args.len() + 1),
                 );
             }
             has_default |= arg.def_exist;
@@ -983,7 +983,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
             line = line2;
             let (after, next, line2) = self.after(i, line, iad)?;
             if iad.has_declared_name(&name) {
-                return self.err(line2, format!("{name} is declared twice."));
+                return self.err(line, format!("{name} is declared twice."));
             }
             iad.add_declared_name(name.clone());
             let record_kind = if kind == "replace" {
@@ -1011,15 +1011,16 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
                 self.name_until(i, line, &[' ', '\t', '\n', '('])?;
             i = next;
             line = line2;
+            let name_line = line;
             let (args, next, line2) = self.macro_arg_list(i, line)?;
             i = next;
             line = line2;
             let (after, next, line2) = self.after(i, line, iad)?;
             if !name.starts_with('@') {
-                return self.err(line2, "#macro name must start with '@'.");
+                return self.err(name_line, "#macro name must start with '@'.");
             }
             if iad.has_declared_name(&name) {
-                return self.err(line2, format!("{name} is declared twice."));
+                return self.err(name_line, format!("{name} is declared twice."));
             }
             iad.add_declared_name(name.clone());
             self.record_decl("macro", &name, line, name_start, name_end);
@@ -1061,7 +1062,7 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
         }
         let (after, next, line2) = self.after(i, line, iad)?;
         let source_map = std::mem::take(&mut self.last_after_source_map);
-        let expanded = self.expand(&after, iad, &source_map, line2)?;
+        let expanded = self.expand(&after, iad, &source_map, line)?;
         if self.sidecar {
             self.column_base = self.column(declaration_start);
             drop(self.source_map.drain(..next));
@@ -1163,12 +1164,12 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
             } else {
                 self.property_name(0, source_line)?
             };
-            let (form, size, _pos, line) = self.property_form(pos, line, iad)?;
+            let (form, size, _pos, _line) = self.property_form(pos, line, iad)?;
             if iad.has_declared_name(&name) {
-                return self.err(line, format!("{name} is declared twice."));
+                return self.err(source_line, format!("{name} is declared twice."));
             }
             if form == iad.codes.forms.void.name.as_str() {
-                return self.err(line, "Property of type void cannot be declared.");
+                return self.err(source_line, "Property of type void cannot be declared.");
             }
             iad.add_declared_name(name.clone());
             let id = iad.property_cnt;

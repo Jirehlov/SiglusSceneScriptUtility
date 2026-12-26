@@ -1217,10 +1217,10 @@ fn prepare_scene<const FULL_STATS: bool>(
     let stage_start = Instant::now();
     let file1 = ca
         .analyze_file_1(source)
-        .map_err(|_| scene_error("UNK_ERROR", display_name, ca.error_line))?;
+        .map_err(|_| line_error(display_name, ca.error_line, &ca.error_str))?;
     let file2 = ca
         .analyze_file_2_with_stats::<FULL_STATS>(file1, &ia_data)
-        .map_err(|_| scene_error("UNK_ERROR", display_name, ca.error_line))?;
+        .map_err(|_| line_error(display_name, ca.error_line, &ca.error_str))?;
     if FULL_STATS {
         ia_data.record_replacement_usage(&ca.used_replacements);
         ca.used_replacements.clear();
@@ -1238,18 +1238,18 @@ fn prepare_scene<const FULL_STATS: bool>(
         );
         scene_ia.step1(&mut ia_data, &mut scratch).map_err(|_| {
             let line = file2.inc_line_map.source_line(scene_ia.error_line);
-            scene_error("UNK_ERROR", display_name, line)
+            line_error(display_name, line, &format!("inc: {}", scene_ia.error_str))
         })?;
         scene_inc_properties = scratch.property_text.len();
         scene_inc_commands = scratch.command_text.len();
         scene_ia.step2(&mut ia_data, &scratch).map_err(|_| {
             let line = file2.inc_line_map.source_line(scene_ia.error_line);
-            scene_error("UNK_ERROR", display_name, line)
+            line_error(display_name, line, &format!("inc: {}", scene_ia.error_str))
         })?;
     }
     let scene_text = ca
         .analyze_line(&file2.scene_text, &ia_data.replace_tree)
-        .map_err(|_| scene_error("UNK_ERROR", display_name, ca.error_line))?;
+        .map_err(|_| line_error(display_name, ca.error_line, &ca.error_str))?;
     if config.context.debug_outputs && !config.tmp_dir.is_empty() {
         write_text_encoded(
             &Path::new(&config.tmp_dir)
@@ -1274,7 +1274,8 @@ fn prepare_scene<const FULL_STATS: bool>(
         record_stage_time(times, "LA", stage_start);
     }
     drop(scene_text);
-    let mut lex = lex_result.map_err(|error| scene_error("UNK_ERROR", display_name, error.line))?;
+    let mut lex =
+        lex_result.map_err(|error| line_error(display_name, error.line, &error.message))?;
     let source_label_count = lex.label_list.len();
     if let Some(log) = log.as_mut() {
         log_stage(log, "SA", display_name)?;

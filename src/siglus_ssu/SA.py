@@ -961,7 +961,7 @@ class SA:
         name = ul[f["atom"].get("opt", 0)] if f["atom"].get("opt", 0) < len(ul) else ""
         fc = get_form_code_by_name(name)
         if fc == -1:
-            return s.error("TNMSERR_SA_DEF_PROP_ILLEGAL_FORM", s._a(p)), i, None
+            return s.error("TNMSERR_SA_DEF_PROP_ILLEGAL_FORM", f["atom"]), i, None
         n = N(
             s._a(i).get("line", 0),
             form=f,
@@ -979,7 +979,11 @@ class SA:
             n["index"] = x
             ok, p, cb = s.sa_atom(p, C.LA_T["CLOSE_BRACKET"])
             if not ok:
-                return s.error("TNMSERR_SA_DEF_PROP_NO_CLOSE_BRACKET"), i, None
+                return (
+                    s.error("TNMSERR_SA_DEF_PROP_NO_CLOSE_BRACKET", ob["atom"]),
+                    i,
+                    None,
+                )
             n["close_b"] = cb
         s.last = err
         return 1, p, n
