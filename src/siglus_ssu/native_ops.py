@@ -39,7 +39,6 @@ def compile_project_native(config, *, check=False):
     except Exception as exc:
         return {
             "handled": False,
-            "fallback_kind": "error",
             "reason": str(exc),
         }
 

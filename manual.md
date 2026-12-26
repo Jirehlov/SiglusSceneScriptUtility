@@ -516,7 +516,7 @@ siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 - **Push and pull diagnostics**: `textDocument/publishDiagnostics` and `textDocument/diagnostic`, checking linking across sibling `.ss` and `.inc` files and refreshing or reusing cached workspace diagnostics on open/save/close and unsaved edits.
 - **Completion (`.`, `#`, `@`) and Document Symbols**. Completion preserves leading zeros in Z labels. Command parameters become visible at the start of the body and local `property` names at their declaration. Finishing any command, including a nested one, clears the call scope. For macro-generated declarations and braces, completion uses the call site.
 - **Hover, Go to Definition, and Find References**. Navigation covers scene-local `#property` and `#command` declarations inside `#inc_start` / `#inc_end`. When a name in a macro body resolves to different symbols across expansions, Go to Definition and Find References combine the results and remove duplicate locations.
-- **`prepareRename` and `rename`**. Rename supports these scene-local declarations and requires all sibling `.ss` and `.inc` files, including unsaved buffers, to compile and link successfully. The server rejects ambiguous bindings and edits that would change literals or syntax after macro expansion or alter other symbol bindings.
+- **`prepareRename` and `rename`**. Rename supports these scene-local declarations and requires all sibling `.ss` and `.inc` files, including unsaved buffers, to compile and link successfully. The server rejects ambiguous bindings and edits that would change literals or syntax after macro expansion or alter other symbol bindings. The first DOS EOF (`U+001A`) ends source analysis. Text after it cannot select a symbol for renaming, and a new name cannot contain `U+001A`.
 - **Full Semantic Tokens**. Supported token types are `keyword`, `function`, `variable`, `parameter`, `macro`, `type`, `string`, `dialogue`, `element`, and `speakerName`. The modifiers are `declaration` and `unused`. Checks with `#ifdef` and `#elseifdef` count as references to visible macros, global properties and global commands. A checked macro counts as used. The server requests a semantic token refresh when a change can affect highlighting in another open document and the client supports refresh requests.
 - **Progress and cancellation**: `workDoneProgress` and `$/cancelRequest`.
 
@@ -833,7 +833,7 @@ siglus-ssu -v --c translated.ogv translated.omv --refer original.omv
 
 ### 5.11 Engine Patch Mode (`-p` / `--patch`)
 
-Inspects or patches 32-bit PE32 `SiglusEngine.exe` executables to swap encryption keys, toggle region checks, or apply reversible language configurations. Rejects symlinks for both input and output, writes atomically, creates new output files by default, and treats `-o`/`--output` and `--inplace` as mutually exclusive.
+Inspects or patches 32-bit PE32 `SiglusEngine.exe` executables to swap encryption keys, toggle region checks, or apply reversible language configurations. Rejects symlinks for both input and output, writes atomically, creates new output files by default, and treats `-o`/`--output` and `--inplace` as mutually exclusive. If the executable is already in the requested state, the command reports that no changes apply and writes a copy only when `-o` is given.
 
 #### Syntax
 
@@ -857,7 +857,7 @@ siglus-ssu -p --lang (cjk|cjk-path|config.json|JSON_STRING) <input_exe> [-o outp
 | `--allow-partial` | Write supported language patch targets when some preset targets are undetected in that build (requires all targets when omitted; still fails if none match). Incompatible with `--revert`. |
 | `--revert` | Requires matching `--lang` option; verifies trailing patch overlay config and original SHA-256 to restore the byte-identical unpatched executable. Default: `<stem>_ORIGINAL.exe`. |
 
-- **Re-patching**: An executable with a reversible `--lang` patch can be patched directly with a new `--lang` configuration (auto-reverts first).
+- **Re-patching**. You can change the `--lang` configuration on an executable with a reversible language patch. Applying `--altkey` or `--loc` before or after `--lang` gives the same result. Changing or reverting the language preserves those changes. If the tool detects a language patch but verification fails, it stops without writing a file. It reports any warnings from reapplying the language patch.
 - **6-field JSON schema** (missing/extra keys fail; `pck`, `gameexe`, and `save` cannot contain `/`, `\`, or `:`; common `charset` values: `0`=ANSI, `128`=Shift-JIS, `134`=GB2312):
 
 ```json

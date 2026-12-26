@@ -956,7 +956,6 @@ def _native_compile_config(
             "save_original_sources": bool(ctx["source_fingerprints"]),
         },
         "options": {
-            "dat_repack": bool(args.dat_repack),
             "max_workers": args.max_workers,
             "set_shuffle": str(initial_seed) if force_serial_compile else None,
             "gei": bool(args.gei),
@@ -987,10 +986,9 @@ def _try_native_compile(config, ctx, shuffle_seeds):
         )
         return None
     if not result.get("handled"):
-        fallback_kind = str(result.get("fallback_kind") or "error")
         reason = str(result.get("reason") or "unknown failure")
         sys.stderr.write(
-            f"warning: Rust compile backend {fallback_kind}: {reason}; falling back to Python\n"
+            f"warning: Rust compile backend error: {reason}; falling back to Python\n"
         )
         return None
     stats = result.get("stats")
@@ -1407,7 +1405,10 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
             outputs = StagedOutputs(out, output_names)
             resources.callback(outputs.close)
         use_native = (
-            not test_shuffle and is_native_available() and not _runtime._LEGACY_COMPILE
+            not test_shuffle
+            and not a.dat_repack
+            and is_native_available()
+            and not _runtime._LEGACY_COMPILE
         )
         cached_scenes = {} if use_native else None
         compile_list = ss

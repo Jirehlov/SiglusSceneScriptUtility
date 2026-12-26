@@ -638,12 +638,6 @@ pub fn compile_project(
 ) -> PyResult<Py<PyDict>> {
     let parsed = config::parse_compile_config(config, check)?;
     let out = PyDict::new(py);
-    if parsed.options.dat_repack {
-        out.set_item("handled", false)?;
-        out.set_item("fallback_kind", "unsupported")?;
-        out.set_item("reason", "current compile options")?;
-        return Ok(out.unbind());
-    }
     out.set_item("handled", true)?;
     let inc_files = if parsed.options.gei {
         0

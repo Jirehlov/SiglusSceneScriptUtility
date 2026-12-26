@@ -153,7 +153,6 @@ impl CompileConstants {
 #[derive(FromPyObject)]
 #[pyo3(from_item_all)]
 pub struct CompileOptions {
-    pub dat_repack: bool,
     pub max_workers: Option<usize>,
     #[pyo3(item("set_shuffle"), from_py_with = extract_initial_seed)]
     pub initial_seed: u32,

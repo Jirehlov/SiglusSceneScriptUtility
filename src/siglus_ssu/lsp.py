@@ -6386,7 +6386,7 @@ class SSLanguageServer:
             return "Rename requires a workspace that compiles completely."
         if (
             not new_name
-            or any(char in new_name for char in "\r\n\0")
+            or any(char in new_name for char in "\r\n\0\x1a")
             or not matches
             or not any(item.definition for item in matches)
         ):

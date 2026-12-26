@@ -27,7 +27,6 @@ from .common import (
     read_bytes,
     open_atomic_output,
     StagedOutputs,
-    write_bytes,
     missing_input_file,
     decode_text_auto,
     run_batch,
@@ -595,17 +594,14 @@ def _build_ffplay_audio_filter(
 
 @dataclass(frozen=True)
 class _PreparedPlaybackInput:
-    play_path: str
-    tmp_dir: str
+    data: bytes
     total_sample_cnt: int
     sample_rate: int
     channel_layout: str
 
 
 def _prepare_playback_input(src_path: str) -> _PreparedPlaybackInput:
-    base_name, ext = os.path.splitext(os.path.basename(src_path))
-    if windows_filename_key(ext) == ".owp":
-        suffix = ".ogg"
+    if windows_filename_key(os.path.splitext(src_path)[1]) == ".owp":
         data = sound.decode_owp_to_ogg_bytes(src_path)
         sample_rate, total_sample_cnt, _ = sound.ogg_sample_info(
             data, for_playback=True
@@ -613,7 +609,6 @@ def _prepare_playback_input(src_path: str) -> _PreparedPlaybackInput:
         sample_rate = sample_rate or 44100
         channel_layout = ""
     else:
-        suffix = ".wav"
         with open_read(src_path) as f:
             pcm, header = sound.decode_nwa_to_pcm_bytes(f.read())
         sample_rate = header.samples_per_sec
@@ -626,16 +621,8 @@ def _prepare_playback_input(src_path: str) -> _PreparedPlaybackInput:
         )
     if total_sample_cnt <= 0:
         raise RuntimeError("failed to determine audio sample count")
-    tmp_dir = tempfile.mkdtemp(prefix="siglus_ffplay_")
-    try:
-        play_path = os.path.join(tmp_dir, base_name + suffix)
-        write_bytes(play_path, data)
-    except Exception:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
     return _PreparedPlaybackInput(
-        play_path=play_path,
-        tmp_dir=tmp_dir,
+        data=data,
         total_sample_cnt=total_sample_cnt,
         sample_rate=sample_rate,
         channel_layout=channel_layout,
@@ -652,8 +639,6 @@ class _PlaybackEntry:
 @dataclass(frozen=True)
 class _PlaybackPlan:
     entry: _PlaybackEntry
-    play_path: str
-    tmp_dir: str
     start_sample: int
     end_sample: int
     repeat_sample: int
@@ -917,59 +902,55 @@ def _default_play_gameexe_path(inp: str) -> str:
     return min(candidates, key=priority, default=exact)
 
 
-def _build_playback_plan(entry: _PlaybackEntry) -> _PlaybackPlan:
+def _build_playback_plan(entry: _PlaybackEntry) -> tuple[_PlaybackPlan, bytes]:
     prepared = _prepare_playback_input(entry.path)
-    try:
-        bgm_entry = entry.bgm
-        start_pos = bgm_entry.start_sample
-        end_pos = bgm_entry.end_sample
-        rep_pos = bgm_entry.repeat_sample
-        start_pos, end_pos, rep_pos = _normalize_playback_range(
-            prepared.total_sample_cnt,
-            start_sample=start_pos,
-            end_sample=end_pos,
-            repeat_sample=rep_pos,
-        )
-        return _PlaybackPlan(
-            entry=entry,
-            play_path=prepared.play_path,
-            tmp_dir=prepared.tmp_dir,
-            start_sample=start_pos,
-            end_sample=end_pos,
-            repeat_sample=rep_pos,
-            sample_rate=prepared.sample_rate,
-            audio_filter=_build_ffplay_audio_filter(
-                start_sample=start_pos,
-                end_sample=end_pos,
-                repeat_sample=rep_pos,
-                channel_layout=prepared.channel_layout,
-            ),
-        )
-    except Exception:
-        shutil.rmtree(prepared.tmp_dir, ignore_errors=True)
-        raise
-
-
-def _start_playback_process(plan: _PlaybackPlan, ffplay_path: str) -> _RunningPlayback:
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    process = subprocess.Popen(
-        [
-            ffplay_path,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nodisp",
-            "-autoexit",
-            "-i",
-            plan.play_path,
-            "-af",
-            plan.audio_filter,
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=creationflags,
+    start_pos, end_pos, rep_pos = _normalize_playback_range(
+        prepared.total_sample_cnt,
+        start_sample=entry.bgm.start_sample,
+        end_sample=entry.bgm.end_sample,
+        repeat_sample=entry.bgm.repeat_sample,
     )
+    plan = _PlaybackPlan(
+        entry=entry,
+        start_sample=start_pos,
+        end_sample=end_pos,
+        repeat_sample=rep_pos,
+        sample_rate=prepared.sample_rate,
+        audio_filter=_build_ffplay_audio_filter(
+            start_sample=start_pos,
+            end_sample=end_pos,
+            repeat_sample=rep_pos,
+            channel_layout=prepared.channel_layout,
+        ),
+    )
+    return plan, prepared.data
+
+
+def _start_playback_process(
+    plan: _PlaybackPlan, data: bytes, ffplay_path: str
+) -> _RunningPlayback:
+    creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    with tempfile.TemporaryFile() as source:
+        source.write(data)
+        source.seek(0)
+        process = subprocess.Popen(
+            [
+                ffplay_path,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nodisp",
+                "-autoexit",
+                "-i",
+                "pipe:0",
+                "-af",
+                plan.audio_filter,
+            ],
+            stdin=source,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
     return _RunningPlayback(plan=plan, process=process, started_at=time.monotonic())
 
 
@@ -984,21 +965,17 @@ def _control_process(process: subprocess.Popen, action: str) -> None:
 
 
 def _stop_running_playback(current: _RunningPlayback | None) -> None:
-    if current is None:
+    if current is None or current.process.poll() is not None:
         return
-    try:
-        if current.process.poll() is None:
-            with suppress(Exception):
-                current.process.terminate()
-            with suppress(subprocess.TimeoutExpired):
-                current.process.wait(timeout=1.0)
-            if current.process.poll() is None:
-                with suppress(Exception):
-                    current.process.kill()
-                with suppress(subprocess.TimeoutExpired):
-                    current.process.wait(timeout=1.0)
-    finally:
-        shutil.rmtree(current.plan.tmp_dir, ignore_errors=True)
+    with suppress(Exception):
+        current.process.terminate()
+    with suppress(subprocess.TimeoutExpired):
+        current.process.wait(timeout=1.0)
+    if current.process.poll() is None:
+        with suppress(Exception):
+            current.process.kill()
+        with suppress(subprocess.TimeoutExpired):
+            current.process.wait(timeout=1.0)
 
 
 def _switch_playback(
@@ -1010,8 +987,8 @@ def _switch_playback(
 ):
     if not ffplay_path:
         raise RuntimeError("ffplay not found in PATH")
-    plan = _build_playback_plan(entries[current_index])
-    running = _start_playback_process(plan, ffplay_path)
+    plan, data = _build_playback_plan(entries[current_index])
+    running = _start_playback_process(plan, data, ffplay_path)
     _stop_running_playback(current)
     screen.set_message(
         f"play [{current_index + 1}/{len(entries)}] {plan.entry.display_name}: start {plan.start_sample}, loop {plan.repeat_sample}..{plan.end_sample}"
@@ -1037,7 +1014,9 @@ class _PlayerScreen:
     def __enter__(self):
         if not self.enabled:
             return self
-        if os.name != "nt":
+        if os.name == "nt":
+            os.system("")
+        else:
             try:
                 import termios
                 import tty

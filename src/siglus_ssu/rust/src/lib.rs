@@ -551,7 +551,6 @@ fn compile_project(py: Python<'_>, config: Bound<'_, PyAny>, check: bool) -> PyR
         Err(payload) => {
             let out = PyDict::new(py);
             out.set_item("handled", false)?;
-            out.set_item("fallback_kind", "error")?;
             out.set_item(
                 "reason",
                 format!("Rust compile backend panicked: {}", panic_message(payload)),

@@ -166,9 +166,15 @@ def same_read_path(first, second):
     return same_file_path(first, second)
 
 
+def file_identity(path, info=None):
+    if info is None:
+        info = os.stat(path)
+    return (info.st_dev, info.st_ino) if info.st_ino else os.path.realpath(path)
+
+
 def same_file_path(first, second):
     try:
-        return os.path.samefile(first, second)
+        return file_identity(first) == file_identity(second)
     except OSError:
         return False
 
@@ -196,7 +202,7 @@ def check_output_inputs(
             continue
         if standalone_outputs and (not stat.S_ISREG(info.st_mode) or info.st_nlink > 1):
             raise ValueError(f"output is not a standalone regular file: {path}")
-        identity = (info.st_dev, info.st_ino)
+        identity = file_identity(path, info)
         if distinct and identity in identities:
             raise ValueError(
                 f"output paths collide: {identities[identity]!r} and {path!r}"
@@ -211,10 +217,9 @@ def check_output_inputs(
             raise ValueError(f"output would overwrite input: {absolute}")
         if identities:
             try:
-                info = os.stat(absolute)
+                target = identities.get(file_identity(absolute))
             except FileNotFoundError:
                 continue
-            target = identities.get((info.st_dev, info.st_ino))
             if target is not None and target != allowed:
                 raise ValueError(f"output {target} would overwrite input {absolute}")
 

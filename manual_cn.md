@@ -516,7 +516,7 @@ siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 - **推送与拉取诊断**：`textDocument/publishDiagnostics` 与 `textDocument/diagnostic`；基于当前文档所在目录的 `.ss` 与 `.inc` 检查链接状态，在打开/保存/关闭未保存文件或编辑时自动刷新或复用缓存。
 - **自动补全（`.`、`#`、`@`）与文档符号**。Z 标签补全保留前导零。命令形参从命令体起点开始可见，局部 `property` 从声明处开始可见。任何命令体结束时都会清空 `call` 作用域，包括嵌套命令。宏生成的声明和大括号按调用位置判断可见范围。
 - **悬停提示（Hover）、跳转定义与查找引用**。支持 `#inc_start` 与 `#inc_end` 之间的场景局部 `#property` 和 `#command` 声明。宏正文中的同一名称在不同展开位置绑定到多个符号时，跳转定义和查找引用会合并结果并去除重复位置。
-- **`prepareRename` 与 `rename`**。重命名支持上述场景局部声明，要求同目录的 `.ss` 与 `.inc` 文件（含未保存的缓冲区）全部通过编译和链接检查。如果符号绑定有歧义，或改名会改变宏展开后的字面量、语法或其他符号的绑定，服务器会拒绝改名。
+- **`prepareRename` 与 `rename`**。重命名支持上述场景局部声明，要求同目录的 `.ss` 与 `.inc` 文件（含未保存的缓冲区）全部通过编译和链接检查。如果符号绑定有歧义，或改名会改变宏展开后的字面量、语法或其他符号的绑定，服务器会拒绝改名。源码分析止于首个 DOS 文件结束符（`U+001A`）。光标位于其后的文本中时不会选中待重命名的符号，新名称也不能包含 `U+001A`。
 - **全量语义高亮（Semantic Tokens）**。支持 `keyword`、`function`、`variable`、`parameter`、`macro`、`type`、`string`、`dialogue`、`element`、`speakerName` 与修饰符 `declaration`、`unused`。`#ifdef` 和 `#elseifdef` 对可见宏、全局属性和全局命令的检查计入引用，受检查的宏视为已使用。修改可能影响其他已打开文档的高亮时，服务器会向支持刷新请求的客户端请求刷新语义高亮。
 - **进度与取消**：`workDoneProgress` 与 `$/cancelRequest`。
 
@@ -833,7 +833,7 @@ siglus-ssu -v --c translated.ogv translated.omv --refer original.omv
 
 ### 5.11 引擎补丁模式（`-p` / `--patch`）
 
-对 32 位 PE32 `SiglusEngine.exe` 进行只读检测、替换加密密钥、开关区域检测或可逆语言配置补丁。输入与输出均拒绝符号链接；默认写入新文件，所有写出均为原子替换；`-o`/`--output` 与 `--inplace` 互斥。
+对 32 位 PE32 `SiglusEngine.exe` 进行只读检测、替换加密密钥、开关区域检测或可逆语言配置补丁。输入与输出均拒绝符号链接；默认写入新文件，所有写出均为原子替换；`-o`/`--output` 与 `--inplace` 互斥。程序已处于目标状态时只提示没有可做的改动，仅在指定 `-o` 时写出副本。
 
 #### 语法
 
@@ -857,7 +857,7 @@ siglus-ssu -p --lang (cjk|cjk-path|config.json|JSON_STRING) <input_exe> [-o outp
 | `--allow-partial` | 当部分目标位点在当前构建中未识别时仍写入受支持部分（未传时须全部目标可用，若全部缺失仍失败）。不可与 `--revert` 同用。 |
 | `--revert` | 须与匹配补丁时的 `--lang` 选项联用，校验尾随补丁叠加层配置与原始 SHA-256 后逐字节还原未经补丁的原程序。默认输出 `<stem>_ORIGINAL.exe`。 |
 
-- **已补丁程序直改**：已经打过可逆 `--lang` 补丁的 EXE 可直接重新执行 `--lang` 切换为新配置（工具自动先还原再重打）。
+- **重新应用补丁**。已打过可逆语言补丁的 EXE 可直接用 `--lang` 切换配置。`--altkey` 和 `--loc` 在 `--lang` 之前或之后应用，结果相同。切换或还原语言时会保留密钥和区域补丁。工具识别到语言补丁但校验失败时会中止，不写出文件。重新应用语言补丁时产生的警告也会显示。
 - **6 字段 JSON 配置格式**（缺少或多余字段均报错；`pck`、`gameexe`、`save` 不允许含 `/`、`\`、`:`；`charset` 常见值 `0`=ANSI、`128`=Shift-JIS、`134`=GB2312）：
 
 ```json

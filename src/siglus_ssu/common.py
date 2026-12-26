@@ -20,6 +20,7 @@ from . import ascii_lower as ascii_lower, split_end_of_options as split_end_of_o
 from .path_policy import (
     FilenameCaseCollisionError,
     check_output_inputs,
+    file_identity,
     open_read,
     read_directory,
     resolve_read_path,
@@ -2259,8 +2260,7 @@ class StagedOutputs:
         with ExitStack() as locks:
             locked = set()
             for directory in sorted({os.path.dirname(target) for target in targets}):
-                info = os.stat(directory)
-                identity = (info.st_dev, info.st_ino) if info.st_ino else directory
+                identity = file_identity(directory)
                 if identity not in locked:
                     locks.enter_context(
                         directory_lock(

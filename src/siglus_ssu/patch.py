@@ -797,8 +797,10 @@ def _append_lang_overlay(data: bytearray, original: bytes, config):
 
 
 def _read_lang_overlay(data: bytes):
-    if len(data) < 48 or data[-8:] != _LANG_OVERLAY_FOOTER:
+    if not data.endswith(_LANG_OVERLAY_FOOTER):
         return None
+    if len(data) < 48:
+        raise RuntimeError("Invalid language patch overlay length.")
     payload_size = struct.unpack_from("<Q", data, len(data) - 16)[0]
     payload_end = len(data) - 48
     payload_start = payload_end - payload_size
@@ -821,6 +823,8 @@ def _read_lang_overlay(data: bytes):
 def _restore_lang_overlay(data: bytes, expected_config=None):
     manifest = _read_lang_overlay(data)
     if manifest is None:
+        if expected_config is None:
+            return data, None
         raise RuntimeError(
             "The executable does not contain a reversible language patch."
         )
@@ -852,7 +856,7 @@ def _restore_lang_overlay(data: bytes, expected_config=None):
     digest = hashlib.sha256(restored).hexdigest()
     if digest != manifest.get("original_sha256"):
         raise RuntimeError("Restored executable does not match its original SHA-256.")
-    return restored, manifest
+    return bytes(restored), manifest
 
 
 def _active_utf16_refs(data: bytes, layout, texts):
@@ -1134,12 +1138,7 @@ def _lang_needed_strings(data: bytes, layout, specs):
 
 
 def patch_lang(data: bytearray, config, *, allow_partial: bool = False):
-    current = bytes(data)
-    existing = _read_lang_overlay(current)
-    if existing is not None:
-        current, _manifest = _restore_lang_overlay(current)
-        current = bytes(current)
-    original = current
+    original, _ = _restore_lang_overlay(bytes(data))
     work = bytearray(original)
     changes = []
     warnings = []
@@ -1198,6 +1197,20 @@ def revert_lang(data: bytearray, config):
     )
     data[:] = restored
     return changes
+
+
+def _patch_below_lang(data: bytearray, patch, value):
+    original, manifest = _restore_lang_overlay(bytes(data))
+    if manifest is None:
+        return patch(data, value), []
+    config = _validate_lang_config(manifest.get("config"))
+    base = bytearray(original)
+    result = patch(base, value)
+    if base == original:
+        return result, []
+    _, warnings = patch_lang(base, config, allow_partial=True)
+    data[:] = base
+    return result, warnings
 
 
 def _format_active_utf16_refs(data: bytes, layout, texts):
@@ -1418,7 +1431,7 @@ def main(argv):
             return 2
         sys.stderr.write(f"key source selected: {format_exe_el_source(key_source)}\n")
         try:
-            changes = patch_altkey(data, key_bytes)
+            changes, warnings = _patch_below_lang(data, patch_altkey, key_bytes)
         except Exception as e:
             sys.stderr.write(str(e) + "\n")
             return 1
@@ -1426,7 +1439,8 @@ def main(argv):
         suffix = "alt"
     elif args.loc is not None:
         try:
-            mode_name, changes, loc_before, loc_after = patch_loc(data, args.loc)
+            result, warnings = _patch_below_lang(data, patch_loc, args.loc)
+            mode_name, changes, loc_before, loc_after = result
         except Exception as e:
             sys.stderr.write(str(e) + "\n")
             return 1
