@@ -92,6 +92,30 @@ impl SourceSpan {
     }
 }
 
+#[derive(Default)]
+pub struct LineMap {
+    starts: Vec<(usize, usize)>,
+}
+
+impl LineMap {
+    pub fn add(&mut self, line: usize, source_line: usize) {
+        if self.starts.last().is_some_and(|start| start.0 == line) {
+            self.starts.pop();
+        }
+        self.starts.push((line, source_line));
+    }
+
+    pub fn source_line(&self, line: usize) -> usize {
+        let index = self.starts.partition_point(|start| start.0 <= line);
+        let source_line = self.starts[..index]
+            .last()
+            .map_or(line, |(start, source)| source + line - start);
+        self.starts
+            .get(index)
+            .map_or(source_line, |(_, next)| source_line.min(next - 1))
+    }
+}
+
 pub struct TextCommentResult {
     pub text: String,
     pub source_map: Option<Vec<Option<SourcePoint>>>,

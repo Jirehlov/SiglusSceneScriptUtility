@@ -26,6 +26,7 @@ struct BytecodeBuilder<'a> {
     namae_list: Vec<i32>,
     read_flag_list: Vec<i32>,
     read_flag_atoms: Option<&'a mut Vec<i32>>,
+    expanded_lines: &'a [usize],
     current_read_flag: i32,
     default_arg_fills: usize,
 }
@@ -133,6 +134,12 @@ impl<'a> BytecodeBuilder<'a> {
         }
     }
 
+    fn expanded_line(&self, atom: Option<i32>, line: usize) -> usize {
+        atom.and_then(|id| self.expanded_lines.get(id as usize))
+            .copied()
+            .unwrap_or(line)
+    }
+
     fn write_line(&mut self, line: usize) {
         self.push_u8(self.codes.cd.nl);
         self.push_i32(line as i32);
@@ -147,7 +154,7 @@ impl<'a> BytecodeBuilder<'a> {
                         if !statements.as_slice().is_empty() {
                             pending.push(CompileStep::Statements(statements));
                         }
-                        self.write_line(node.line);
+                        self.write_line(self.expanded_line(node.first_atom_id, node.line));
                         if node.include_selection
                             && let Some((start, end)) = self.codes.selection_block
                         {
@@ -457,9 +464,11 @@ impl<'a> BytecodeBuilder<'a> {
                     {
                         self.push_i32(self.current_read_flag);
                         self.current_read_flag += 1;
-                        self.read_flag_list.push(element.line as i32);
+                        let atom = element.name_atom.as_ref().map(|atom| atom.id);
+                        self.read_flag_list
+                            .push(self.expanded_line(atom, element.line) as i32);
                         if let Some(atoms) = self.read_flag_atoms.as_mut() {
-                            atoms.push(element.name_atom.as_ref().map_or(-1, |atom| atom.id));
+                            atoms.push(atom.unwrap_or(-1));
                         }
                     }
                     if need_value && !self.is_value(node.form) {
@@ -767,7 +776,8 @@ impl<'a> BytecodeBuilder<'a> {
                         self.push_u8(self.codes.cd.text);
                         self.push_i32(self.current_read_flag);
                         self.current_read_flag += 1;
-                        self.read_flag_list.push(node.line as i32);
+                        self.read_flag_list
+                            .push(self.expanded_line(node.first_atom_id, node.line) as i32);
                         if let Some(atoms) = self.read_flag_atoms.as_mut() {
                             atoms.push(node.first_atom_id.unwrap_or(-1));
                         }
@@ -820,6 +830,7 @@ pub fn compile_root(
     ia_data: &IaData,
     strings: Vec<String>,
     label_count: usize,
+    expanded_lines: &[usize],
     call_property_names: Vec<String>,
     read_flag_atoms: Option<&mut Vec<i32>>,
 ) -> Result<BsOutput, BsError> {
@@ -835,6 +846,7 @@ pub fn compile_root(
         namae_list: Vec::new(),
         read_flag_list: Vec::new(),
         read_flag_atoms,
+        expanded_lines,
         current_read_flag: 0,
         default_arg_fills: 0,
     };

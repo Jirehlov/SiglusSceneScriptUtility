@@ -300,7 +300,11 @@ def main(argv):
             eprint(f"error: expected dbs not found: {expected_dbs}")
             return 1
         expected_blob = read_bytes(expected_dbs)
-        exp_m_type, pat = _extract_padding_pattern_from_dbs(expected_blob)
+        try:
+            exp_m_type, pat = _extract_padding_pattern_from_dbs(expected_blob)
+        except ValueError as exc:
+            eprint(f"error: invalid expected dbs: {expected_dbs}: {exc}")
+            return 1
         m_type = int(opt_type) if opt_type is not None else int(exp_m_type)
         seed = int(opt_seed) & 0xFFFFFFFF
         found = find_rand_skip(seed, pat, start_skip=test_skip0)
@@ -310,7 +314,9 @@ def main(argv):
         dbs.reset_msvcrt_rand(seed)
         dbs.burn_msvcrt_rand(found)
         try:
-            blob = dbs.build_dbs_from_csv(inp, m_type=m_type)
+            blob = dbs.build_dbs_from_csv(
+                inp, m_type=m_type, expected_size=len(expected_blob)
+            )
             if blob != expected_blob:
                 eprint("error: test-shuffle mismatch")
                 return 1

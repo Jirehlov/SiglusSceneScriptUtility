@@ -1,6 +1,6 @@
 use super::frontend_common::{
-    CaseMode, SingleQuoteMode, SourcePoint, SourceSpan, TextCommentOptions, next_else_ifdef_state,
-    next_elseif_ifdef_state, scan_text_comments,
+    CaseMode, LineMap, SingleQuoteMode, SourcePoint, SourceSpan, TextCommentOptions,
+    next_else_ifdef_state, next_elseif_ifdef_state, scan_text_comments,
 };
 use super::ia::IaData;
 use pyo3::prelude::*;
@@ -215,6 +215,7 @@ pub struct File2Result {
     pub stats: PreprocessStats,
     pub scene_source_map: Vec<Option<SourcePoint>>,
     pub inc_source_map: Vec<Option<SourcePoint>>,
+    pub inc_line_map: LineMap,
 }
 
 #[derive(Clone)]
@@ -377,10 +378,17 @@ struct ParameterValues<'a> {
     values: Option<&'a [MappedText]>,
 }
 
+pub struct MacroEnd {
+    pub offset: usize,
+    pub line_delta: isize,
+    pub source_line: usize,
+}
+
 pub struct CharacterAnalyzer<const TRACK_USAGE: bool = true> {
     pub error_line: usize,
     pub error_str: String,
-    pub current_line: usize,
+    current_line: usize,
+    pub macro_ends: Vec<MacroEnd>,
     pub used_replacements: HashSet<String>,
     macro_templates: HashMap<String, MacroTemplate>,
     pub sidecar: bool,
@@ -395,6 +403,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
             error_line: 0,
             error_str: String::new(),
             current_line: 1,
+            macro_ends: Vec::new(),
             used_replacements: HashSet::new(),
             macro_templates: HashMap::new(),
             sidecar,
@@ -479,6 +488,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                 stats: PreprocessStats::default(),
                 scene_source_map: input.source_map,
                 inc_source_map: Vec::new(),
+                inc_line_map: LineMap::default(),
             });
         }
         let chars: Vec<char> = input.text.chars().chain(std::iter::once('\0')).collect();
@@ -489,7 +499,10 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         let source_map = &input.source_map;
         let mut stats = PreprocessStats::default();
         self.current_line = 1;
-        let mut string_state = 0i32;
+        let mut inc_line_map = LineMap::default();
+        let mut inc_line = 1usize;
+        let mut open_quote = None;
+        let mut escaped = false;
         let mut ifs = [0i32; 16];
         let mut depth = 0usize;
         let mut in_inc = false;
@@ -532,67 +545,17 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                     stats.excluded_lines += 1;
                     excluded_line = false;
                 }
-                if matches!(string_state, 1..=3) {
-                    return self.error(
-                        self.current_line,
-                        "Newline is not allowed inside single quotes.",
-                    );
-                }
-                if matches!(string_state, 4 | 5) {
-                    return self.error(
-                        self.current_line,
-                        "Newline is not allowed inside double quotes.",
-                    );
-                }
                 self.current_line += 1;
-            } else if string_state == 1 {
-                if ch == '\\' {
-                    string_state = 2;
-                } else if ch == '\'' {
-                    return self.error(
-                        self.current_line,
-                        "Single quotes must enclose exactly one character.",
-                    );
-                } else {
-                    string_state = 3;
+            } else if let Some(quote) = open_quote {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == quote {
+                    open_quote = None;
                 }
-            } else if string_state == 2 {
-                if matches!(ch, '\\' | '\'' | 'n') {
-                    string_state = 3;
-                } else {
-                    return self.error(
-                        self.current_line,
-                        "Invalid escape (\\). Use '\\\\' to write a backslash.",
-                    );
-                }
-            } else if string_state == 3 {
-                if ch == '\'' {
-                    string_state = 0;
-                } else {
-                    return self.error(
-                        self.current_line,
-                        "Single quotes are not closed or contain more than one character.",
-                    );
-                }
-            } else if string_state == 4 {
-                if ch == '\\' {
-                    string_state = 5;
-                } else if ch == '"' {
-                    string_state = 0;
-                }
-            } else if string_state == 5 {
-                if matches!(ch, '\\' | '"' | 'n') {
-                    string_state = 4;
-                } else {
-                    return self.error(
-                        self.current_line,
-                        "Invalid escape (\\). Use '\\\\' to write a backslash.",
-                    );
-                }
-            } else if ch == '\'' {
-                string_state = 1;
-            } else if ch == '"' {
-                string_state = 4;
+            } else if matches!(ch, '\'' | '"') {
+                open_quote = Some(ch);
             } else if ch == '#' {
                 if let Some(j) = directive_end(i, "#ifdef") {
                     let Some((next, word)) = Self::check_word(&chars, j) else {
@@ -659,7 +622,10 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                     if COLLECT_STATS {
                         stats.inc_start += 1;
                     }
-                    in_inc = true;
+                    if !in_inc {
+                        inc_line_map.add(inc_line, self.current_line);
+                        in_inc = true;
+                    }
                     i = j;
                     continue;
                 }
@@ -681,6 +647,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
 
             if ch == '\n' {
                 if in_inc {
+                    inc_line += 1;
                     inc.push(ch);
                     if self.sidecar {
                         inc_source_map.push(source_at(i));
@@ -710,12 +677,6 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         if COLLECT_STATS && excluded_line {
             stats.excluded_lines += 1;
         }
-        if matches!(string_state, 1..=3) {
-            return self.error(self.current_line, "Unclosed single quote.");
-        }
-        if matches!(string_state, 4 | 5) {
-            return self.error(self.current_line, "Unclosed double quote.");
-        }
         if in_inc {
             return self.error(self.current_line, "Unclosed #inc_start.");
         }
@@ -737,6 +698,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
             stats,
             scene_source_map: out_source_map,
             inc_source_map,
+            inc_line_map,
         })
     }
 
@@ -857,8 +819,12 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         default_tree: &ReplaceTree,
         parameters: Option<ParameterValues<'_>>,
         read_origin: u32,
-    ) -> Result<(), ()> {
+    ) -> Result<usize, ()> {
         let (end, actual) = self.parse_macro_arguments(text, pos, macro_def)?;
+        let lines = text.text[text.len() - end..]
+            .iter()
+            .filter(|ch| **ch == '\n')
+            .count();
         let mapped = text.map.is_some();
         let mut values = Vec::with_capacity(macro_def.args.defaults.len());
         for (index, default_value) in macro_def.args.defaults.iter().enumerate() {
@@ -908,7 +874,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         if cacheable && let Some(template) = self.macro_templates.get(&macro_def.name) {
             text.emit_template(end, &template.body, &values);
             self.replace_uses.extend_from_within(template.uses.clone());
-            return Ok(());
+            return Ok(lines);
         }
         let mut body_points;
         let points = if mapped {
@@ -953,7 +919,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         } else {
             text.emit_expanded(end, &body);
         }
-        Ok(())
+        Ok(lines)
     }
 
     fn expand_text(
@@ -1112,6 +1078,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                 if self.macro_depth >= 128 {
                     return self.error(self.current_line, "Macro expansion nesting limit reached.");
                 }
+                let start = text.output.len();
                 self.macro_depth += 1;
                 let expanded = self.expand_macro(
                     text,
@@ -1122,7 +1089,22 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
                     read_origin,
                 );
                 self.macro_depth -= 1;
-                expanded?;
+                let lines = expanded?;
+                if self.macro_depth == 0 && lines > 0 {
+                    self.current_line += lines;
+                    let emitted = text.output[start..]
+                        .bytes()
+                        .filter(|byte| *byte == b'\n')
+                        .count();
+                    if emitted != lines {
+                        let previous = self.macro_ends.last().map_or(0, |end| end.line_delta);
+                        self.macro_ends.push(MacroEnd {
+                            offset: text.output.len(),
+                            line_delta: previous + lines as isize - emitted as isize,
+                            source_line: self.current_line,
+                        });
+                    }
+                }
             }
         }
         Ok(())
@@ -1130,6 +1112,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
 
     pub fn analyze_line(&mut self, input: &str, replace_tree: &ReplaceTree) -> Result<String, ()> {
         self.current_line = 1;
+        self.macro_ends.clear();
         self.macro_templates.clear();
         if replace_tree.is_empty() {
             let input = input.split('\0').next().unwrap_or_default();
@@ -1149,6 +1132,7 @@ impl<const TRACK_USAGE: bool> CharacterAnalyzer<TRACK_USAGE> {
         self.macro_templates.clear();
         self.replace_uses.clear();
         self.current_line = 1;
+        self.macro_ends.clear();
         let expanded = self.expand_text(input, replace_tree, None, Some(input_source_map), None)?;
         Ok(SceneExpansion {
             text: expanded.text,

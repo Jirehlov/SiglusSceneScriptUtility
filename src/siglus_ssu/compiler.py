@@ -33,6 +33,7 @@ from .common import (
     content_digest,
     content_digest_file,
     decode_text_auto,
+    format_value,
     read_bytes,
     read_scn_header,
     is_auxiliary_dat_name,
@@ -574,9 +575,8 @@ def _compile_shuffle_chain(
             ("only-in-expected", expected_pool - probe_pool),
         ):
             if difference:
-                sys.stderr.write(
-                    f"[test-shuffle] {label}: {list(difference)[: C.MAX_LIST_PREVIEW]!r}\n"
-                )
+                preview = format_value(list(difference)[: C.MAX_LIST_PREVIEW])
+                sys.stderr.write(f"[test-shuffle] {label}: {preview}\n")
         raise ValueError(f"reference string pool differs for {first_scene}")
     if [length for _, length in probe_index] != [length for _, length in targets[0]]:
         raise ValueError(f"reference string lengths differ for {first_scene}")
@@ -1661,7 +1661,7 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
         ok = False
     finally:
         _print_summary(ctx, ok=ok)
-        if ok and tmp_auto:
+        if tmp_auto and tmp:
             from shutil import rmtree
 
             rmtree(tmp, ignore_errors=True)

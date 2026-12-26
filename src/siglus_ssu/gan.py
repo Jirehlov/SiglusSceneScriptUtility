@@ -1,5 +1,5 @@
 from . import const as C
-from .common import hx, read_i32_le_advancing, print_limited_diffs
+from .common import format_value, hx, print_limited_diffs, read_i32_le_advancing
 
 _GAN_CODE_VERSION = 10000
 _GAN_VERSION_10000 = 10000
@@ -215,12 +215,12 @@ def gan(blob):
         arg = ins["arg"]
         extra = ins.get("extra")
         if code is None:
-            print(f"{hx(ofs)}: {name} {arg!r}")
+            print(f"{hx(ofs)}: {name} {format_value(arg)}")
             continue
         if extra is not None:
-            print(f"{hx(ofs)}: {code:d} ({name}) {arg!r} -> {extra!r}")
+            print(f"{hx(ofs)}: {code:d} ({name}) {format_value(arg)} -> {extra!r}")
         elif arg is not None:
-            print(f"{hx(ofs)}: {code:d} ({name}) {arg!r}")
+            print(f"{hx(ofs)}: {code:d} ({name}) {format_value(arg)}")
         else:
             print(f"{hx(ofs)}: {code:d} ({name})")
     return 0
@@ -241,7 +241,7 @@ def compare_gan(b1, b2):
     def _d(k, v1, v2):
         if v1 == v2:
             return
-        diffs.append(f"{k}: {v1!r} -> {v2!r}")
+        diffs.append(f"{k}: {format_value(v1)} -> {format_value(v2)}")
 
     _d("code_version", g1["code_version"], g2["code_version"])
     _d("version", g1["version"], g2["version"])

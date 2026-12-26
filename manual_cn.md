@@ -503,7 +503,7 @@ siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 
 - `--serial`：禁用默认并行工作区扫描（仅单线程扫描）。
 - `--read-sav <read.sav>`：在悬停提示中展示已读状态，并开放 `siglus/readFlags`、`siglus/setReadFlag` 与 `siglus/setReadFlags` 协议请求（存档文件尚未存在时服务器也可正常启动）。
-- **索引缓存目录**：可通过环境变量 `SIGLUS_SSU_LSP_CACHE_DIR` 覆盖；不兼容的旧索引会自动重建。默认路径依次为：
+- **索引缓存目录**：可通过环境变量 `SIGLUS_SSU_LSP_CACHE_DIR` 覆盖；不兼容的旧索引会自动重建。保存新索引时，仅清理经元数据确认属于本工具、超过 30 天未使用的 SQLite 索引文件。默认路径依次为：
   - Windows：`%LOCALAPPDATA%\siglus_ssu\lsp-index` → `%APPDATA%\siglus_ssu\lsp-index`；
   - 其他平台及环境变量为空时回退：`$XDG_CACHE_HOME/siglus_ssu/lsp-index` → `~/.cache/siglus_ssu/lsp-index`。
 
@@ -560,7 +560,7 @@ siglus-ssu -d --c [--type N] [--set-shuffle SEED] --test-shuffle [skip0] <expect
 | `--c` | 将 CSV 编译为 `.dbs`；目录模式递归扫描并保留子目录。已存在的输出目录即使名字以 `.dbs` 结尾也按目录接收输出；编译单 CSV 时传入 `.dbs` 结尾路径即可精确指定输出文件名。批量编译会提前拒绝 `name.csv` 与 `name.dbs.csv`（含大小写折叠后同名）的输出路径冲突。 |
 | `--type N` | 设置输出数据库字符串编码类型（`0`–`2147483647`）：`0` 为 CP932，其余非零值（普通创建默认 `1`）为 UTF-16LE。使用 `--test-shuffle` 且未传 `--type` 时默认继承参考 `.dbs` 的类型。 |
 | `--set-shuffle SEED` | 设置用于尾部填充随机字节的 MSVCRand 种子（十进制或十六进制，默认 `1`）。 |
-| `--test-shuffle [skip0]` | 仅限单文件编译。从步进偏移 `skip0`（默认 `0`）起最多尝试 `16,777,216` 次 MSVCRand 步进以匹配 `<expected.dbs>` 的随机填充模式；**仅当编译结果与参考文件逐字节完全一致时**才写出产物，并确保不破坏参考文件。 |
+| `--test-shuffle [skip0]` | 仅限单文件编译。从步进偏移 `skip0`（默认 `0`）起最多尝试 `16,777,216` 次 MSVCRand 步进以匹配 `<expected.dbs>` 的随机填充模式，兼容旧版在末尾写入空 LZSS 控制组的文件。**仅当编译结果与参考文件逐字节完全一致时**才写出产物，并确保不破坏参考文件。 |
 
 #### CSV 格式规范
 
@@ -614,7 +614,7 @@ siglus-ssu -k [--stats-only] --single KOE_NO <voice_dir> <output_dir>
   unreferenced/KOE(000000002).ogg
 ```
 
-- **角色目录归类**：仅当某 `koe_no` 在脚本证据中能唯一确定同一个说话角色名时放入对应角色目录（目录名对不安全字符作百分号转义，CSV 保留原文本，仅大小写差异按输出文件系统规则处理）；未知或存在冲突归入 `%EMPTY/`；未被引用的条目提取到 `unreferenced/`。统计摘要的语音总时长仅计入已引用条目（无法读取时长的计入 `Duration failed` 但不阻断 CSV 输出）；场景扫描或 OVK 索引出错会中止写出；CSV 禁止覆盖密钥读取文件。
+- **角色目录归类**：仅当某 `koe_no` 在脚本证据中能唯一确定同一个说话角色名时放入对应角色目录（目录名对不安全字符作百分号转义，CSV 保留原文本并将孤立代理项写成 `\udXXX`，仅大小写差异按输出文件系统规则处理）；未知或存在冲突归入 `%EMPTY/`；未被引用的条目提取到 `unreferenced/`。统计摘要的语音总时长仅计入已引用条目（无法读取时长的计入 `Duration failed` 但不阻断 CSV 输出）；场景扫描或 OVK 索引出错会中止写出；CSV 禁止覆盖密钥读取文件。文本中出现孤立代理项时会输出警告，通常说明 `--const-profile` 或 `--string-xor-multiplier` 不对。
 - **CSV 列定义**（均按全局 `koe_no` 排序）：
   - `koe_no`：`scene_no * 100000 + entry_no`
   - `character`：静态分析确定出的角色名（无确定值时为空）
@@ -744,7 +744,7 @@ siglus-ssu -g --c --type 2 work/sprite.type2.json rebuilt/sprite.g00
 siglus-ssu -s --x <input_dir|input_file> <output_dir> [--trim <Gameexe.dat|Gameexe.ini>] [--angou VALUE]
 siglus-ssu -s --a <input_file.(nwa|ovk|owp)> [input_file_2.ovk]
 siglus-ssu -s --c <input_ogg|input_dir> <output_dir>
-siglus-ssu -s --play <input_file.(nwa|owp|ogg)|input_dir> [Gameexe.dat|Gameexe.ini] [--angou VALUE]
+siglus-ssu -s --play <input_file.(nwa|owp)|input_dir> [Gameexe.dat|Gameexe.ini] [--angou VALUE]
 ```
 
 #### 参数与格式说明
@@ -761,7 +761,8 @@ siglus-ssu -s --play <input_file.(nwa|owp|ogg)|input_dir> [Gameexe.dat|Gameexe.i
 
 `--trim` 与 `--play` 读取 `#BGM.N` 循环表。引号外识别 CRLF、LF、CR 为换行，引号内保留 Unicode、空白及孤立 CR，支持 `\"` 与 `\\` 转义。`#BGM.0` 的点周围与整数正负号后允许空格或 Tab。同编号以最后一次定义为准。文件名字段按[固定大小写映射](#路径大小写策略写入安全与锁目录)匹配去掉扩展名的音频文件名。
 
-- **目录播放**递归扫描输入目录。每个匹配到音频文件的注册条目独立成曲，按注册编号数值升序排列，分别使用各自的起播点、结束点和循环点。列表显示播放序号、`#BGM.N`、注册名和文件相对路径。同一基名按 PCM WAV、NWA、OGG、OWP 的优先级选取一个文件，格式相同时取路径字典序最靠前的文件。未注册的文件会跳过并提示。
+- `--play` 用于播放官方音频，只接受 `.nwa` 和 `.owp`。
+- **目录播放**只扫描输入目录的直接下层文件。每个匹配到音频文件的注册条目独立成曲，按注册编号数值升序排列，分别使用各自的起播点、结束点和循环点。列表显示播放序号、`#BGM.N`、注册名和文件名。同一基名同时有两种格式时优先选取 NWA。未注册的文件会跳过并提示。
 - **单文件播放与 `--trim`** 为指定文件选择一条注册记录。多个条目引用同一文件时，优先选取注册名与音频基名相同（忽略 ASCII 大小写）且编号最小的条目。若无同名条目，则取该文件对应的最小编号条目。
 
 播放从 `start` 起播，到 `end`（`-1` 或超出文件长度即文件尾）跳回 `repeat` 循环。省略 Gameexe 参数时，`--play` 按固定大小写映射在音频目录的上级目录查找 `Gameexe.dat`，否则从该上级目录筛选以 `Gameexe` 开头且含 `.` 的文件（优先 `Gameexe.ini`、其余 `.ini`、再其余 `.dat`）。播放须在交互式 TTY 终端中搭配 `ffplay` 与 `psutil` 使用。
@@ -1191,10 +1192,10 @@ siglus-ssu -x Scene.pck work --angou SiglusEngine.exe
 siglus-ssu -x --gei Gameexe.dat work/output_20260101_120000_000000000 --angou SiglusEngine.exe
 
 # 3) 编辑完 .ss / .inc / Gameexe.ini 后先做全量编译与全局命令检查
-siglus-ssu -c --check --charset utf-8 work/output_20260101_120000_000000000
+siglus-ssu -c --check work/output_20260101_120000_000000000
 
 # 4) 编译生成 SceneZH.pck 与 Gameexe.dat（若配合 cjk-path 需将 Gameexe.dat 更名为 GameexeZH.dat）
-siglus-ssu -c --charset utf-8 work/output_20260101_120000_000000000 out/SceneZH.pck
+siglus-ssu -c work/output_20260101_120000_000000000 out/SceneZH.pck
 
 # 5) 对 SiglusEngine.exe 打上中文字符集与独立路径可逆补丁
 siglus-ssu -p --lang cjk-path SiglusEngine.exe

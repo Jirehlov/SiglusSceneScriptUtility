@@ -13,7 +13,13 @@ from .native_ops import (
     msvcrt_rand_byte,
     xor_cycle_inplace,
 )
-from .common import content_digest, open_atomic_output, parse_integer, read_bytes
+from .common import (
+    content_digest,
+    format_value,
+    open_atomic_output,
+    parse_integer,
+    read_bytes,
+)
 from .path_policy import open_read
 
 
@@ -273,7 +279,10 @@ def compare_dbs(b1: bytes, b2: bytes) -> int:
                 v2 = struct.unpack("<i", struct.pack("<I", v2))[0]
             if v1 == v2:
                 continue
-            print(f"  r={r:d} c={c:d} col_call_no={col_call_no:d}: {v1!r} -> {v2!r}")
+            print(
+                f"  r={r:d} c={c:d} col_call_no={col_call_no:d}: "
+                f"{format_value(v1)} -> {format_value(v2)}"
+            )
             dif_cnt += 1
             if dif_cnt >= 20:
                 print("  ... (stopped after 20 diffs)")
@@ -462,7 +471,9 @@ def export_one_dbs_to_csv(dbs_path: str, out_csv_path: str) -> None:
             w.writerow(row)
 
 
-def build_dbs_from_csv(csv_path: str, *, m_type: int = 1) -> bytes:
+def build_dbs_from_csv(
+    csv_path: str, *, m_type: int = 1, expected_size: int | None = None
+) -> bytes:
     col_specs, row_calls, data_rows, data_lines = _read_official_csv(csv_path)
     row_cnt = len(row_calls)
     col_cnt = len(col_specs)
@@ -528,11 +539,10 @@ def build_dbs_from_csv(csv_path: str, *, m_type: int = 1) -> bytes:
         if st < padded_size:
             for i in range(st, padded_size):
                 dst[i] = _msvcrt_rand_byte()
-    return _dbs_pack(int(m_type), bytes(dst))
-
-
-def _dbs_pack(m_type: int, expanded: bytes) -> bytes:
-    merged = _dbs_plane_xor_merge(expanded)
-    packed = bytearray(lzss_pack(merged))
+    header = struct.pack("<i", int(m_type))
+    merged = _dbs_plane_xor_merge(bytes(dst))
+    packed = bytearray(lzss_pack(merged, suppress_empty_tail_group=True))
+    if expected_size == len(header) + len(packed) + 1:
+        packed = bytearray(lzss_pack(merged))
     _xor32_inplace(packed, C.DBS_XOR32_CODE)
-    return struct.pack("<i", int(m_type)) + bytes(packed)
+    return header + packed

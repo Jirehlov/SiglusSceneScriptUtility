@@ -503,7 +503,7 @@ siglus-ssu [--const-profile N] -lsp [--serial] [--read-sav <read.sav>]
 
 - `--serial`: Disable default parallel workspace scanning (single-threaded only).
 - `--read-sav <read.sav>`: Expose read status in hover tooltips and enable `siglus/readFlags`, `siglus/setReadFlag`, and `siglus/setReadFlags` requests (starts cleanly even if the save file does not exist yet).
-- **Index cache directory**: Overridable via `SIGLUS_SSU_LSP_CACHE_DIR`; incompatible caches rebuild automatically. Default fallback order:
+- **Index cache directory**: Set `SIGLUS_SSU_LSP_CACHE_DIR` to override the directory. Incompatible caches rebuild automatically. When saving a new index, the server deletes only SQLite indexes whose metadata identifies them as its own and that have been unused for more than 30 days. Default fallback order:
   - Windows: `%LOCALAPPDATA%\siglus_ssu\lsp-index` → `%APPDATA%\siglus_ssu\lsp-index`;
   - Other platforms (or when Windows env vars are empty): `$XDG_CACHE_HOME/siglus_ssu/lsp-index` → `~/.cache/siglus_ssu/lsp-index`.
 
@@ -560,7 +560,7 @@ siglus-ssu -d --c [--type N] [--set-shuffle SEED] --test-shuffle [skip0] <expect
 | `--c` | Compile CSV to `.dbs` (directories recurse and preserve hierarchy). Existing directories are treated as directories even if their name ends in `.dbs`; for single-CSV builds, pass a path ending in `.dbs` to name the exact output file. Batch builds reject `name.csv` vs. `name.dbs.csv` output collisions (including after case folding) upfront. |
 | `--type N` | Set output string encoding type (`0`–`2147483647`): `0` = CP932; non-zero (`1` default for normal create) = UTF-16LE. With `--test-shuffle` and omitted `--type`, defaults to the reference `.dbs` type. |
 | `--set-shuffle SEED` | Set MSVCRand seed (decimal or hex, default `1`) for trailing padding bytes. |
-| `--test-shuffle [skip0]` | Single-file builds only. Tries up to `16,777,216` MSVCRand skips starting at `skip0` (default `0`) to match `<expected.dbs>` trailing padding bytes; **writes output only on a byte-identical match** while protecting the reference file. |
+| `--test-shuffle [skip0]` | Single-file builds only. Tries up to `16,777,216` MSVCRand skips starting at `skip0` (default `0`) to match `<expected.dbs>` trailing padding bytes. Also supports older files ending in an empty LZSS control group. **Writes output only on a byte-identical match** and protects the reference file. |
 
 #### CSV Format Specification
 
@@ -614,7 +614,7 @@ siglus-ssu -k [--stats-only] --single KOE_NO <voice_dir> <output_dir>
   unreferenced/KOE(000000002).ogg
 ```
 
-- **Speaker directory assignment**: A `koe_no` is assigned to a speaker folder only when script evidence identifies a single consistent speaker name (unsafe path characters are percent-escaped while CSV retains verbatim text; case-only differences follow the target filesystem). Unknown or conflicting names go to `%EMPTY/`; unreferenced entries go to `unreferenced/`. Summary total duration sums only referenced entries (`Duration failed` is counted when probing fails without blocking CSV output); scene-scan or OVK-index errors abort CSV writing; CSV output cannot overwrite key files.
+- **Speaker directory assignment**: A `koe_no` is assigned to a speaker folder only when script evidence identifies a single consistent speaker name (unsafe path characters are percent-escaped while CSV retains verbatim text and writes unpaired surrogates as `\udXXX`; case-only differences follow the target filesystem). Unknown or conflicting names go to `%EMPTY/`; unreferenced entries go to `unreferenced/`. Summary total duration sums only referenced entries (`Duration failed` is counted when probing fails without blocking CSV output); scene-scan or OVK-index errors abort CSV writing; CSV output cannot overwrite key files. Unpaired surrogates in the text produce a warning and usually mean that `--const-profile` or `--string-xor-multiplier` is wrong.
 - **CSV columns** (sorted by global `koe_no`):
   - `koe_no`: `scene_no * 100000 + entry_no`
   - `character`: Resolved speaker name (blank if none)
@@ -744,7 +744,7 @@ Handles `.nwa` (PCM/ADPCM → `.wav`), `.owp` (XOR Ogg → `.ogg`), `.ovk` (inde
 siglus-ssu -s --x <input_dir|input_file> <output_dir> [--trim <Gameexe.dat|Gameexe.ini>] [--angou VALUE]
 siglus-ssu -s --a <input_file.(nwa|ovk|owp)> [input_file_2.ovk]
 siglus-ssu -s --c <input_ogg|input_dir> <output_dir>
-siglus-ssu -s --play <input_file.(nwa|owp|ogg)|input_dir> [Gameexe.dat|Gameexe.ini] [--angou VALUE]
+siglus-ssu -s --play <input_file.(nwa|owp)|input_dir> [Gameexe.dat|Gameexe.ini] [--angou VALUE]
 ```
 
 #### Parameters and Format Notes
@@ -761,7 +761,8 @@ siglus-ssu -s --play <input_file.(nwa|owp|ogg)|input_dir> [Gameexe.dat|Gameexe.i
 
 `--trim` and `--play` read `#BGM.N` loop definitions. Outside quotes, CRLF, LF and CR separate lines. Quoted strings preserve Unicode, whitespace and lone CRs, and support `\"` and `\\` escapes. Spaces and tabs are allowed around the dot in `#BGM.0` and after integer signs. The last definition for each ID wins. The filename field matches the audio filename without its extension using the [fixed case mapping](#path-case-policy-write-safety-and-lock-directories).
 
-- **Directory playback** recursively scans the input directory. Each registration with a matching file gets its own playlist entry in ascending numeric ID order, with its own start, end and repeat points. The list shows the playlist position, `#BGM.N`, registration name and relative file path. For the same filename stem, the player prefers PCM WAV, then NWA, OGG and OWP. Ties within a format use the first path in lexicographic order. Unregistered files are skipped with a diagnostic.
+- `--play` is for official audio files and accepts only `.nwa` and `.owp`.
+- **Directory playback** scans only the immediate children of the input directory. Each registration with a matching file gets its own playlist entry in ascending numeric ID order, with its own start, end and repeat points. The list shows the playlist position, `#BGM.N`, registration name and filename. When a filename stem exists in both formats, the player prefers NWA. Unregistered files are skipped with a diagnostic.
 - **Single-file playback and `--trim`** select one registration for the specified file. Among registrations for that file, the lowest ID whose registration name matches the filename stem ignoring ASCII case wins. If none match by name, the lowest ID for the file wins.
 
 Playback starts at `start` and jumps back to `repeat` at `end` (`-1` or a value beyond EOF means EOF). If you omit Gameexe, `--play` searches the parent of the audio directory for `Gameexe.dat` using the fixed case mapping. It then considers filenames in that directory starting with `Gameexe` and containing a dot, preferring `Gameexe.ini`, other `.ini` files and then other `.dat` files. Playback requires an interactive TTY, `ffplay` and `psutil`.
@@ -1191,10 +1192,10 @@ siglus-ssu -x Scene.pck work --angou SiglusEngine.exe
 siglus-ssu -x --gei Gameexe.dat work/output_20260101_120000_000000000 --angou SiglusEngine.exe
 
 # 3) Run full check and global command link verification after editing .ss / .inc / Gameexe.ini
-siglus-ssu -c --check --charset utf-8 work/output_20260101_120000_000000000
+siglus-ssu -c --check work/output_20260101_120000_000000000
 
 # 4) Build SceneZH.pck and Gameexe.dat (rename Gameexe.dat -> GameexeZH.dat when using cjk-path)
-siglus-ssu -c --charset utf-8 work/output_20260101_120000_000000000 out/SceneZH.pck
+siglus-ssu -c work/output_20260101_120000_000000000 out/SceneZH.pck
 
 # 5) Apply reversible CJK charset and path-redirect patch to SiglusEngine.exe
 siglus-ssu -p --lang cjk-path SiglusEngine.exe

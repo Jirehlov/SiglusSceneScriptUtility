@@ -353,6 +353,7 @@ struct CommandDefinition {
 struct CommandCall {
     layout: Option<Vec<Argument>>,
     returns: std::collections::HashSet<i64>,
+    returns_value: bool,
 }
 #[derive(Default)]
 struct SceneAnalysis {
@@ -373,6 +374,7 @@ struct HintProperty {
 struct HintCommand {
     name: SourceText,
     ret_form: Option<i64>,
+    returns_value: bool,
     layout: Option<Vec<Argument>>,
 }
 #[derive(Default)]
@@ -955,7 +957,7 @@ pub(crate) mod decompiler {
                 lines.push(source("#property"));
                 continue;
             }
-            let form = declaration_form_source(rt, info.form, (info.size > 0).then_some(info.size));
+            let form = declaration_form_source(rt, info.form, Some(info.size));
             let name = if info.name.chars.is_empty() {
                 source(&format!("$prop_{id}"))
             } else {
@@ -987,8 +989,11 @@ pub(crate) mod decompiler {
                 .as_ref()
                 .map(|layout| format_argument_layout(rt, layout))
                 .unwrap_or_else(empty_source);
-            let form =
-                declaration_form_source(rt, info.ret_form.unwrap_or(rt.native_tables.int), None);
+            let form = declaration_form_source(
+                rt,
+                info.ret_form.unwrap_or(rt.native_tables.int),
+                info.returns_value.then_some(0),
+            );
             let name = if info.name.chars.is_empty() {
                 source(&format!("__cmd_{id}"))
             } else {
@@ -1066,11 +1071,7 @@ pub(crate) mod decompiler {
                 name
             };
             let size = record_get(info, "extra")?.int()?;
-            let form = declaration_form_source(
-                rt,
-                record_get(info, "form")?.int()?,
-                (size > 0).then_some(size),
-            );
+            let form = declaration_form_source(rt, record_get(info, "form")?.int()?, Some(size));
             let tail = if size > 0
                 && (form == rt.native_tables.int_list_name
                     || form == rt.native_tables.string_list_name)
@@ -1100,8 +1101,7 @@ pub(crate) mod decompiler {
                     continue;
                 };
                 let params = format_argument_layout(rt, &info.layout);
-                let ret = pick_return_form(rt, instance, command.id, info.range);
-                let form = declaration_form_source(rt, ret, None);
+                let form = pick_return_form(rt, instance, command.id, info.range);
                 out.push(command_source(
                     &rt.native_tables,
                     &source("#command"),
@@ -1119,25 +1119,25 @@ pub(crate) mod decompiler {
         instance: &DecompilerState,
         id: i64,
         range: (i64, i64),
-    ) -> i64 {
-        if let Some(form) = instance
-            .hints
-            .commands
-            .get(&id)
+    ) -> SourceText {
+        let hint = instance.hints.commands.get(&id);
+        let calls = instance.analysis.calls.get(&id);
+        let form = hint
             .and_then(|hint| hint.ret_form)
-        {
-            return form;
-        }
-        if let Some(calls) = instance.analysis.calls.get(&id)
-            && let Some(form) = native_preferred_form(&calls.returns, &rt.native_tables)
-        {
-            return form;
-        }
-        let returns = &instance.analysis.returns;
-        let left = returns.partition_point(|&(offset, _)| offset < range.0);
-        let right = returns.partition_point(|&(offset, _)| offset < range.1);
-        let forms = returns[left..right].iter().map(|&(_, form)| form).collect();
-        native_preferred_form(&forms, &rt.native_tables).unwrap_or(rt.native_tables.int)
+            .or_else(|| {
+                calls.and_then(|calls| native_preferred_form(&calls.returns, &rt.native_tables))
+            })
+            .or_else(|| {
+                let returns = &instance.analysis.returns;
+                let left = returns.partition_point(|&(offset, _)| offset < range.0);
+                let right = returns.partition_point(|&(offset, _)| offset < range.1);
+                let forms = returns[left..right].iter().map(|&(_, form)| form).collect();
+                native_preferred_form(&forms, &rt.native_tables)
+            })
+            .unwrap_or(rt.native_tables.int);
+        let returns_value = hint.is_some_and(|hint| hint.returns_value)
+            || calls.is_some_and(|calls| calls.returns_value);
+        declaration_form_source(rt, form, returns_value.then_some(0))
     }
 
     pub(super) fn render_param(
@@ -1208,6 +1208,14 @@ pub(crate) mod decompiler {
         body = lines;
         keep.extend(restored);
         keep.extend(preserved_scene_labels(instance)?);
+        keep.extend(
+            instance
+                .placed
+                .borrow()
+                .iter()
+                .filter(|label| !label.z)
+                .map(|label| label.token()),
+        );
         if !keep.is_empty() || !standalone.is_empty() || needs_label_rewrites(&body) {
             for pass in [
                 LateLinePass::NormalizeClusters,
@@ -1227,7 +1235,13 @@ pub(crate) mod decompiler {
             }
         }
         body = native_line_postprocess(rt, instance, LinePass::FilterLabels(&keep), body)?;
-        body = native_line_postprocess(rt, instance, LinePass::TerminalLabel(eof), body)?;
+        if !matches!(
+            instance.scene.events[..],
+            [.., ref first, ref second, _]
+                if first.op == Opcode::Nl && second.op == Opcode::Nl && first.line == second.line
+        ) {
+            body = native_line_postprocess(rt, instance, LinePass::TerminalLabel(eof), body)?;
+        }
         for pass in [LinePass::MergeTargets, LinePass::EmptyPlaceholders] {
             body = native_line_postprocess(rt, instance, pass, body)?;
         }
@@ -1415,6 +1429,10 @@ pub(crate) mod dat {
                 ("scn_cmd_list", words("scn_cmd_list_ofs", "scn_cmd_cnt")?),
                 ("scn_cmd_names", commands.clone()),
                 ("cmd_label_list", command_labels.clone()),
+                (
+                    "read_flag_list",
+                    words("read_flag_list_ofs", "read_flag_cnt")?,
+                ),
             ])?;
             let parameters = native_record(vec![
                 (
@@ -3098,7 +3116,7 @@ struct ExpressionState {
     render: bool,
     result_receivers: bool,
     qualified_root: bool,
-    gosub_expressions: bool,
+    gosub_labels: Option<(Vec<i64>, Vec<i64>)>,
     command_fallback: bool,
     cache: HashMap<CommandKey, Option<Rc<ResolvedPath>>>,
     direct: Vec<Option<DirectCommand>>,
@@ -3878,21 +3896,40 @@ impl ExpressionState {
                 }
                 if event.op == Opcode::Return {
                     out.expr = out.arguments.first().cloned();
-                } else if self.render && self.gosub_expressions {
+                } else if self.render
+                    && let Some((labels, z_labels)) = &self.gosub_labels
+                {
                     let keyword = if event.op == Opcode::Gosub {
                         "gosub"
                     } else {
                         "gosubstr"
                     };
-                    let label = event.jump_label().unwrap_or(0);
+                    let target = event.target(labels);
+                    let label = z_labels
+                        .iter()
+                        .position(|offset| target == Some(*offset))
+                        .filter(|index| {
+                            *index == 0 || z_labels[*index..].iter().any(|offset| *offset != 0)
+                        })
+                        .map_or(
+                            SceneLabel {
+                                z: false,
+                                id: event.jump_label().unwrap_or(0),
+                            },
+                            |index| SceneLabel {
+                                z: true,
+                                id: index as i64,
+                            },
+                        )
+                        .token();
                     out.expr = Some(if out.arguments.is_empty() {
-                        source(&format!("{keyword} L{label}")).into()
+                        source_concat(&[&source(keyword).chars, &[32], &label.chars]).into()
                     } else {
                         ExpressionText::delimited(
                             None,
                             source(&format!("{keyword}(")),
                             &out.arguments,
-                            source(&format!(") L{label}")),
+                            source_concat(&[&[41, 32], &label.chars]),
                         )
                     });
                 }
@@ -4645,7 +4682,7 @@ fn dump_instruction(
         Opcode::Goto | Opcode::GotoTrue | Opcode::GotoFalse => {
             write!(out, " L{}", event.jump_label().unwrap_or(0)).unwrap();
             if let Some(target) = event.target(labels) {
-                write!(out, " -> {target:08X}").unwrap();
+                write!(out, " -> {:08X}", target as u32).unwrap();
             }
             append_dump_annotation(out, "cond", annotation.condition.as_deref())?;
         }
@@ -4655,7 +4692,7 @@ fn dump_instruction(
             append_dump_arguments(out, tables, &event.args)?;
             out.push(']');
             if let Some(target) = event.target(labels) {
-                write!(out, " -> {target:08X}").unwrap();
+                write!(out, " -> {:08X}", target as u32).unwrap();
             }
             let keyword = if event.op == Opcode::Gosub {
                 "gosub"
@@ -4955,7 +4992,7 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
         render: emit_text || annotate,
         result_receivers: decompile_style,
         qualified_root: !decompile_style,
-        gosub_expressions: decompile_style,
+        gosub_labels: decompile_style.then(|| (labels.clone(), z_labels.clone())),
         command_fallback: decompile_style,
         cache: HashMap::new(),
         direct: Vec::new(),
@@ -6039,7 +6076,7 @@ fn native_annotate_scene(
         render: true,
         result_receivers: true,
         qualified_root: false,
-        gosub_expressions: true,
+        gosub_labels: Some((scene.label_offsets.clone(), scene.z_labels.clone())),
         command_fallback: true,
         cache: HashMap::new(),
         direct: Vec::new(),
@@ -6112,7 +6149,7 @@ fn materialize_source_lines(lines: Vec<SourceLine>, eof: i64) -> Vec<SourceText>
         }
         if eof > 0
             && current > eof
-            && line.target.is_none()
+            && line.target < Some(current)
             && trim_source_chars(&line.text.chars) == [125]
             && let Some(previous) = out.last_mut().filter(|line| !line.chars.is_empty())
         {
@@ -6200,6 +6237,7 @@ fn preserved_scene_labels(
             .get(index + 1)
             .is_none_or(|next| next.op != Opcode::Nl || next.line <= event.line)
             || !scene.labels[index + 1].is_empty()
+            || instance.for_loops.contains_key(&index)
         {
             continue;
         }
@@ -6720,8 +6758,9 @@ fn native_line_postprocess(
                     definitions.insert(definition_token(&line.text, label));
                 }
                 if line.text.has_hash
-                    && text_contains(&line.text, &[35, 108])
-                    && text_contains(&line.text, &[102, 111, 114, 40])
+                    && (text_contains(&line.text, &[9, 35, 108])
+                        || text_contains(&line.text, &[35, 108])
+                            && text_contains(&line.text, &[102, 111, 114, 40]))
                 {
                     definitions.extend(
                         rt.frontend
@@ -6786,12 +6825,12 @@ fn native_line_postprocess(
                     next_target = None;
                 }
                 let stripped = trim_source_chars(&line.text.chars);
-                if !line.text.chars.is_empty()
-                    && line.target.is_none()
-                    && (stripped.starts_with(&[125, 101, 108, 115, 101, 105, 102, 40])
-                        || stripped.starts_with(&[125, 101, 108, 115, 101, 123]))
+                if (stripped.starts_with(&[125, 101, 108, 115, 101, 105, 102, 40])
+                    || stripped.starts_with(&[125, 101, 108, 115, 101, 123]))
                     && let Some(previous) = out.last_mut().filter(|previous| {
-                        !previous.text.chars.is_empty() && previous.target.is_some()
+                        !previous.text.chars.is_empty()
+                            && previous.target.is_some()
+                            && line.target < previous.target
                     })
                 {
                     append_source_text(&mut previous.text, stripped);
@@ -6808,7 +6847,7 @@ fn native_line_postprocess(
                                 remaining.as_slice().iter().find_map(|line| line.target)
                             })
                             .is_some_and(|next| next >= previous.target.unwrap())
-                        && (line.target.is_none() || line.target == previous.target)
+                        && line.target <= previous.target
                     {
                         if let Some(label) = label {
                             if label
@@ -7342,8 +7381,14 @@ fn native_late_line_pass(
                 }) && let Some(previous) = previous_source_statement(&kept, index)
                     && line.target.is_some()
                     && kept[previous].target == line.target
-                    && label_definition(&kept[previous].text).is_some_and(|label| {
-                        label.label.z && !definition_has_tail(&kept[previous].text, label)
+                    && label_definition(&kept[previous].text).is_some_and(|z| {
+                        z.label.z
+                            && !definition_has_tail(&kept[previous].text, z)
+                            && source_label_offset(scene, &definition_token(&line.text, label))
+                                == source_label_offset(
+                                    scene,
+                                    &definition_token(&kept[previous].text, z),
+                                )
                     })
                 {
                     out.push(SourceLine::new(
@@ -8060,13 +8105,15 @@ fn native_render_line(
                     part = empty_source();
                 }
                 if part.chars.is_empty()
-                    && index > start
+                    && let Some(previous) = (start..index)
+                        .rev()
+                        .find(|index| scene.events[*index].op != Opcode::Property)
                     && matches!(
-                        scene.events[index - 1].op,
+                        scene.events[previous].op,
                         Opcode::Command | Opcode::Gosub | Opcode::GosubStr
                     )
                 {
-                    part = expression(index - 1, false, false);
+                    part = expression(previous, false, false);
                 }
                 part
             }
@@ -8190,18 +8237,16 @@ fn native_restore_empty_lines(
     lines: Vec<SourceLine>,
 ) -> Result<RestoredLines, Failure> {
     let scene = &instance.scene;
-    let candidates = instance
-        .label_lines
-        .iter()
-        .copied()
-        .filter(|&index| {
-            scene.events[index].line.is_some_and(|line| line > 0)
-                && scene.events.get(index + 1).is_some_and(|next| {
-                    next.op == Opcode::Nl
-                        || (next.op == Opcode::Eof && !scene.labels[index].is_empty())
-                })
-        })
-        .collect::<Vec<_>>();
+    let mut candidates = Vec::new();
+    for index in instance.label_lines.iter().copied() {
+        if scene.events[index].line.is_some_and(|line| line > 0)
+            && let Some(next) = scene.events.get(index + 1)
+            && (next.op == Opcode::Nl
+                || next.op == Opcode::Eof && !scene.active_labels(instance, index)?.is_empty())
+        {
+            candidates.push(index);
+        }
+    }
     if candidates.is_empty() {
         return Ok((lines, HashSet::new()));
     }
@@ -8372,7 +8417,7 @@ fn analyze_decompile_scene(
     let local = decompiler::build_local_command_index(&scene.meta, &scene.pack.commands)?;
     let mut returns = Vec::new();
     let mut calls: HashMap<i64, CommandCall> = HashMap::new();
-    for event in scene.events.iter() {
+    for (index, event) in scene.events.iter().enumerate() {
         if event.op == Opcode::Return
             && let Some(arg) = event.args.first()
         {
@@ -8387,6 +8432,10 @@ fn analyze_decompile_scene(
                 choose_argument_layout(&mut info.layout, &event.args, tables.int);
             }
             info.returns.insert(event.ret);
+            info.returns_value |= scene
+                .events
+                .get(index + 1)
+                .is_some_and(|next| next.op == Opcode::Pop);
         }
     }
     let mut definitions = HashMap::new();
@@ -8436,6 +8485,7 @@ fn analyze_decompile_scene(
 #[derive(Default)]
 struct CommandHints {
     layout: Option<Vec<Argument>>,
+    returns_value: bool,
     calls: std::collections::HashSet<i64>,
     definitions: std::collections::HashSet<i64>,
 }
@@ -8506,6 +8556,7 @@ fn native_build_hints(
                     HintCommand {
                         name: record_text(&info, "name")?,
                         ret_form: None,
+                        returns_value: false,
                         layout: None,
                     },
                 );
@@ -8560,6 +8611,7 @@ fn native_build_hints(
                 choose_argument_layout(&mut slot.layout, layout, config.native_tables.int);
             }
             slot.calls.extend(info.returns.iter().copied());
+            slot.returns_value |= info.returns_value;
         }
         for (id, info) in &analysis.definitions {
             if *id >= global_count {
@@ -8586,6 +8638,7 @@ fn native_build_hints(
                 .or_else(|| native_preferred_form(&slot.definitions, &config.native_tables))
                 .unwrap_or(config.native_tables.int),
         );
+        info.returns_value = slot.returns_value;
         info.layout = slot.layout;
     }
     state.inc_lines = bundles
@@ -8626,20 +8679,39 @@ impl<'a> SourceParser<'a> {
         }
     }
 
-    fn trailing_label(&self, start: usize, end: usize, jump: usize) -> Option<SourceLine> {
-        if end <= start || self.scene.events[end - 1].op != Opcode::Nl {
-            return None;
-        }
-        let limit = self.scene.events[jump].jump_label()?;
-        let mut placed = self.instance.placed.borrow_mut();
-        let label = self.scene.labels[end]
-            .iter()
-            .find(|label| !label.z && label.id < limit && !placed.contains(*label))?;
-        placed.insert(*label);
-        Some(SourceLine::new(
-            label.token(),
-            self.scene.events[end - 1].line,
+    fn end_labels(&self, index: usize) -> Result<Vec<SourceLine>, Failure> {
+        let labels = self.scene.active_labels(self.instance, index)?;
+        Ok(attach_source_labels(
+            &labels,
+            vec![],
+            self.scene.events[index].line,
         ))
+    }
+
+    fn trailing_labels(&self, start: usize, end: usize, jump: usize) -> Vec<SceneLabel> {
+        let labels = &self.scene.labels[end];
+        let mut placed = self.instance.placed.borrow_mut();
+        if end <= start
+            || self.scene.events[end - 1].op != Opcode::Nl
+            || labels.iter().any(|label| placed.contains(label))
+        {
+            return Vec::new();
+        }
+        let limit = self.scene.events[jump].jump_label().unwrap_or(0);
+        let ordinary = labels
+            .iter()
+            .copied()
+            .find(|label| !label.z && label.id < limit);
+        let mut out = labels
+            .iter()
+            .copied()
+            .filter(|label| label.z)
+            .collect::<Vec<_>>();
+        placed.extend(out.iter().copied().chain(ordinary));
+        if out.is_empty() {
+            out.extend(ordinary);
+        }
+        out
     }
 
     fn with_event(&self, index: usize, lines: Vec<SourceLine>) -> Result<Vec<SourceLine>, Failure> {
@@ -8717,7 +8789,7 @@ impl<'a> SourceParser<'a> {
                     .map_or(stop, |span| span.newline)
                     .min(stop);
                 let (first, last) = self.scene.trim(first, next);
-                let mut line = None;
+                let mut rendered = vec![];
                 if first < last {
                     let text = native_render_line(
                         self.rt,
@@ -8728,13 +8800,13 @@ impl<'a> SourceParser<'a> {
                         context,
                     )?;
                     if !text.chars.is_empty() {
-                        line = Some(SourceLine::new(text, event.line));
+                        rendered = self.split_wrapped_calls(text, first, last)?;
                     }
                 }
                 if self.scene.labels[index].is_empty() {
-                    lines.extend(line);
+                    lines.extend(rendered);
                 } else {
-                    lines.extend(self.with_event(index, line.into_iter().collect())?);
+                    lines.extend(self.with_event(index, rendered)?);
                 }
                 index = next;
                 continue;
@@ -8747,6 +8819,70 @@ impl<'a> SourceParser<'a> {
         }
         Ok(lines)
     }
+    fn wrapped_line(&self, index: usize) -> Result<Option<i64>, Failure> {
+        let event = &self.scene.events[index];
+        let Some(flag) = event.read_flag.filter(|_| event.op == Opcode::Command) else {
+            return Ok(None);
+        };
+        let (V::List(lines) | V::Tuple(lines)) = record_get(&self.scene.meta, "read_flag_list")?
+        else {
+            return Ok(None);
+        };
+        usize::try_from(flag)
+            .ok()
+            .and_then(|flag| lines.items.get(flag))
+            .map(V::int)
+            .transpose()
+    }
+
+    fn split_wrapped_calls(
+        &self,
+        text: SourceText,
+        start: usize,
+        end: usize,
+    ) -> Result<Vec<SourceLine>, Failure> {
+        let mut current = self.scene.events[start].line;
+        let mut calls = Vec::new();
+        for index in start..end {
+            if let Some(line) = self.wrapped_line(index)? {
+                calls.push((index, Some(line)));
+            }
+        }
+        if calls.iter().all(|(_, line)| *line <= current) {
+            return Ok(vec![SourceLine::new(text, current)]);
+        }
+        let mut lines = Vec::new();
+        let mut position = 0;
+        let mut search = 0;
+        for (index, line) in calls {
+            let call = self.expression(index, false);
+            if call.chars.is_empty() {
+                continue;
+            }
+            let Some(found) = find_source_call(&text.chars, &call.chars, search) else {
+                continue;
+            };
+            search = found + 1;
+            let name = source_depths(&call.chars)
+                .filter(|(index, depth)| *depth == 0 && call.chars[*index] == 46)
+                .last()
+                .map_or(found, |(index, _)| found + index + 1);
+            if name > position && line > current {
+                lines.push(SourceLine::new(
+                    trim_source_right(&source_slice(&text, position, name)),
+                    current,
+                ));
+                position = name;
+                current = line;
+            }
+        }
+        lines.push(SourceLine::new(
+            source_slice(&text, position, text.chars.len()),
+            current,
+        ));
+        Ok(lines)
+    }
+
     fn expression(&self, index: usize, condition: bool) -> SourceText {
         let expression = self.instance.annotations.source(index);
         native_expression_source(self.rt, &expression, false, condition)
@@ -8810,13 +8946,16 @@ impl<'a> SourceParser<'a> {
         line: Option<i64>,
     ) -> Result<ParsedBody, Failure> {
         let body = self.block(executor.clone(), start, end, context).await?;
-        let same = self.scene.span(start).is_some_and(|span| {
-            self.scene
-                .events
-                .get(span.newline)
-                .is_some_and(|event| event.offset < end && event.line == line)
-                && span.next_line_offset >= end
-        });
+        let same = body
+            .iter()
+            .all(|item| item.target.is_none() || item.target == line)
+            && self.scene.span(start).is_some_and(|span| {
+                self.scene
+                    .events
+                    .get(span.newline)
+                    .is_some_and(|event| event.offset < end && event.line == line)
+                    && span.next_line_offset >= end
+            });
         let inline = if same {
             let mut texts = Vec::with_capacity(body.len());
             for line in &body {
@@ -8901,7 +9040,7 @@ impl<'a> SourceParser<'a> {
                 context,
             )
             .await?;
-        let ret = decompiler::pick_return_form(
+        let mut form = decompiler::pick_return_form(
             self.rt,
             self.instance,
             parsed.info.id,
@@ -8934,7 +9073,6 @@ impl<'a> SourceParser<'a> {
             .enumerate()
             .map(|(id, index)| decompiler::render_param(self.rt, self.instance, index, id as i64))
             .collect::<Vec<_>>();
-        let mut form = declaration_form_source(self.rt, ret, None);
         if self.instance.preserve_string_pool && !self.instance.string_pool_carrier.get() {
             form = source_concat(&[&form.chars, &source_token!("[0]").chars]);
             self.instance.string_pool_carrier.set(true);
@@ -9042,8 +9180,13 @@ impl<'a> SourceParser<'a> {
         let mut update = self
             .block(executor.clone(), jump + 1, condition, loop_context)
             .await?;
-        init.extend(self.trailing_label(first, jump, jump));
-        update.extend(self.trailing_label(jump + 1, condition_index, jump));
+        for (lines, start, end) in [
+            (&mut init, first, jump),
+            (&mut update, jump + 1, condition_index),
+        ] {
+            let labels = self.trailing_labels(start, end, jump);
+            lines.extend(attach_source_labels(&labels, vec![], events[end - 1].line));
+        }
         let mut target = events[start].line;
         let mut header = vec![];
         let mut head = Vec::new();
@@ -9226,7 +9369,7 @@ impl<'a> SourceParser<'a> {
                 return Ok(None);
             }
             out_offset = Some(target);
-            let body = self
+            let mut body = self
                 .block(
                     executor.clone(),
                     index + 1,
@@ -9234,6 +9377,7 @@ impl<'a> SourceParser<'a> {
                     context,
                 )
                 .await?;
+            body.extend(self.end_labels(tail)?);
             let sort_line = body
                 .iter()
                 .find_map(|line| line.target)
@@ -9327,7 +9471,7 @@ impl<'a> SourceParser<'a> {
             let Some(tail) = self.tail_goto(out_index, Some(out_offset)) else {
                 return Ok(None);
             };
-            let body = self
+            let mut body = self
                 .block(
                     executor.clone(),
                     default_index,
@@ -9335,6 +9479,7 @@ impl<'a> SourceParser<'a> {
                     context,
                 )
                 .await?;
+            body.extend(self.end_labels(tail)?);
             let first_line = body.iter().find_map(|line| line.target);
             let sort_line = first_line.or(self.scene.events[default_index].line);
             blocks.push(Case {
@@ -9437,6 +9582,7 @@ impl<'a> SourceParser<'a> {
         for (i, e) in events.iter().enumerate().take(tail).skip(guard + 1) {
             if (e.op == Opcode::Nl
                 && (!scene.labels[i].is_empty() || self.instance.for_loops.contains_key(&i)))
+                || self.wrapped_line(i)? > e.line
                 || matches!(
                     e.op,
                     Opcode::Goto | Opcode::GotoTrue | Opcode::GotoFalse | Opcode::Copy
@@ -9698,33 +9844,32 @@ impl<'a> SourceParser<'a> {
             .scene
             .event_index(end_target)
             .ok_or_else(|| Failure("if end missing".into()))?;
-        if clauses.last().unwrap().condition.is_none()
-            && end_index > 0
-            && self.scene.events[end_index - 1].op == Opcode::Nl
-            && matches!(self.scene.events[end_index].op, Opcode::Nl | Opcode::Eof)
-            && self.scene.events[end_index - 1].line < self.scene.events[end_index].line
-        {
-            let z = self
-                .scene
-                .active_labels(self.instance, end_index)?
-                .into_iter()
-                .filter(|label| label.z)
-                .collect::<Vec<_>>();
-            if !z.is_empty() {
-                let clause = clauses.last_mut().unwrap();
-                clause.body.extend(attach_source_labels(
-                    &z,
-                    vec![],
-                    self.scene.events[end_index - 1].line,
-                ));
-                clause.inline = None;
-                self.instance.placed.borrow_mut().extend(z);
-            } else if let Some(tail) = clauses[0].tail
-                && let Some(label) = self.trailing_label(current, end_index, tail)
+        let mut closing = vec![SourceLine::new(source("}"), None)];
+        if clauses.last().unwrap().condition.is_none() {
+            let jump = clauses[0].tail.unwrap();
+            let labels = self.trailing_labels(current, end_index, jump);
+            let mut placed = self.instance.placed.borrow_mut();
+            if self.scene.labels[end_index]
+                .iter()
+                .any(|label| placed.contains(label))
             {
+                placed.insert(SceneLabel {
+                    z: false,
+                    id: self.scene.events[jump].jump_label().unwrap_or(0),
+                });
+            }
+            if !labels.is_empty() {
                 let clause = clauses.last_mut().unwrap();
-                clause.body.push(label);
                 clause.inline = None;
+                let line = self.scene.events[end_index - 1].line;
+                let end = &self.scene.events[end_index];
+                if matches!(end.op, Opcode::Nl | Opcode::Eof) && line < end.line {
+                    clause
+                        .body
+                        .extend(attach_source_labels(&labels, vec![], line));
+                } else {
+                    closing = attach_source_labels(&labels, closing, line);
+                }
             }
         }
         let mut line_values = clauses.iter().filter_map(|clause| clause.line);
@@ -9766,7 +9911,7 @@ impl<'a> SourceParser<'a> {
             for (index, clause) in clauses.iter().enumerate() {
                 let condition = clause.condition.clone().unwrap_or_else(empty_source);
                 let last = index + 1 == clauses.len();
-                let inline = clause.inline.is_some() && clause.same_line;
+                let inline = clause.inline.as_ref().filter(|_| clause.same_line);
                 let head = if index == 0 {
                     source_concat(&[
                         &source_token!("if(").chars,
@@ -9782,7 +9927,7 @@ impl<'a> SourceParser<'a> {
                 } else {
                     source_token!("}else{")
                 };
-                if inline {
+                let head = if let Some(inline) = inline {
                     let target = clause
                         .body
                         .iter()
@@ -9790,31 +9935,28 @@ impl<'a> SourceParser<'a> {
                         .or(clause.line);
                     let text = source_concat(&[
                         &head.chars,
-                        &source_join(clause.inline.as_ref().unwrap(), "\t").chars,
+                        &source_join(inline, "\t").chars,
                         if last { &[125] } else { &[] },
                     ]);
-                    out.push(SourceLine::new(text, target));
-                    last_inline = last;
-                    continue;
-                }
-                if index == 0 {
-                    out.push(SourceLine::new(head, None));
+                    SourceLine::new(text, target)
                 } else {
-                    out.extend(self.with_event(
-                        clauses[index - 1].tail.unwrap(),
-                        vec![SourceLine::new(head, None)],
-                    )?);
+                    SourceLine::new(head, None)
+                };
+                if index == 0 {
+                    out.push(head);
+                } else {
+                    out.extend(self.with_event(clauses[index - 1].tail.unwrap(), vec![head])?);
                 }
-                out.extend(clause.body.iter().cloned().map(|line| line.indented(4)));
-                last_inline = false;
+                if inline.is_none() {
+                    out.extend(clause.body.iter().cloned().map(|line| line.indented(4)));
+                }
+                last_inline = last && inline.is_some();
             }
             if !last_inline {
-                let line = SourceLine::new(source("}"), None);
                 if let Some(tail) = clauses.last().unwrap().tail {
-                    out.extend(self.with_event(tail, vec![line])?);
-                } else {
-                    out.push(line);
+                    closing = self.with_event(tail, closing)?;
                 }
+                out.extend(closing);
             }
         }
         let (out, next) = self.append_trampolines(out, end_index, end, context)?;
@@ -9828,6 +9970,13 @@ fn source_slice(text: &SourceText, start: usize, end: usize) -> SourceText {
     } else {
         Arc::new(Text::new(text.chars[start..end].to_vec()))
     }
+}
+fn find_source_call(text: &[u32], call: &[u32], from: usize) -> Option<usize> {
+    source_depths(text).map(|(index, _)| index).find(|&index| {
+        index >= from
+            && text[index..].starts_with(call)
+            && (index == 0 || matches!(text[index - 1], 9 | 32 | 40 | 43 | 45 | 61 | 91 | 126))
+    })
 }
 fn source_depths(chars: &[u32]) -> impl Iterator<Item = (usize, i64)> + '_ {
     let mut depth = 0i64;

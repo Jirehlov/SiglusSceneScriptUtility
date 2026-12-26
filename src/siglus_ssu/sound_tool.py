@@ -468,7 +468,12 @@ def _ffmpeg_trim_ogg_bytes(
             "6",
             out_path,
         ]
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
         if p.returncode != 0:
             err = (p.stderr or b"").decode("utf-8", "backslashreplace").strip()
             raise RuntimeError("ffmpeg trim failed: " + (err or "unknown error"))
@@ -599,74 +604,42 @@ class _PreparedPlaybackInput:
 
 def _prepare_playback_input(src_path: str) -> _PreparedPlaybackInput:
     base_name, ext = os.path.splitext(os.path.basename(src_path))
-    ext = windows_filename_key(ext)
-    if ext == ".wav":
-        import wave
-
-        with open_read(src_path) as f, wave.open(f, "rb") as wav:
-            return _PreparedPlaybackInput(
-                play_path=src_path,
-                tmp_dir="",
-                total_sample_cnt=wav.getnframes(),
-                sample_rate=wav.getframerate(),
-                channel_layout={1: "mono", 2: "stereo"}.get(wav.getnchannels(), ""),
-            )
-    if ext in (".owp", ".ogg"):
-        ogg = sound.decode_owp_to_ogg_bytes(src_path)
-        sample_rate, total_sample_cnt, _ = sound.ogg_sample_info(ogg, for_playback=True)
-        if total_sample_cnt <= 0:
-            raise RuntimeError("failed to determine audio sample count")
-        tmp_dir = ""
-        play_path = src_path
-        if ext == ".owp":
-            tmp_dir = tempfile.mkdtemp(prefix="siglus_ffplay_")
-            try:
-                play_path = os.path.join(tmp_dir, base_name + ".ogg")
-                write_bytes(play_path, ogg)
-            except Exception:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-                raise
-        return _PreparedPlaybackInput(
-            play_path=play_path,
-            tmp_dir=tmp_dir,
-            total_sample_cnt=total_sample_cnt,
-            sample_rate=sample_rate or 44100,
-            channel_layout="",
+    if windows_filename_key(ext) == ".owp":
+        suffix = ".ogg"
+        data = sound.decode_owp_to_ogg_bytes(src_path)
+        sample_rate, total_sample_cnt, _ = sound.ogg_sample_info(
+            data, for_playback=True
         )
-    if ext == ".nwa":
+        sample_rate = sample_rate or 44100
+        channel_layout = ""
+    else:
+        suffix = ".wav"
         with open_read(src_path) as f:
-            data = f.read()
-        pcm, header = sound.decode_nwa_to_pcm_bytes(data)
-        bytes_per_sample = header.bits_per_sample // 8
-        bytes_per_frame = header.channels * bytes_per_sample
-        total_sample_cnt = len(pcm) // bytes_per_frame
-        if total_sample_cnt <= 0:
-            raise RuntimeError("failed to determine audio sample count")
-        if header.samples_per_sec <= 0:
+            pcm, header = sound.decode_nwa_to_pcm_bytes(f.read())
+        sample_rate = header.samples_per_sec
+        if sample_rate <= 0:
             raise RuntimeError("failed to determine audio sample rate")
-        tmp_dir = tempfile.mkdtemp(prefix="siglus_ffplay_")
-        try:
-            play_path = os.path.join(tmp_dir, base_name + ".wav")
-            write_bytes(
-                play_path,
-                sound._build_wav(
-                    pcm,
-                    header.channels,
-                    header.bits_per_sample,
-                    header.samples_per_sec,
-                ),
-            )
-            return _PreparedPlaybackInput(
-                play_path=play_path,
-                tmp_dir=tmp_dir,
-                total_sample_cnt=total_sample_cnt,
-                sample_rate=int(header.samples_per_sec),
-                channel_layout="mono" if header.channels == 1 else "stereo",
-            )
-        except Exception:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            raise
-    raise RuntimeError(f"unsupported audio extension: {ext}")
+        total_sample_cnt = len(pcm) // (header.channels * header.bits_per_sample // 8)
+        channel_layout = "mono" if header.channels == 1 else "stereo"
+        data = sound._build_wav(
+            pcm, header.channels, header.bits_per_sample, sample_rate
+        )
+    if total_sample_cnt <= 0:
+        raise RuntimeError("failed to determine audio sample count")
+    tmp_dir = tempfile.mkdtemp(prefix="siglus_ffplay_")
+    try:
+        play_path = os.path.join(tmp_dir, base_name + suffix)
+        write_bytes(play_path, data)
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    return _PreparedPlaybackInput(
+        play_path=play_path,
+        tmp_dir=tmp_dir,
+        total_sample_cnt=total_sample_cnt,
+        sample_rate=sample_rate,
+        channel_layout=channel_layout,
+    )
 
 
 @dataclass(frozen=True)
@@ -735,15 +708,14 @@ def _build_progress_bar(progress: float, width: int) -> str:
 
 
 def _collect_playback_entries(inp: str, table):
+    formats = (".nwa", ".owp")
     if not os.path.isdir(inp):
         if missing_input_file(inp):
             return [], 1
         filename = os.path.basename(inp)
         base_name, ext = os.path.splitext(filename)
-        if windows_filename_key(ext) not in (".nwa", ".owp", ".ogg"):
-            eprint(
-                "error: unsupported file type for --play (expected .nwa, .owp, or .ogg)"
-            )
+        if windows_filename_key(ext) not in formats:
+            eprint("error: unsupported file type for --play (expected .nwa or .owp)")
             return [], 1
         try:
             bgm = _resolve_bgm_entry(table, base_name)
@@ -752,30 +724,26 @@ def _collect_playback_entries(inp: str, table):
             return [], 1
         return [_PlaybackEntry(inp, filename, bgm)], None
 
-    priority = (".wav", ".nwa", ".ogg", ".owp")
-    files, rc = collect_batch_files(
-        inp, True, priority, "no supported audio files found"
-    )
-    if rc is not None:
-        return [], rc
+    files = iter_files_by_ext(inp, formats, recursive=False)
+    if not files:
+        eprint("no supported audio files found")
+        return [], 1
     selected = {}
     for path in files:
-        base_name, ext = os.path.splitext(os.path.basename(path))
+        filename = os.path.basename(path)
+        base_name, ext = os.path.splitext(filename)
         key = windows_filename_key(base_name)
         if key not in table:
-            eprint(
-                f"skip {os.path.relpath(path, inp)}: no #BGM.* entry for file name: {base_name}"
-            )
+            eprint(f"skip {filename}: no #BGM.* entry for file name: {base_name}")
             continue
-        rank = priority.index(windows_filename_key(ext))
+        rank = formats.index(windows_filename_key(ext))
         if key not in selected or rank < selected[key][0]:
             selected[key] = rank, path
 
     entries = []
     for key, (_, path) in selected.items():
-        filename = os.path.relpath(path, inp)
         for bgm in table[key]:
-            label = f"#BGM.{bgm.index} {bgm.name}  {filename}"
+            label = f"#BGM.{bgm.index} {bgm.name}  {os.path.basename(path)}"
             entries.append(_PlaybackEntry(path, label, bgm))
     entries.sort(key=lambda entry: entry.bgm.index)
     return entries, None
@@ -978,8 +946,7 @@ def _build_playback_plan(entry: _PlaybackEntry) -> _PlaybackPlan:
             ),
         )
     except Exception:
-        if prepared.tmp_dir:
-            shutil.rmtree(prepared.tmp_dir, ignore_errors=True)
+        shutil.rmtree(prepared.tmp_dir, ignore_errors=True)
         raise
 
 
@@ -1031,8 +998,7 @@ def _stop_running_playback(current: _RunningPlayback | None) -> None:
                 with suppress(subprocess.TimeoutExpired):
                     current.process.wait(timeout=1.0)
     finally:
-        if current.plan.tmp_dir:
-            shutil.rmtree(current.plan.tmp_dir, ignore_errors=True)
+        shutil.rmtree(current.plan.tmp_dir, ignore_errors=True)
 
 
 def _switch_playback(
@@ -1698,40 +1664,42 @@ def main(argv) -> int:
                 return 1
     inputs.update(files)
     tasks = []
-    try:
-        for src_path in files:
-            rel_dir = (
-                os.path.dirname(os.path.relpath(src_path, inp)) if src_is_dir else ""
-            )
-            out_dir = os.path.join(out_root, rel_dir)
-            stem, ext = os.path.splitext(os.path.basename(src_path))
-            ext = windows_filename_key(ext)
-            entries = None
-            if ext == ".ovk":
+    for src_path in files:
+        rel_dir = os.path.dirname(os.path.relpath(src_path, inp)) if src_is_dir else ""
+        out_dir = os.path.join(out_root, rel_dir)
+        stem, ext = os.path.splitext(os.path.basename(src_path))
+        ext = windows_filename_key(ext)
+        entries = None
+        if ext == ".ovk":
+            try:
                 with open_read(src_path) as source:
                     entries = sound.read_ovk_table(source)
-            if entries is None:
-                suffix = ".wav" if ext == ".nwa" else ".ogg"
-                outputs = [os.path.join(out_dir, stem + suffix)]
-            elif len(entries) == 1 or any(
-                first.entry_no >= second.entry_no for first, second in pairwise(entries)
-            ):
-                outputs = [
-                    os.path.join(out_dir, f"{stem}.ovk.{position}.{entry.entry_no}.ogg")
-                    for position, entry in enumerate(entries, 1)
-                ]
-            else:
-                outputs = [
-                    os.path.join(out_dir, f"{stem}_{entry.entry_no}.ogg")
-                    for entry in entries
-                ]
-            tasks.append((src_path, outputs, entries))
+            except (OSError, ValueError, EOFError) as exc:
+                tasks.append((src_path, [], None, exc))
+                continue
+        if entries is None:
+            suffix = ".wav" if ext == ".nwa" else ".ogg"
+            outputs = [os.path.join(out_dir, stem + suffix)]
+        elif len(entries) == 1 or any(
+            first.entry_no >= second.entry_no for first, second in pairwise(entries)
+        ):
+            outputs = [
+                os.path.join(out_dir, f"{stem}.ovk.{position}.{entry.entry_no}.ogg")
+                for position, entry in enumerate(entries, 1)
+            ]
+        else:
+            outputs = [
+                os.path.join(out_dir, f"{stem}_{entry.entry_no}.ogg")
+                for entry in entries
+            ]
+        tasks.append((src_path, outputs, entries, None))
+    try:
         check_output_inputs(
-            (target for _, outputs, _ in tasks for target in outputs),
+            (target for _, outputs, _, _ in tasks for target in outputs),
             inputs,
             distinct=True,
         )
-    except (OSError, ValueError, EOFError) as exc:
+    except (OSError, ValueError) as exc:
         eprint(f"audio output: {exc}")
         return 1
 
@@ -1743,7 +1711,9 @@ def main(argv) -> int:
             tmp_dir = tempfile.mkdtemp(prefix="siglus_ffmpeg_")
 
     def _proc(task):
-        src_path, outputs, entries = task
+        src_path, outputs, entries, error = task
+        if error is not None:
+            raise error
         n = _extract_one(src_path, outputs, entries, trim_table, ffmpeg_path, tmp_dir)
         return n, outputs[0] if len(outputs) == 1 else f"{n} files for {src_path}"
 

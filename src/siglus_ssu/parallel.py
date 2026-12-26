@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import pickle
 import sys
 from contextlib import contextmanager, nullcontext, suppress
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
@@ -51,41 +52,59 @@ def _init_process(
     multiplier,
     multiplier_explicit,
     const_profile,
-    initializer,
-    initargs,
+    state_name,
+    inherited,
 ):
+    from multiprocessing.shared_memory import SharedMemory
+
     _runtime._configure_output_streams()
     _runtime._LEGACY_FULL = legacy_full
     _runtime._SCENE_STRING_XOR_MULTIPLIER = multiplier
     _runtime._SCENE_STRING_XOR_MULTIPLIER_EXPLICIT = multiplier_explicit
     C.set_profile(const_profile)
+    memory = SharedMemory(state_name)
+    initializer, initargs = pickle.loads(memory.buf)
+    memory.close()
     if initializer is not None:
-        initializer(*initargs)
-
-
-def _new_process_pool(max_workers, initializer, initargs):
-    from concurrent.futures import ProcessPoolExecutor
-
-    return ProcessPoolExecutor(
-        max_workers=max_workers,
-        initializer=_init_process,
-        initargs=(
-            _runtime._LEGACY_FULL,
-            _runtime._SCENE_STRING_XOR_MULTIPLIER,
-            _runtime._SCENE_STRING_XOR_MULTIPLIER_EXPLICIT,
-            C.CONST_PROFILE,
-            initializer,
-            initargs,
-        ),
-    )
+        initializer(*initargs, *inherited)
 
 
 @contextmanager
-def process_pool(max_workers: int, initializer=None, initargs=()):
+def _shared_state(state):
+    from multiprocessing.shared_memory import SharedMemory
+
+    data = pickle.dumps(state)
+    memory = SharedMemory(create=True, size=len(data))
+    try:
+        memory.buf[: len(data)] = data
+        yield memory.name
+    finally:
+        memory.close()
+        memory.unlink()
+
+
+@contextmanager
+def process_pool(max_workers: int, initializer=None, initargs=(), inherited=()):
+    from concurrent.futures import ProcessPoolExecutor
+
     _flush_stdio_before_process_pool()
-    with _multiprocessing_main():
-        with _new_process_pool(max_workers, initializer, initargs) as executor:
-            yield executor
+    with (
+        _shared_state((initializer, initargs)) as state_name,
+        _multiprocessing_main(),
+        ProcessPoolExecutor(
+            max_workers=max_workers,
+            initializer=_init_process,
+            initargs=(
+                _runtime._LEGACY_FULL,
+                _runtime._SCENE_STRING_XOR_MULTIPLIER,
+                _runtime._SCENE_STRING_XOR_MULTIPLIER_EXPLICIT,
+                C.CONST_PROFILE,
+                state_name,
+                inherited,
+            ),
+        ) as executor,
+    ):
+        yield executor
 
 
 def _terminate_process_pool(executor) -> None:
@@ -117,10 +136,11 @@ def parallel_completed_map(
     item_list = list(items)
     workers = min(get_max_workers(max_workers), len(item_list))
     results = [None] * len(item_list)
-    if thread_executor is None:
-        _flush_stdio_before_process_pool()
-    with _multiprocessing_main() if thread_executor is None else nullcontext():
-        executor = thread_executor or _new_process_pool(workers, initializer, initargs)
+    with (
+        process_pool(workers, initializer, initargs)
+        if thread_executor is None
+        else nullcontext(thread_executor)
+    ) as executor:
         futures = {}
         pending = set()
         next_index = 0
@@ -160,9 +180,6 @@ def parallel_completed_map(
             if thread_executor is None:
                 _terminate_process_pool(executor)
             raise
-        else:
-            if thread_executor is None:
-                executor.shutdown()
     return results
 
 
@@ -455,7 +472,7 @@ def _extract_g00_worker(out_dir, trim, work=None):
 
     files, cursor, writer = _G00_WORK if work is None else work
 
-    def next_batch(outputs=None):
+    def next_batch(path=None, outputs=None):
         if outputs is None:
             with cursor.get_lock():
                 i = cursor.value
@@ -473,18 +490,18 @@ def _extract_g00_worker(out_dir, trim, work=None):
                 batch.append((dst, parts, check))
                 size += sum(map(len, parts))
                 if size >= 8 * 1024 * 1024 or len(batch) >= 16:
-                    return batch, outputs, None
+                    return path, batch, outputs, None
         except Exception as exc:
-            return batch, None, str(exc)
-        return batch, None, None
+            return path, batch, None, str(exc)
+        return path, batch, None, None
 
     ok = sk = bad = 0
     total = wrote = 0
     with ThreadPoolExecutor(max_workers=1) as encoder:
         pending = encoder.submit(next_batch)
         while (result := pending.result()) is not None:
-            batch, outputs, error = result
-            pending = encoder.submit(next_batch, outputs)
+            path, batch, outputs, error = result
+            pending = encoder.submit(next_batch, path, outputs)
             try:
                 total += len(batch)
                 for dst, parts, check in batch:
@@ -499,7 +516,7 @@ def _extract_g00_worker(out_dir, trim, work=None):
                 if outputs is not None:
                     continue
             if error is not None:
-                print(f"[!] {error}", file=sys.stderr)
+                print(f"[!] {path}: {error}", file=sys.stderr)
                 bad += 1
             elif total and not wrote:
                 sk += 1
@@ -513,10 +530,10 @@ def parallel_g00_extract(g00_files, out_dir, trim=False):
     import multiprocessing
 
     workers = min(len(g00_files), get_max_workers())
-    work = g00_files, multiprocessing.Value("Q", 0), multiprocessing.Lock()
+    inherited = multiprocessing.Value("Q", 0), multiprocessing.Lock()
     if workers == 1:
-        return _extract_g00_worker(out_dir, trim, work)
-    with process_pool(workers, initializer=_init_g00_worker, initargs=work) as executor:
+        return _extract_g00_worker(out_dir, trim, (g00_files, *inherited))
+    with process_pool(workers, _init_g00_worker, (g00_files,), inherited) as executor:
         futures = [
             executor.submit(_extract_g00_worker, out_dir, trim) for _ in range(workers)
         ]

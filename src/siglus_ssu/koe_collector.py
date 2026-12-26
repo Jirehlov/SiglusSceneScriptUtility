@@ -20,7 +20,6 @@ from .common import (
     ascii_lower,
     parse_integer,
     to_i32,
-    iter_named_command_args,
     scn_expression_tables,
     split_element_code,
     eprint,
@@ -63,10 +62,13 @@ def _safe_role_dir_name(value) -> str:
         if (
             char == "%"
             or ord(char) < 32
+            or "\ud800" <= char <= "\udfff"
             or char in '<>:"/\\|?*'
             or (index >= trailing_start and char in " .")
         ):
-            parts.extend(f"%{byte:02X}" for byte in char.encode("utf-8"))
+            parts.extend(
+                f"%{byte:02X}" for byte in char.encode("utf-8", "surrogatepass")
+            )
         else:
             parts.append(char)
     name = "".join(parts)
@@ -242,9 +244,19 @@ _COMMAND_KINDS = {
     "global.farcall": "farcall",
     "syscom.call_ex": "farcall_ex",
 }
+_SOUND_COMMANDS = frozenset(
+    (
+        "pcmch.play",
+        "pcmch.ready",
+        "pcmevent.start_loop",
+        "pcmevent.start_oneshot",
+        "pcmevent.start_random",
+    )
+)
 _PLAYBACK_WAITS = frozenset(
     ("global.koe_wait", "global.koe_wait_key", "global.timewait", "global.timewait_key")
 )
+_SURROGATE = re.compile("[\ud800-\udfff]")
 _NON_BMP = re.compile("[\ud800-\udfff\U00010000-\U0010ffff]")
 _STRING_OPERATIONS = {
     "math.tostr_by_code": (1,),
@@ -482,7 +494,8 @@ _IGNORED_TRACE_COMMANDS = tuple(
         _QUIET_COMMANDS.difference(
             _STRING_OPERATIONS,
             _PLAYBACK_WAITS,
-            {_NAME_ALIAS, "pcmch.play", "pcmch.ready"},
+            _SOUND_COMMANDS,
+            {_NAME_ALIAS},
         )
         | {
             f"{owner}.{member}"
@@ -1656,7 +1669,6 @@ class _Operands:
         self.str_form = C.resolve_form_code(C.FM_STR)
         self.int_ref = C.resolve_form_code(C.FM_INTREF)
         self.str_ref = C.resolve_form_code(C.FM_STRREF)
-        self.elements = scn_expression_tables(C.CONST_PROFILE).elements
         context = bundle["pack_context"]
         self.scene = bundle["scene_no"]
         if self.scene is None:
@@ -1675,7 +1687,7 @@ class _Operands:
         history = dialogue or any(row[1] == _HISTORY_TEXT for row in commands)
         self.string_operations = self.tables.operations
         self.list_forms = self.tables.list_forms if history else {}
-        self.string_banks = {C.ELM_GLOBAL_S, C.ELM_GLOBAL_M} if history else set()
+        self.string_banks = {C.ELM_GLOBAL_S, C.ELM_GLOBAL_M}
 
     def integer_at(self, pc):
         return I32_STRUCT.unpack_from(self.data, pc + 1)[0]
@@ -1772,7 +1784,7 @@ class _Operands:
                 if owner == C.ELM_OWNER_CALL_PROP:
                     return _Parameter(form, number), start - 1
         banks = self.flag_banks if form == self.int_form else self.string_banks
-        if i - 3 >= floor and (banks or self.dialogue and form in self.list_forms):
+        if i - 3 >= floor:
             if slot is None:
                 index, start = self.scalar(i, floor, self.int_form, depth + 1)
             else:
@@ -1968,38 +1980,6 @@ class _Operands:
             arg_end = start
         return tuple(result), arg_end
 
-    def named_arguments(self, i, owner, code, values, named):
-        if not named:
-            return named
-        start = self.offsets[i] + 9
-        if (
-            len(values) > 64
-            or len(values) != I32_STRUCT.unpack_from(self.data, start - 4)[0]
-        ):
-            return named
-        forms = [
-            I32_STRUCT.unpack_from(self.data, start + k * 4)[0]
-            for k in range(len(values))
-        ]
-        if any(form not in (self.int_form, self.str_form) for form in forms):
-            return named
-        offset = start + len(forms) * 4
-        count = I32_STRUCT.unpack_from(self.data, offset)[0]
-        if not 0 < count <= len(values):
-            return named
-        ids = [
-            I32_STRUCT.unpack_from(self.data, offset + 4 + k * 4)[0]
-            for k in range(count)
-        ]
-        info = self.elements.get((C.resolve_form_code(owner), code))
-        if info is None:
-            return named
-        return {
-            name: value
-            for name, value in iter_named_command_args(info, values, ids)
-            if name
-        }
-
     def message_window(self, i, floor):
         number, end = self.scalar(i, floor, self.int_form)
         if (
@@ -2040,11 +2020,21 @@ class _Operands:
             if len(values) >= 2 and type(values[1]) is str:
                 return _Effect("schedule", (values[1],))
             return _UNKNOWN
-        if q in ("pcmch.play", "pcmch.ready"):
+        if q in _SOUND_COMMANDS:
             if "koe_no" in named and any(val is None for val in values):
                 values, _ = self.arguments(i, floor, values)
-                named = self.named_arguments(i, owner, code, values, named)
-            file_name = named.get("file_name", values[0] if positional else "")
+                if len(named) == len(values) - positional:
+                    named = dict(zip(named, values[positional:]))
+            names = values[: min(positional, 1)]
+            if owner == "pcmevent":
+                names = [
+                    value[0]
+                    for value in values[:positional]
+                    if type(value) is list and value
+                ]
+            file_name = named.get(
+                "file_name", next((name for name in names if name != ""), "")
+            )
             value = named.get("koe_no")
             if (
                 file_name == ""
@@ -2094,7 +2084,8 @@ class _Operands:
         if explicit or any(val is None for val in values[:positional]) or override:
             values, cursor = self.arguments(i, floor, values)
         if override:
-            named = self.named_arguments(i, owner, code, values, named)
+            if len(named) == len(values) - positional:
+                named = dict(zip(named, values[positional:]))
             return _Effect("standalone", (named["koe_no"],))
         args = tuple(
             value
@@ -2569,7 +2560,7 @@ class _ScriptScene:
             )
         ):
             return ""
-        message = self.previous_message(i - 2)
+        message = self.previous_message(i - 2, skip_voices=True)
         return message[0] if message is not None else ""
 
     def mobile_caption(self, i):
@@ -2584,7 +2575,7 @@ class _ScriptScene:
             return None
         return self.previous_message(i - 2, caption=True)
 
-    def previous_message(self, i, *, caption=False):
+    def previous_message(self, i, *, caption=False, skip_voices=False):
         window = self.events[i].effect.window
         pieces = []
         name = None
@@ -2593,7 +2584,7 @@ class _ScriptScene:
             effect = self.events[i].effect
             if effect.window != window:
                 break
-            if effect.kind == "open":
+            if effect.kind == "open" or skip_voices and effect.kind == "voice":
                 continue
             if caption and i in self.caption_starts:
                 body = _body_text(tuple(reversed(pieces)))
@@ -5983,7 +5974,9 @@ def _extract_voice(path, ogg):
 
 
 def _write_master_csv(csv_path, entries, missing_entries, duration_by_koe):
-    with open_atomic_output(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+    with open_atomic_output(
+        csv_path, "w", encoding="utf-8-sig", errors="backslashreplace", newline=""
+    ) as f:
         writer = csv.writer(f, lineterminator="\r\n")
         writer.writerow(["koe_no", "character", "text", "duration_sec", "callsite"])
         count = 0
@@ -6115,6 +6108,15 @@ def main(argv):
         referenced = sum(map(bool, entries.values()))
         unreferenced = len(entries) - referenced
         multi_text_koe_nos = _multi_text_koe_nos(call_refs)
+        if any(
+            _SURROGATE.search(f"{name}{text}")
+            for _, pairs, _ in call_refs
+            for name, text in pairs
+        ):
+            eprint(
+                "koe: warning: scene text contains unpaired surrogates; "
+                "check --const-profile and --string-xor-multiplier"
+            )
     current_ovk = None
 
     def _close_current_ovk():

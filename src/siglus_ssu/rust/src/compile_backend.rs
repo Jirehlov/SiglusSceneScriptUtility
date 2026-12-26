@@ -174,7 +174,9 @@ impl SourceFrontend {
                 return vec![reference];
             }
         }
-        let Ok(lex) = la::lex_scene_text::<true>(text, &self.codes.la, None, None, None) else {
+        let Ok(lex) =
+            la::lex_scene_text::<true>(text, &self.codes.la, Vec::new(), None, None, None)
+        else {
             return Vec::new();
         };
         let chars: Vec<char> = text.chars().collect();
@@ -262,7 +264,7 @@ impl SourceFrontend {
         text: &str,
     ) -> Result<DecompileStringPool, String> {
         let strings = analyze_scene(declarations, text, |scene| scene.strings)?;
-        let source = la::lex_scene_text::<true>(text, &self.codes.la, None, None, None)
+        let source = la::lex_scene_text::<true>(text, &self.codes.la, Vec::new(), None, None, None)
             .map_err(|error| format!("lexer line {}", error.line))?;
         let mut in_command = false;
         let mut bracket = None;
@@ -288,6 +290,7 @@ struct AnalyzedScene<'a, 'src> {
     strings: Vec<String>,
     unknowns: &'src [String],
     label_count: usize,
+    expanded_lines: &'a [usize],
     call_property_names: Vec<String>,
 }
 
@@ -302,6 +305,7 @@ impl AnalyzedScene<'_, '_> {
             self.declarations,
             self.strings,
             self.label_count,
+            self.expanded_lines,
             self.call_property_names,
             None,
         )
@@ -338,8 +342,9 @@ fn analyze_scene<T>(
     let expanded = ca
         .analyze_line(&second.scene_text, &data.replace_tree)
         .map_err(|_| ca.error_str.clone())?;
-    let mut lex = la::lex_scene_text::<false>(&expanded, &codes.la, None, None, None)
-        .map_err(|error| format!("lexer line {}", error.line))?;
+    let mut lex =
+        la::lex_scene_text::<false>(&expanded, &codes.la, ca.macro_ends, None, None, None)
+            .map_err(|error| format!("lexer line {}", error.line))?;
     let mut syntax = sa::SyntaxAnalyzer::new(&lex, &lex.unknown_list, codes);
     let root = syntax
         .analyze(&mut data)
@@ -355,6 +360,7 @@ fn analyze_scene<T>(
         strings: lex.str_list,
         unknowns: &lex.unknown_list,
         label_count: lex.label_list.len(),
+        expanded_lines: &lex.expanded_lines,
         call_property_names,
     }))
 }

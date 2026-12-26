@@ -211,7 +211,7 @@ class SA:
             p = i
             err = s.last
             atom = s._a(p)
-            sen = N(atom.get("line", 0), is_include_sel=False)
+            sen = N(atom.get("expanded_line", atom["line"]), is_include_sel=False)
             parser = s._sentence_parsers.get(atom.get("type"))
             if parser is not None:
                 fn, nt, ky = parser
@@ -1053,7 +1053,7 @@ class SA:
         if not ok:
             return 0, i, None
         e = N(
-            a.get("line", 0),
+            a.get("expanded_line", a["line"]),
             name=nm,
             arg_list=None,
             open_b=None,

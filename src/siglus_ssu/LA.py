@@ -90,7 +90,7 @@ KEYWORDS = {
 }
 
 
-def la_analize(pcad):
+def la_analize(pcad, *, skip_invalid=False):
     s = pcad["scn_text"] + ("\0" * 256)
     sidecar = bool(pcad.get("sidecar")) or isinstance(pcad.get("scn_source_map"), list)
     cur_line = 1
@@ -112,6 +112,18 @@ def la_analize(pcad):
         for pos, ch in enumerate(str(pcad.get("scn_text", ""))):
             if ch == "\n":
                 line_starts.append(pos + 1)
+
+    macro_ends = iter(pcad.get("macro_ends", ()))
+    macro_end = next(macro_ends, None)
+    line_delta = 0
+
+    def source_line(pos):
+        nonlocal macro_end, line_delta
+        while macro_end and pos >= macro_end[0]:
+            line_delta = macro_end[1]
+            macro_end = next(macro_ends, None)
+        line = cur_line + line_delta
+        return min(line, macro_end[2]) if macro_end else line
 
     def err(line, msg):
         return None, {"line": line, "str": msg}
@@ -192,6 +204,7 @@ def la_analize(pcad):
             break
         opt = subopt = 0
         token_start = i
+        line = source_line(i)
         c = s[i]
         if c == "\u3010":
             atom_type = C.LA_T["OPEN_SUMI"]
@@ -242,7 +255,14 @@ def la_analize(pcad):
         elif c == "'":
             ln = 2 if s[i + 1] == "\\" else 1
             if s[i + ln] == "\0" or s[i + ln + 1] != "'":
-                return err(cur_line, "Unclosed single quote.")
+                if skip_invalid:
+                    i += 1
+                    while s[i] not in "'\n\0":
+                        i += 2 if s[i] == "\\" else 1
+                    if s[i] == "'":
+                        i += 1
+                    continue
+                return err(line, "Unclosed single quote.")
             atom_type = C.LA_T["VAL_INT"]
             opt = to_i32(ord(s[i + ln]))
             i += 2 + ln
@@ -256,7 +276,9 @@ def la_analize(pcad):
                     if ch == "n":
                         ch = "\n"
                 if ch == "\0":
-                    return err(cur_line, "Unclosed double quote.")
+                    if skip_invalid:
+                        break
+                    return err(line, "Unclosed double quote.")
                 r.append(ch)
                 i += 1
             str_list.append("".join(r))
@@ -272,7 +294,7 @@ def la_analize(pcad):
             idx = label_map.get(name)
             if idx is None:
                 idx = len(label_list)
-                label_list.append({"name": name, "line": cur_line})
+                label_list.append({"name": name, "line": line})
                 label_map[name] = idx
             if (
                 name.startswith("z")
@@ -293,16 +315,21 @@ def la_analize(pcad):
                     i += len(symbol)
                     break
             else:
-                return err(cur_line, "Invalid character: '" + c + "'")
+                if skip_invalid:
+                    i += 1
+                    continue
+                return err(line, "Invalid character: '" + c + "'")
         atom_list.append(
             {
                 "id": len(atom_list),
-                "line": cur_line,
+                "line": line,
                 "type": atom_type,
                 "opt": opt,
                 "subopt": subopt,
             }
         )
+        if line != cur_line:
+            atom_list[-1]["expanded_line"] = cur_line
         if sidecar:
             atom_span_list.append(token_span(token_start, i, cur_line))
         if read_flag_span_list is not None:
@@ -310,12 +337,14 @@ def la_analize(pcad):
     atom_list.append(
         {
             "id": len(atom_list),
-            "line": cur_line,
+            "line": source_line(i),
             "type": C.LA_T["EOF"],
             "opt": 0,
             "subopt": 0,
         }
     )
+    if atom_list[-1]["line"] != cur_line:
+        atom_list[-1]["expanded_line"] = cur_line
     if sidecar:
         eof_span = fallback_span(
             len(pcad.get("scn_text", "")), len(pcad.get("scn_text", "")), cur_line
@@ -352,5 +381,7 @@ def source_tokens(text, inc=False):
         if not isinstance(text, str):
             return None
         source_map = analyzer.source_map_1
-    lad, error = la_analize({"scn_text": text, "scn_source_map": source_map})
+    lad, error = la_analize(
+        {"scn_text": text, "scn_source_map": source_map}, skip_invalid=inc
+    )
     return None if error else lad

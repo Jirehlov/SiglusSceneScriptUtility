@@ -167,6 +167,7 @@ class _ExpansionBuffer:
         self.ends = [len(value)] if value else []
         self.size = len(value)
         self.output = []
+        self.output_size = 0
         self.text = isinstance(value, str)
 
     def __len__(self):
@@ -230,6 +231,8 @@ class _ExpansionBuffer:
         return self[index:stop] == prefix
 
     def advance(self, count, *, emit=True):
+        if emit:
+            self.output_size += count
         while count:
             value, start, end = self.pieces[-1]
             taken = min(count, end - start)
@@ -268,8 +271,29 @@ class _ExpansionBuffer:
         )
 
 
+class _LineMap:
+    def __init__(self):
+        self.starts = []
+
+    def add(self, line, source_line):
+        if self.starts and self.starts[-1][0] == line:
+            self.starts.pop()
+        self.starts.append((line, source_line))
+
+    def source_line(self, line):
+        index = bisect_right(self.starts, line, key=lambda start: start[0])
+        if index:
+            start, source = self.starts[index - 1]
+            line += source - start
+        if index < len(self.starts):
+            line = min(line, self.starts[index][1] - 1)
+        return line
+
+
 class CharacterAnalizer:
     def __init__(self, *, sidecar=False, track_origins=False):
+        self.macro_ends = []
+        self.inc_line_map = _LineMap()
         self.error_line = 0
         self.error_str = ""
         self.sidecar = bool(sidecar)
@@ -397,7 +421,10 @@ class CharacterAnalizer:
             "inc_end": 0,
         }
         self.m_line = 1
-        st = 0
+        self.inc_line_map = _LineMap()
+        inc_line = 1
+        quote = ""
+        escaped = False
         ifs = [0] * 16
         d = 0
         incs = False
@@ -413,131 +440,90 @@ class CharacterAnalizer:
                 if excluded_line:
                     stats["excluded_lines"] += 1
                     excluded_line = False
-                if st in (1, 2, 3):
-                    return self.error(
-                        self.m_line, "Newline is not allowed inside single quotes."
-                    )
-                if st in (4, 5):
-                    return self.error(
-                        self.m_line, "Newline is not allowed inside double quotes."
-                    )
                 self.m_line += 1
-            elif st == 1:
-                if c == "\\":
-                    st = 2
-                elif c == "'":
-                    return self.error(
-                        self.m_line, "Single quotes must enclose exactly one character."
-                    )
-                else:
-                    st = 3
-            elif st == 2:
-                if c in "\\'n":
-                    st = 3
-                else:
-                    return self.error(
-                        self.m_line,
-                        "Invalid escape (\\). Use '\\\\' to write a backslash.",
-                    )
-            elif st == 3:
-                if c == "'":
-                    st = 0
-                else:
-                    return self.error(
-                        self.m_line,
-                        "Single quotes are not closed or contain more than one character.",
-                    )
-            elif st == 4:
-                if c == "\\":
-                    st = 5
-                elif c == '"':
-                    st = 0
-            elif st == 5:
-                if c in '\\"n':
-                    st = 4
-                else:
-                    return self.error(
-                        self.m_line,
-                        "Invalid escape (\\). Use '\\\\' to write a backslash.",
-                    )
-            else:
-                if c == "'":
-                    st = 1
-                elif c == '"':
-                    st = 4
-                elif c == "#":
-                    j, ok = self._check_str(t, i, "#ifdef")
-                    if ok:
+            elif quote:
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == quote:
+                    quote = ""
+            elif c in "'\"":
+                quote = c
+            elif c == "#":
+                j, ok = self._check_str(t, i, "#ifdef")
+                if ok:
+                    i, w, ok2 = self._check_word(t, j)
+                    if ok2:
+                        stats["ifdef"] += 1
+                        d += 1
+                        if d >= 16:
+                            return self.error(self.m_line, "if depth overflow")
+                        stats["max_ifdef_depth"] = max(
+                            int(stats.get("max_ifdef_depth", 0) or 0), d
+                        )
+                        matched = self.check_condition(
+                            self.iad, w, i, self.source_map_1
+                        )
+                        ifs[d] = 1 if matched else 2
+                        continue
+                    return self.error(self.m_line, "Missing word after #ifdef.")
+                j, ok = self._check_str(t, i, "#elseifdef")
+                if ok:
+                    if ifs[d] > 0:
                         i, w, ok2 = self._check_word(t, j)
                         if ok2:
-                            stats["ifdef"] += 1
-                            d += 1
-                            if d >= 16:
-                                return self.error(self.m_line, "if depth overflow")
-                            stats["max_ifdef_depth"] = max(
-                                int(stats.get("max_ifdef_depth", 0) or 0), d
-                            )
+                            stats["elseifdef"] += 1
                             matched = self.check_condition(
                                 self.iad, w, i, self.source_map_1
                             )
-                            ifs[d] = 1 if matched else 2
+                            ifs[d] = next_elseif_ifdef_state(ifs[d], matched)
                             continue
-                        return self.error(self.m_line, "Missing word after #ifdef.")
-                    j, ok = self._check_str(t, i, "#elseifdef")
-                    if ok:
-                        if ifs[d] > 0:
-                            i, w, ok2 = self._check_word(t, j)
-                            if ok2:
-                                stats["elseifdef"] += 1
-                                matched = self.check_condition(
-                                    self.iad, w, i, self.source_map_1
-                                )
-                                ifs[d] = next_elseif_ifdef_state(ifs[d], matched)
-                                continue
-                            return self.error(
-                                self.m_line, "Missing word after #elseifdef."
-                            )
-                        return self.error(
-                            self.m_line, "#elseifdef does not have a matching #if."
-                        )
-                    j, ok = self._check_str(t, i, "#else")
-                    if ok:
-                        if ifs[d] > 0:
-                            stats["else"] += 1
-                            i = j
-                            ifs[d] = next_else_ifdef_state(ifs[d])
-                            continue
-                        return self.error(
-                            self.m_line, "#else does not have a matching #if."
-                        )
-                    j, ok = self._check_str(t, i, "#endif")
-                    if ok:
-                        if ifs[d] > 0:
-                            stats["endif"] += 1
-                            d -= 1
-                            i = j
-                            continue
-                        return self.error(
-                            self.m_line, "#endif does not have a matching #if."
-                        )
-                    j, ok = self._check_str(t, i, "#inc_start")
-                    if ok:
-                        stats["inc_start"] += 1
-                        incs = True
+                        return self.error(self.m_line, "Missing word after #elseifdef.")
+                    return self.error(
+                        self.m_line, "#elseifdef does not have a matching #if."
+                    )
+                j, ok = self._check_str(t, i, "#else")
+                if ok:
+                    if ifs[d] > 0:
+                        stats["else"] += 1
+                        i = j
+                        ifs[d] = next_else_ifdef_state(ifs[d])
+                        continue
+                    return self.error(
+                        self.m_line, "#else does not have a matching #if."
+                    )
+                j, ok = self._check_str(t, i, "#endif")
+                if ok:
+                    if ifs[d] > 0:
+                        stats["endif"] += 1
+                        d -= 1
                         i = j
                         continue
-                    j, ok = self._check_str(t, i, "#inc_end")
-                    if ok:
-                        if incs:
-                            stats["inc_end"] += 1
-                            incs = False
-                            i = j
-                            continue
-                        return self.error(
-                            self.m_line, "#inc_end does not have a matching #inc_start."
-                        )
+                    return self.error(
+                        self.m_line, "#endif does not have a matching #if."
+                    )
+                j, ok = self._check_str(t, i, "#inc_start")
+                if ok:
+                    stats["inc_start"] += 1
+                    if not incs:
+                        self.inc_line_map.add(inc_line, self.m_line)
+                        incs = True
+                    i = j
+                    continue
+                j, ok = self._check_str(t, i, "#inc_end")
+                if ok:
+                    if incs:
+                        stats["inc_end"] += 1
+                        incs = False
+                        i = j
+                        continue
+                    return self.error(
+                        self.m_line, "#inc_end does not have a matching #inc_start."
+                    )
             if c == "\n":
                 if incs:
+                    inc_line += 1
                     inc.append(c)
                     if self.sidecar:
                         inc_source_map.append(source_at(i))
@@ -558,10 +544,6 @@ class CharacterAnalizer:
             i += 1
         if excluded_line:
             stats["excluded_lines"] += 1
-        if st in (1, 2, 3):
-            return self.error(self.m_line, "Unclosed single quote.")
-        if st in (4, 5):
-            return self.error(self.m_line, "Unclosed double quote.")
         if incs:
             return self.error(self.m_line, "Unclosed #inc_start.")
         if d > 0:
@@ -660,6 +642,15 @@ class CharacterAnalizer:
                 return None
             end, after, inserted_map = expanded
             consumed = len(after)
+            if not self.macro_depth and (lines := text[:end].count("\n")):
+                self.m_line += lines
+                dropped = lines - after.count("\n")
+                if dropped:
+                    if self.macro_ends:
+                        dropped += self.macro_ends[-1][1]
+                    self.macro_ends.append(
+                        (text.output_size + consumed, dropped, self.m_line)
+                    )
         if source_map is not None:
             source_map.replace(end, inserted_map)
         text.replace(end, after)
@@ -869,6 +860,7 @@ class CharacterAnalizer:
         if source_map is not None:
             source_map = _ExpansionBuffer([*source_map, None])
         self.m_line = 1
+        self.macro_ends = []
         loop = 0
         rest_min = len(t)
         tree = self.iad["replace_tree"]
@@ -1006,13 +998,13 @@ class CharacterAnalizer:
             sidecar=self.sidecar,
         )
         if not ia.step1():
-            self.error(ia.el, "inc: " + ia.es)
+            self.error(self.inc_line_map.source_line(ia.el), "inc: " + ia.es)
             return 0
         preprocess_stats["scene_inc_properties"] = len(iad2.get("pt") or [])
         preprocess_stats["scene_inc_commands"] = len(iad2.get("ct") or [])
         pcad["preprocess_stats"] = preprocess_stats
         if not ia.step2():
-            self.error(ia.el, "inc: " + ia.es)
+            self.error(self.inc_line_map.source_line(ia.el), "inc: " + ia.es)
             return 0
         if self.sidecar:
             pcad["inc_iad2"] = iad2
@@ -1024,6 +1016,7 @@ class CharacterAnalizer:
         if text is None:
             return 0
         pcad["scn_text"] = text.split("\0", 1)[0]
+        pcad["macro_ends"] = self.macro_ends
         if self.sidecar:
             pcad["scn_source_map"] = scn_source_map[: len(pcad["scn_text"])]
             pcad["replace_uses"] = self.replace_uses

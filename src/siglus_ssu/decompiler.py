@@ -57,7 +57,7 @@ def _materialize_lines(lines, eof_line):
             continue
         if (
             0 < eof_line < cur
-            and target is None
+            and (target is None or target < cur)
             and text.strip(C.UNICODE_WHITESPACE) == "}"
             and out[-1]
         ):
@@ -380,12 +380,15 @@ def _merge_same_target_lines(lines):
             and parts[0]
             and previous_target is not None
             and (
-                (target is None and stripped.startswith(("}elseif(", "}else{")))
+                (
+                    stripped.startswith(("}elseif(", "}else{"))
+                    and (target is None or target < previous_target)
+                )
                 or (
                     stripped == "}"
                     and next_target is not None
                     and next_target >= previous_target
-                    and (target is None or int(target) == previous_target)
+                    and (target is None or target <= previous_target)
                     and (not is_label or label_has_brace)
                 )
             )
@@ -728,7 +731,7 @@ def _support_inc_lines_from_hints(hints):
         ):
             lines.append("#property")
             continue
-        form = _declaration_form_name(info["form"], size if size > 0 else None)
+        form = _declaration_form_name(info["form"], size)
         name = info["name"] or f"$prop_{idx:d}"
         tail = (
             f"[{size:d}]" if form in (C.FM_INTLIST, C.FM_STRLIST) and size > 0 else ""
@@ -737,7 +740,10 @@ def _support_inc_lines_from_hints(hints):
     for idx in range(hints["global_command_count"]):
         info = hints["global_commands"][idx]
         args = ", ".join(format_arg_layout(info.get("arg_layout") or [], _form_name))
-        ret = _form_name(info.get("ret_form", _default_return_form()))
+        ret = _declaration_form_name(
+            info.get("ret_form", _default_return_form()),
+            0 if info.get("returns_value") else None,
+        )
         name = info["name"] or f"__cmd_{idx:d}"
         lines.append(_format_command_decl("#command", name, args, ret))
     return lines
@@ -787,12 +793,18 @@ def build_decompile_hints(bundles, status):
                     continue
                 one = slots.get(cmd_id)
                 if one is None:
-                    one = {"call_forms": set(), "def_forms": set(), "arg_layout": None}
+                    one = {
+                        "call_forms": set(),
+                        "def_forms": set(),
+                        "arg_layout": None,
+                        "returns_value": False,
+                    }
                     slots[cmd_id] = one
                 one["arg_layout"] = _merge_arg_layout(
                     one["arg_layout"], info["arg_layout"]
                 )
                 one[forms_key].update(info["ret_forms"])
+                one["returns_value"] |= info.get("returns_value", False)
         del dec, bundle
     if seed is None:
         return None
@@ -811,6 +823,7 @@ def build_decompile_hints(bundles, status):
                 else _default_return_form()
             ),
             "arg_layout": _copy_arg_layout(info["arg_layout"]),
+            "returns_value": info["returns_value"],
         }
     hints["global_commands"] = {**seed["global_commands"], **out}
     hints["inc_lines"] = _support_inc_lines_from_hints(hints)
@@ -858,6 +871,9 @@ class _Decompiler:
             for info in self.local_command_by_ofs.values()
             if info["cmd_id"] >= 0
         }
+        self.label_list = self.bundle["label_list"]
+        self.z_label_list = self.bundle["z_label_list"]
+        self.active_z_label_count = self._active_z_label_count()
         self._annotate_event_fields()
         self.event_lines = [ev["line"] for ev in self.events]
         self.event_targets = [ev.get("target_ofs") for ev in self.events]
@@ -880,9 +896,6 @@ class _Decompiler:
         self.next_goto_false_index = self._build_next_op_index("CD_GOTO_FALSE")
         self.next_goto_true_index = self._build_next_op_index("CD_GOTO_TRUE")
         self.for_loops = self._index_for_loops()
-        self.label_list = self.bundle["label_list"]
-        self.z_label_list = self.bundle["z_label_list"]
-        self.active_z_label_count = self._active_z_label_count()
         self.target_ref_counts = {}
         self.conditional_target_ref_counts = {}
         for idx, target in enumerate(self.event_targets):
@@ -993,12 +1006,12 @@ class _Decompiler:
             return append_element_member(base, info, qualified_root=False)
 
         def _gosub_expression(event, args):
-            label_id = event["label_id"]
+            label = self._goto_target_token(event["target_ofs"], event["label_id"])
             keyword = "gosub" if event["op"] == "CD_GOSUB" else "gosubstr"
             return (
-                delimited_expression((f"{keyword}(",), args, f") L{label_id:d}")
+                delimited_expression((f"{keyword}(",), args, f") {label}")
                 if args
-                else f"{keyword} L{label_id:d}"
+                else f"{keyword} {label}"
             )
 
         def _command_expression(event, call_name, info):
@@ -1088,13 +1101,15 @@ class _Decompiler:
                 continue
             info = out.get(cmd_id)
             if info is None:
-                info = {"ret_forms": set()}
+                info = {"ret_forms": set(), "returns_value": False}
                 out[cmd_id] = info
             if cmd_id < self.global_command_count:
                 info["arg_layout"] = _merge_arg_layout(
                     info.get("arg_layout"), ev["arg_layout"]
                 )
             info["ret_forms"].add(ev["ret_form"])
+            if self.event_ops[ev_idx + 1 : ev_idx + 2] == ["CD_POP"]:
+                info["returns_value"] = True
         return out
 
     def _collect_command_def_info(self):
@@ -1126,7 +1141,7 @@ class _Decompiler:
         for i, it in enumerate(self.meta["scn_prop_defs"]):
             name = it["name"].strip(C.UNICODE_WHITESPACE) or f"__prop_{i:d}"
             size = it["extra"]
-            form = _declaration_form_name(it["form"], size if size > 0 else None)
+            form = _declaration_form_name(it["form"], size)
             tail = ""
             if form in (C.FM_INTLIST, C.FM_STRLIST) and size > 0:
                 tail = f"[{size:d}]"
@@ -1147,9 +1162,7 @@ class _Decompiler:
                     info["body_range"],
                 )
                 lines.append(
-                    _format_command_decl(
-                        "#command", command["name"], args, _form_name(ret)
-                    )
+                    _format_command_decl("#command", command["name"], args, ret)
                 )
         return lines
 
@@ -1292,17 +1305,23 @@ class _Decompiler:
             out.append(label)
         return out
 
-    def _trailing_label(self, start, end, jump):
-        if end <= start or self.event_ops[end - 1] != "CD_NL":
-            return None
+    def _trailing_labels(self, start, end, jump):
+        labels = self.events[end]["labels"]
+        if (
+            end <= start
+            or self.event_ops[end - 1] != "CD_NL"
+            or self.placed_labels.intersection(labels)
+        ):
+            return []
         limit = self.events[jump]["label_id"]
-        for label in self._event_labels(self.events[end]):
-            if label.startswith("L") and int(label[1:]) < limit:
-                self.placed_labels.add(label)
-                return _line_item(
-                    _label_token(int(label[1:])), self.event_lines[end - 1]
-                )
-        return None
+        z_labels = [label for label in labels if label.startswith("Z")]
+        l_labels = [
+            label
+            for label in labels
+            if label.startswith("L") and int(label[1:]) < limit
+        ][:1]
+        self.placed_labels.update(z_labels, l_labels)
+        return z_labels or l_labels
 
     def _goto_target_token(self, target, label_id):
         idx = self.offset_to_index[target]
@@ -1348,18 +1367,21 @@ class _Decompiler:
             for label in self._event_labels(ev):
                 if label.startswith("L"):
                     label_events.setdefault(_label_token(int(label[1:])), ev)
-        defs = set()
+        defs = {
+            _label_token(int(label[1:]))
+            for label in self.placed_labels
+            if label.startswith("L")
+        }
         for line in lines:
             text = _line_text(line)
             m = _LINE_LABEL_RE.match(text)
             if m and m.group(2).startswith("#l"):
                 defs.add(m.group(2))
-            if "for(" in text and "#l" in text:
+            if "\t#l" in text or "for(" in text and "#l" in text:
                 defs.update(
                     label for _, _, label in _label_spans(text, references=False)
                 )
-        refs = _line_label_refs(lines)
-        missing = refs - defs
+        missing = _line_label_refs(lines) - defs
         while missing:
             pending = set()
             for label in sorted(missing, key=lambda label: int(label[2:])):
@@ -1589,7 +1611,7 @@ class _Decompiler:
                 continue
             next_op = self.event_ops[idx + 1]
             raw_labels = ev["labels"]
-            if next_op == "CD_EOF" and (not raw_labels):
+            if next_op == "CD_EOF" and not self._event_labels(ev):
                 continue
             l_labels = []
             has_z_label = False
@@ -1821,6 +1843,8 @@ class _Decompiler:
                             and int(prev_target) == int(target)
                             and not prev_m.group(3)
                             and str(prev_m.group(2) or "").startswith("#z")
+                            and self._label_offset(label)
+                            == self._label_offset(prev_m.group(2))
                         ):
                             out.append(_line_item(indent + tail, target))
                             idx += 1
@@ -2208,7 +2232,7 @@ class _Decompiler:
             if self.event_ops[idx + 1] != "CD_NL":
                 continue
             nxt = self.events[idx + 1]
-            if nxt["labels"] or nxt["line"] <= cur_line:
+            if nxt["labels"] or nxt["line"] <= cur_line or idx in self.for_loops:
                 continue
             out.update(_label_token(int(label[1:])) for label in labels)
         return out
@@ -2232,14 +2256,17 @@ class _Decompiler:
         return ev["element_code"] == C.ELM_GLOBAL_MSG_BLOCK
 
     def _pick_return_form(self, cmd_id, body_range):
-        hint_ret = (self.global_command_hints.get(cmd_id) or {}).get("ret_form")
-        if hint_ret is not None:
-            return hint_ret
-        call_info = self.command_call_info.get(cmd_id) or {}
-        picked = _prefer_return_form(call_info.get("ret_forms"))
+        hint = self.global_command_hints.get(cmd_id) or {}
+        calls = self.command_call_info.get(cmd_id) or {}
+        picked = hint.get("ret_form")
+        if picked is None:
+            picked = _prefer_return_form(calls.get("ret_forms"))
         if picked is None:
             picked = _prefer_return_form(self._return_forms_in_range(*body_range))
-        return picked if picked is not None else _default_return_form()
+        if picked is None:
+            picked = _default_return_form()
+        returns_value = hint.get("returns_value") or calls.get("returns_value")
+        return _declaration_form_name(picked, 0 if returns_value else None)
 
     def _read_command_def(self, start_idx, end_ofs):
         j = self._skip_sel_start(start_idx + 1, end_ofs)
@@ -2409,7 +2436,14 @@ class _Decompiler:
                 if part and not any(ops[j]["op"] == "CD_COMMAND" for j in range(idx)):
                     part = ""
                 if not part:
-                    prev = ops[idx - 1] if idx > 0 else None
+                    prev = next(
+                        (
+                            event
+                            for event in reversed(ops[:idx])
+                            if event["op"] != "CD_PROPERTY"
+                        ),
+                        None,
+                    )
                     if prev is not None and prev["op"] in (
                         "CD_COMMAND",
                         "CD_GOSUB",
@@ -2434,7 +2468,59 @@ class _Decompiler:
         next_idx = self._next_stmt_idx(start_idx + 1, end_ofs)
         start, stop = self._trim_sel_bounds(start_idx + 1, next_idx)
         line = self._render_simple_line(self.events[start:stop], ctx)
-        return self._with_event(start_idx, [line] if line else []), next_idx
+        lines = self._split_wrapped_calls(line, self.events[start:stop]) if line else []
+        return self._with_event(start_idx, lines), next_idx
+
+    def _split_wrapped_calls(self, text, events):
+        flag_lines = self.meta.get("read_flag_list") or []
+        calls = [
+            (ev, flag_lines[ev["read_flag"]])
+            for ev in events
+            if ev["op"] == "CD_COMMAND" and ev["read_flag"] in range(len(flag_lines))
+        ]
+        current = events[0]["line"]
+        if all(line <= current for _, line in calls):
+            return [text]
+        lines = []
+        target = None
+        position = search = 0
+        for ev, line in calls:
+            call = self._expr(str(ev.get("_expr") or ""), None)
+            if not call:
+                continue
+            start = next(
+                (
+                    match.start(1)
+                    for match in re.finditer(
+                        r'"(?:\\.|[^"\\])*"|(?<![^ \t(\[=+~-])'
+                        rf"({re.escape(call)})",
+                        text,
+                    )
+                    if match.start(1) >= search
+                ),
+                None,
+            )
+            if start is None:
+                continue
+            search = start + 1
+            start += 1 + max(
+                (
+                    index
+                    for index, ch, depth in _expression_positions(call)
+                    if ch == "." and not depth
+                ),
+                default=-1,
+            )
+            if start > position and line > current:
+                lines.append(
+                    _line_item(
+                        text[position:start].rstrip(C.UNICODE_WHITESPACE), target
+                    )
+                )
+                position = start
+                target = current = line
+        lines.append(_line_item(text[position:], target))
+        return lines
 
     def _scan_stmt_until(self, start_idx, end_ofs, next_indexes):
         stop_idx = self._end_index_for_ofs(end_ofs)
@@ -2448,7 +2534,9 @@ class _Decompiler:
     @iterative_method
     def _parse_body_with_inline(self, start_idx, end_ofs, ctx, source_line):
         body_lines = yield (self._parse_block, start_idx, end_ofs, ctx)
-        inline_same_line = self._range_is_inline(start_idx, end_ofs, source_line)
+        inline_same_line = self._range_is_inline(
+            start_idx, end_ofs, source_line
+        ) and all(_line_target(line) in (None, source_line) for line in body_lines)
         inline_body = None
         if inline_same_line:
             texts = []
@@ -2599,7 +2687,7 @@ class _Decompiler:
         params = parsed["params"]
         info = parsed["info"]
         body_lines = yield (self._parse_block, body_start_idx, trim_end_ofs, ctx)
-        ret_form = self._pick_return_form(info["cmd_id"], (body_ofs, trim_end_ofs))
+        ret_name = self._pick_return_form(info["cmd_id"], (body_ofs, trim_end_ofs))
         if tail_is_terminal_return:
             tail_labels = self._event_labels(tail)
             tail_label_tokens = [
@@ -2614,7 +2702,6 @@ class _Decompiler:
                 body_lines.extend(self._with_labels(tail_labels, [], tail.get("line")))
         self._add_suppressed_offsets(int(ev.get("target_ofs", -1) or -1))
         sig = ", ".join(self._render_param(k, p, ctx) for k, p in enumerate(params))
-        ret_name = _form_name(ret_form)
         if self.preserve_string_pool and not self.string_pool_carrier:
             ret_name += "[0]"
             self.string_pool_carrier = True
@@ -2701,28 +2788,24 @@ class _Decompiler:
                 break
         self._add_suppressed_offsets(*clause_false_offsets, end_target)
         end_idx = self.offset_to_index[end_target]
-        if (
-            clauses[-1]["cond"] is None
-            and end_idx > 0
-            and self._is_empty_cd_nl_sentence(end_idx - 1)
-            and self.event_lines[end_idx - 1] < self.event_lines[end_idx]
-        ):
-            z_labels = [
-                label
-                for label in self._event_labels(self.events[end_idx])
-                if str(label).startswith("Z")
-            ]
-            if z_labels:
-                clauses[-1]["body"].extend(
-                    self._with_labels(z_labels, [], self.event_lines[end_idx - 1])
-                )
+        closing = ["}"]
+        if clauses[-1]["cond"] is None:
+            jump = clauses[0]["tail_idx"]
+            labels = self._trailing_labels(cur_idx, end_idx, jump)
+            if self.placed_labels.intersection(self.events[end_idx]["labels"]):
+                self.placed_labels.add(f"L{self.events[jump]['label_id']}")
+            if labels:
                 clauses[-1]["inline"] = None
-                self.placed_labels.update(z_labels)
-            elif label := self._trailing_label(
-                cur_idx, end_idx, clauses[0]["tail_idx"]
-            ):
-                clauses[-1]["body"].append(label)
-                clauses[-1]["inline"] = None
+                label_line = self.event_lines[end_idx - 1]
+                if (
+                    self._is_empty_cd_nl_sentence(end_idx - 1)
+                    and label_line < self.event_lines[end_idx]
+                ):
+                    clauses[-1]["body"].extend(
+                        self._with_labels(labels, [], label_line)
+                    )
+                else:
+                    closing = self._with_labels(labels, closing, label_line)
         out = []
         inline_clause_lines = {
             int(clause.get("source_line"))
@@ -2753,44 +2836,32 @@ class _Decompiler:
                     "inline_same_line"
                 )
                 is_last = idx == (len(clauses) - 1)
-                if inline_clause:
-                    clause_target = self._first_target_line(
-                        body, clause.get("source_line")
-                    )
-                    inline_text = _join_inline_sentences(clause.get("inline") or [])
-                    if idx == 0:
-                        text = f"if({cond})" + "{" + inline_text
-                    elif cond is not None:
-                        text = "}elseif(" + str(cond or "") + "){" + inline_text
-                    else:
-                        text = "}else{" + inline_text
-                    if is_last:
-                        text += "}"
-                    out.append(_line_item(text, clause_target))
-                    last_clause_inline = is_last
-                    continue
                 if idx == 0:
-                    head = f"if({cond})"
-                    out.append(head + "{")
+                    head = f"if({cond})" + "{"
                 elif cond is not None:
-                    out.extend(
-                        self._with_event(
-                            clauses[idx - 1]["tail_idx"],
-                            ["}elseif(" + str(cond or "") + "){"],
-                        )
-                    )
+                    head = "}elseif(" + str(cond or "") + "){"
                 else:
-                    out.extend(
-                        self._with_event(clauses[idx - 1]["tail_idx"], ["}else{"])
+                    head = "}else{"
+                if inline_clause:
+                    head = _line_item(
+                        head
+                        + _join_inline_sentences(clause["inline"])
+                        + ("}" if is_last else ""),
+                        self._first_target_line(body, clause.get("source_line")),
                     )
+                    body = []
+                out.extend(
+                    self._with_event(clauses[idx - 1]["tail_idx"], [head])
+                    if idx
+                    else [head]
+                )
                 out.extend(_indent_lines(body))
-                last_clause_inline = False
+                last_clause_inline = inline_clause and is_last
             if not last_clause_inline:
                 tail_idx = clauses[-1].get("tail_idx")
-                if tail_idx is None:
-                    out.append("}")
-                else:
-                    out.extend(self._with_event(tail_idx, ["}"]))
+                out.extend(
+                    closing if tail_idx is None else self._with_event(tail_idx, ["}"])
+                )
         out, tramp_idx = self._append_trampolines(out, end_idx, end_ofs, ctx)
         return self._with_event(start_idx, out), tramp_idx
 
@@ -2839,12 +2910,12 @@ class _Decompiler:
         first = self._skip_sel_start(start_idx + 1, end_ofs)
         init = yield (self._parse_block, first, self.event_offsets[jump], loop_ctx)
         update = yield (self._parse_block, jump + 1, cond_ofs, loop_ctx)
-        if label := self._trailing_label(first, jump, jump):
-            init.append(label)
-        if label := self._trailing_label(
-            jump + 1, self.offset_to_index[cond_ofs], jump
+        for lines, start, end in (
+            (init, first, jump),
+            (update, jump + 1, self.offset_to_index[cond_ofs]),
         ):
-            update.append(label)
+            labels = self._trailing_labels(start, end, jump)
+            lines.extend(self._with_labels(labels, [], self.event_lines[end - 1]))
         target = self.event_lines[start_idx]
         header = []
         head = ""
@@ -2978,6 +3049,9 @@ class _Decompiler:
                 tail["ofs"],
                 ctx,
             )
+            body_lines.extend(
+                self._with_labels(self._event_labels(tail), [], tail["line"])
+            )
             case_blocks.append(
                 {
                     "value": cs["value"],
@@ -3035,6 +3109,9 @@ class _Decompiler:
                 default_idx,
                 tail["ofs"],
                 ctx,
+            )
+            default_lines.extend(
+                self._with_labels(self._event_labels(tail), [], tail["line"])
             )
         out = [_line_item(f"switch({self._cond_expr(cond_expr, ctx)})" + "{")]
         switch_items = [
@@ -3185,8 +3262,17 @@ class _Decompiler:
         keep_labels.update(extra_keep_labels)
         keep_labels.update(late_keep_labels)
         keep_labels.update(self._preserved_unreferenced_l_labels())
+        keep_labels.update(
+            _label_token(int(label[1:]))
+            for label in self.placed_labels
+            if label.startswith("L")
+        )
         body_lines = _filter_unused_line_labels(body_lines, keep_labels=keep_labels)
-        body_lines = _drop_terminal_l_before_eof(body_lines, eof_line)
+        if (
+            self.event_ops[-3:-1] != ["CD_NL", "CD_NL"]
+            or self.event_lines[-3] != self.event_lines[-2]
+        ):
+            body_lines = _drop_terminal_l_before_eof(body_lines, eof_line)
         body_lines = _merge_same_target_lines(body_lines)
         body_lines = _drop_empty_same_target_placeholders(body_lines)
         body_lines = self._restore_terminal_eof_line(body_lines, eof_line)

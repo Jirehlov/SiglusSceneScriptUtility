@@ -2,7 +2,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict, deque
 from itertools import chain, groupby, islice
-from contextlib import closing, contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout, suppress
 from functools import cache, lru_cache, partial
 import gc
 import io
@@ -11,6 +11,7 @@ import os
 import re
 import struct
 import sys
+import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, Sequence
@@ -758,8 +759,8 @@ def _columns_are_codepoints(text: str, position_encoding: str, end: int) -> bool
 
 def _encoding_units(text: str, position_encoding: str) -> int:
     if position_encoding == POSITION_ENCODING_UTF8:
-        return len(text.encode("utf-8"))
-    return len(text.encode("utf-16-le")) // 2
+        return len(text.encode("utf-8", "surrogatepass"))
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
 
 
 def _char_to_lsp_character(
@@ -1005,7 +1006,7 @@ def _binding_symbol_id(path: str, kind: str, identity: str) -> str:
     return prefix + ascii_lower(identity)
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=4)
 def _unexpanded_tokens(text: str, inc: bool, _profile: int) -> dict[str, Any] | None:
     from .LA import source_tokens
 
@@ -2838,7 +2839,9 @@ def definition_locations_for_occurrences(
 
 
 TEXT_DOCUMENT_SYNC_FULL = 1
-LSP_INDEX_CACHE_VERSION = 47
+LSP_INDEX_CACHE_VERSION = 48
+_LSP_INDEX_CACHE_SECONDS = 30 * 24 * 60 * 60
+_LSP_INDEX_CACHE_NAME = re.compile(r"[0-9a-f]{64}\.sqlite3")
 _SCENE_LOCAL_PREFIXES = (
     "label:",
     "cmdlocal:",
@@ -3404,6 +3407,54 @@ def _lsp_index_cache_path(cache_key: dict[str, Any]) -> str:
     return os.path.join(_lsp_index_cache_root(), key + ".sqlite3")
 
 
+@contextmanager
+def _open_lsp_index(path):
+    from sqlite3 import connect
+
+    location = Path(path).absolute().as_uri().removeprefix("file://")
+    if not location.startswith("/"):
+        location = "//" + location
+    uri = f"file://{location}?mode=ro"
+    with closing(connect(uri, uri=True, timeout=0.1)) as db, db:
+        db.execute("BEGIN")
+        row = db.execute("SELECT data FROM metadata WHERE id = 1").fetchone()
+        data = json.loads(row[0]) if row else None
+        if not isinstance(data, dict) or not isinstance(data.get("cache"), dict):
+            raise ValueError("Invalid index metadata")
+        yield db, data
+
+
+def _remove_unused_lsp_indexes() -> None:
+    from sqlite3 import Error
+
+    limit = time.time() - _LSP_INDEX_CACHE_SECONDS
+    with suppress(OSError), os.scandir(_lsp_index_cache_root()) as entries:
+        for item in entries:
+            if _LSP_INDEX_CACHE_NAME.fullmatch(item.name) is None:
+                continue
+            with suppress(Error, OSError, TypeError, ValueError, RecursionError):
+                if not item.is_file(follow_symlinks=False):
+                    continue
+                before = os.stat(item.path, follow_symlinks=False)
+                if before.st_mtime >= limit or any(
+                    os.path.exists(item.path + ext)
+                    for ext in ("-journal", "-wal", "-shm")
+                ):
+                    continue
+                with _open_lsp_index(item.path) as (_, data):
+                    key = data["cache"]
+                    if (
+                        not {"directory", "const", "inc", "ss", "version", "package"}
+                        <= key.keys()
+                    ):
+                        continue
+                    if _lsp_index_cache_path(key) != item.path:
+                        continue
+                current = os.stat(item.path, follow_symlinks=False)
+                if os.path.samestat(before, current) and current.st_mtime < limit:
+                    os.unlink(item.path)
+
+
 def _lsp_index_const_signature() -> dict[str, Any]:
     from . import const as C
 
@@ -3488,19 +3539,13 @@ def _lsp_index_cache_inputs(
 
 def _read_lsp_index_cache(path, cache_key, *, document=None):
     try:
-        from sqlite3 import Error, connect
+        from sqlite3 import Error
     except ImportError:
         return None
 
     try:
-        uri = Path(path).absolute().as_uri() + "?mode=ro"
-        with closing(connect(uri, uri=True, timeout=0.1)) as db, db:
-            db.execute("BEGIN")
-            row = db.execute("SELECT data FROM metadata WHERE id = 1").fetchone()
-            if row is None:
-                return None
-            data = json.loads(row[0])
-            if not isinstance(data, dict) or data.get("cache") != cache_key:
+        with _open_lsp_index(path) as (db, data):
+            if data["cache"] != cache_key:
                 return None
             if document is not None:
                 payload = data.get("link")
@@ -3761,7 +3806,7 @@ class SSLanguageServer:
 
     def write_message(self, payload: dict[str, Any]) -> None:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
-            "utf-8"
+            "utf-8", "backslashreplace"
         )
         header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
         for part in (header, raw):
@@ -4245,6 +4290,8 @@ class SSLanguageServer:
         cached = _read_lsp_index_cache(cache_path, cache_key, document=document)
         if cached is None:
             return None
+        with suppress(OSError):
+            os.utime(cache_path)
         data, tables = cached
         snapshot = _lsp_index_cache_inputs(
             [path for path, *_ in project_signature], disk_scene_paths
@@ -4591,6 +4638,7 @@ class SSLanguageServer:
             return
         entry.occurrence_cache_path = cache_path
         entry.cached_occurrence_digests = entry.file_digests.copy()
+        _remove_unused_lsp_indexes()
 
     def project_for_directory(self, directory: str) -> ProjectCacheEntry:
         directory = os.path.abspath(directory or ".")

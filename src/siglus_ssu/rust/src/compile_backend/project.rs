@@ -878,20 +878,8 @@ fn visit_expression_stats(
             _ => (depth, 0),
         };
         max_depth = max_depth.max(height);
-        if let AstPayload::DefCommand {
-            parameters, body, ..
-        } = &node.payload
-        {
-            for parameter in parameters {
-                if let Some(index) = parameter.form.index.as_deref() {
-                    pending.push((index, child_depth));
-                }
-            }
-            pending.extend(body.iter().map(|node| (node, child_depth)));
-        } else {
-            node.payload
-                .visit_children(|child| pending.push((child, child_depth)));
-        }
+        node.payload
+            .visit_children(|child| pending.push((child, child_depth)));
     }
     stats.expressions.insert("named_args", named_args);
     max_counter(&mut stats.expressions, "max_depth", max_depth);
@@ -1248,14 +1236,16 @@ fn prepare_scene<const FULL_STATS: bool>(
             &file2.inc_text,
             ia_data.codes.forms.scene.name.as_str(),
         );
-        scene_ia
-            .step1(&mut ia_data, &mut scratch)
-            .map_err(|_| scene_error("UNK_ERROR", display_name, scene_ia.error_line))?;
+        scene_ia.step1(&mut ia_data, &mut scratch).map_err(|_| {
+            let line = file2.inc_line_map.source_line(scene_ia.error_line);
+            scene_error("UNK_ERROR", display_name, line)
+        })?;
         scene_inc_properties = scratch.property_text.len();
         scene_inc_commands = scratch.command_text.len();
-        scene_ia
-            .step2(&mut ia_data, &scratch)
-            .map_err(|_| scene_error("UNK_ERROR", display_name, scene_ia.error_line))?;
+        scene_ia.step2(&mut ia_data, &scratch).map_err(|_| {
+            let line = file2.inc_line_map.source_line(scene_ia.error_line);
+            scene_error("UNK_ERROR", display_name, line)
+        })?;
     }
     let scene_text = ca
         .analyze_line(&file2.scene_text, &ia_data.replace_tree)
@@ -1272,12 +1262,14 @@ fn prepare_scene<const FULL_STATS: bool>(
     if FULL_STATS {
         ia_data.record_replacement_usage(&ca.used_replacements);
     }
+    let macro_ends = std::mem::take(&mut ca.macro_ends);
     drop((ca, file2.scene_text));
     if let Some(log) = log.as_mut() {
         log_stage(log, "LA", display_name)?;
     }
     let stage_start = Instant::now();
-    let lex_result = lex_scene_text::<false>(&scene_text, &ia_data.codes.la, None, None, None);
+    let lex_result =
+        lex_scene_text::<false>(&scene_text, &ia_data.codes.la, macro_ends, None, None, None);
     if let Some(times) = stage_times.as_mut() {
         record_stage_time(times, "LA", stage_start);
     }
@@ -1351,6 +1343,7 @@ fn prepare_scene<const FULL_STATS: bool>(
         &ia_data,
         lex.str_list,
         lex.label_list.len(),
+        &lex.expanded_lines,
         call_property_names,
         None,
     )

@@ -1,4 +1,4 @@
-use super::ca::is_zen;
+use super::ca::{MacroEnd, is_zen};
 use super::codes::LexCodes;
 use super::frontend_common::{SourcePoint, SourceSpan};
 use std::collections::HashMap;
@@ -93,6 +93,7 @@ pub struct LabelDef {
 
 pub struct LexResult {
     pub atom_list: Vec<Atom>,
+    pub expanded_lines: Vec<usize>,
     pub str_list: Vec<String>,
     pub label_list: Vec<LabelDef>,
     pub unknown_list: Vec<String>,
@@ -222,12 +223,19 @@ fn read_flag_spans(
 pub fn lex_scene_text<const WITH_SPANS: bool>(
     text: &str,
     codes: &LexCodes,
+    mut macro_ends: Vec<MacroEnd>,
     source_map: Option<&[Option<SourcePoint>]>,
     read_origins: Option<&[(usize, usize, usize)]>,
     mut token_texts: Option<&mut Vec<(usize, String)>>,
 ) -> Result<LexResult, LexError> {
     let mut chars = Vec::with_capacity(text.chars().count() + 256);
-    chars.extend(text.chars());
+    let mut start = 0;
+    for end in &mut macro_ends {
+        chars.extend(text[start..end.offset].chars());
+        start = end.offset;
+        end.offset = chars.len();
+    }
+    chars.extend(text[start..].chars());
     let original_len = chars.len();
     let starts = if WITH_SPANS {
         line_starts(&chars)
@@ -238,6 +246,18 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
     let mut cur_line = 1usize;
     let capacity = (original_len / 4).min(1 << 17);
     let mut atom_list = Vec::with_capacity(capacity);
+    let mapped = !macro_ends.is_empty();
+    let mut expanded_lines = Vec::with_capacity(if mapped { capacity } else { 0 });
+    let mut ends = macro_ends.into_iter().peekable();
+    let mut delta = 0;
+    let mut source_line = |pos, line: usize| {
+        while let Some(end) = ends.next_if(|end| end.offset <= pos) {
+            delta = end.line_delta;
+        }
+        let source = line.saturating_add_signed(delta);
+        ends.peek()
+            .map_or(source, |end| source.min(end.source_line))
+    };
     let mut str_list = Vec::new();
     let mut label_list = Vec::new();
     let mut label_map: HashMap<String, i32> = HashMap::new();
@@ -268,6 +288,7 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
         let mut opt = 0;
         let mut subopt = 0;
         let token_start = i;
+        let line = source_line(i, cur_line);
         let ch = chars[i];
         let atom_type = if ch == '【' {
             i += 1;
@@ -339,7 +360,7 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
             let len = if chars[i + 1] == '\\' { 2 } else { 1 };
             if chars[i + len] == '\0' || chars[i + len + 1] != '\'' {
                 return Err(LexError {
-                    line: cur_line,
+                    line,
                     message: "Unclosed single quote.".to_owned(),
                 });
             }
@@ -357,7 +378,7 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
                 }
                 if part == '\0' {
                     return Err(LexError {
-                        line: cur_line,
+                        line,
                         message: "Unclosed double quote.".to_owned(),
                     });
                 }
@@ -391,7 +412,7 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
                     } else {
                         String::new()
                     },
-                    line: cur_line,
+                    line,
                 });
                 idx
             });
@@ -406,16 +427,19 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
         } else {
             let Some((kind, len)) = symbol_at(&chars, i, codes) else {
                 return Err(LexError {
-                    line: cur_line,
+                    line,
                     message: format!("Invalid character: '{ch}'"),
                 });
             };
             i += len;
             kind
         };
+        if mapped {
+            expanded_lines.push(cur_line);
+        }
         atom_list.push(Atom {
             id: atom_list.len() as i32,
-            line: cur_line,
+            line,
             atom_type,
             opt,
             subopt,
@@ -441,9 +465,12 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
             ));
         }
     }
+    if mapped {
+        expanded_lines.push(cur_line);
+    }
     atom_list.push(Atom {
         id: atom_list.len() as i32,
-        line: cur_line,
+        line: source_line(i, cur_line),
         atom_type: codes.eof,
         opt: 0,
         subopt: 0,
@@ -454,6 +481,7 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
     str_list.push("dummy".to_string());
     Ok(LexResult {
         atom_list,
+        expanded_lines,
         str_list,
         label_list,
         unknown_list,

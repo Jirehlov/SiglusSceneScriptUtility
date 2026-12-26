@@ -7,6 +7,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 import pefile
+from siglus_ssu import const as C
 
 try:
     from capstone import CS_ARCH_X86, CS_MODE_32, Cs
@@ -25,13 +26,12 @@ except ImportError:
     Cs = None
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 LIST_MEMBER_NAMES = {"alloc", "array", "free", "free_all", "get_size", "resize"}
-ROOT_FORM_CODES = {1000, 1010, 1020}
+ROOT_FORM_CODES = {
+    C.resolve_form_code(name) for name in (C.FM_GLOBAL, C.FM_SCENE, C.FM_CALL)
+}
 FIXED_FORMS = {
-    -3: "__argsref",
-    -2: "__args",
-    -1: "list",
-    0: "void",
-    1: "voidlist",
+    C.resolve_form_code(name): name
+    for name in (C.FM___ARGSREF, C.FM___ARGS, C.FM_LIST, C.FM_VOID, "voidlist")
 }
 
 

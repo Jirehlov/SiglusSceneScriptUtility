@@ -684,7 +684,7 @@ class BS:
         if nt == C.NT_S_COMMAND:
             return s.bs_command(node.get("command"))
         if nt == C.NT_S_TEXT:
-            return s.bs_text(node["text"]["atom"])
+            return s.bs_text(node["text"]["atom"], node["node_line"])
         if nt == C.NT_S_NAME:
             return s.bs_name(node["name"])
         if nt == C.NT_S_EOF:
@@ -1000,7 +1000,7 @@ class BS:
         s.out_scn["scn"].push_i32(form)
         return True
 
-    def bs_text(s, atom):
+    def bs_text(s, atom, expanded_line):
         s.bs_push_msg_block()
         s.out_scn["scn"].push_u8(C.CD_PUSH)
         s.out_scn["scn"].push_i32(_fc(C.FM_STR))
@@ -1008,7 +1008,7 @@ class BS:
         s.out_scn["scn"].push_u8(C.CD_TEXT)
         s.out_scn["scn"].push_i32(s.cur_read_flag_no)
         s.cur_read_flag_no += 1
-        s.out_scn["read_flag_list"].append({"line_no": atom["line"]})
+        s.out_scn["read_flag_list"].append({"line_no": expanded_line})
         if s.read_flag_atoms is not None:
             s.read_flag_atoms.append(atom["id"])
         return True
@@ -1362,7 +1362,7 @@ def compile_one_pipeline(
     if record_time:
         record_stage_time(ctx, "LA", time.time() - t)
     if err:
-        raise RuntimeError(fmt_err("UNK_ERROR", err.get("line", 0)))
+        raise RuntimeError(fmt_err("UNK_ERROR", err["line"]))
     if log:
         log_stage("SA", ss_path, ctx)
     t = time.time()
@@ -1370,7 +1370,7 @@ def compile_one_pipeline(
     ok, sad = sa.analize()
     if not dat_only:
         for message, atom in sa.warnings.items():
-            warning = f"warning: {fmt_err(message, atom.get('line', 0))}\n"
+            warning = f"warning: {fmt_err(message, atom['line'])}\n"
             if "warnings" in ctx:
                 ctx["warnings"].append(warning)
             else:

@@ -6,6 +6,7 @@ from .common import (
     ascii_lower,
     hx,
     fmt_ts,
+    format_value,
     read_bytes,
     content_digest,
     looks_like_siglus_dat,
@@ -114,7 +115,7 @@ def analyze_file(
         path = resolve_read_path(path, kind="file")
     except (FileNotFoundError, NotADirectoryError):
         sys.stderr.write(f"not found: {path}\n")
-        return 2
+        return 1
     try:
         blob = read_bytes(path)
     except OSError as exc:
@@ -249,7 +250,7 @@ def analyze_read_flags(
         validate_input_paths(input_paths, allow_same_file=True)
     except (FileNotFoundError, NotADirectoryError, FilenameCaseCollisionError) as exc:
         sys.stderr.write(f"analyze: {exc}\n")
-        return 2
+        return 1
     report_json = os.path.abspath(
         report_json or os.path.splitext(save_path)[0] + ".flags.json"
     )
@@ -365,12 +366,12 @@ def analyze_read_flags(
         for scene in scenes:
             if scene["status"] == "countMismatch":
                 sys.stderr.write(
-                    f"  {scene['name']!r}: saved flag count {scene['flagCount']} differs from "
+                    f"  {format_value(scene['name'])}: saved flag count {scene['flagCount']} differs from "
                     f"PCK {scene['pckFlagCount']}; the engine ignores this saved scene data\n"
                 )
             elif scene["status"] == "sceneUnavailable":
                 sys.stderr.write(
-                    f"  {scene['name']!r}: PCK scene data is unavailable; mapping could not be checked\n"
+                    f"  {format_value(scene['name'])}: PCK scene data is unavailable; mapping could not be checked\n"
                 )
     return 1 if failed else 0
 
@@ -385,9 +386,9 @@ def compare_files(
     try:
         p1 = resolve_read_path(p1, kind="file")
         p2 = resolve_read_path(p2, kind="file")
-    except (FileNotFoundError, NotADirectoryError):
-        sys.stderr.write("not found\n")
-        return 2
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        sys.stderr.write(f"not found: {exc.filename or exc}\n")
+        return 1
     validate_input_paths([p1, p2], allow_same_file=True)
     b1 = read_bytes(p1)
     b2 = read_bytes(p2)

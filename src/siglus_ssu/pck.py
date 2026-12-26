@@ -31,6 +31,7 @@ from .common import (
     max_pair_end,
     decode_utf16le_strings,
     decode_text_auto,
+    format_value,
     add_gap_sections,
     print_sections,
     diff_kv,
@@ -63,8 +64,6 @@ from .path_policy import (
     resolve_read_path,
     windows_filename_key,
 )
-
-MAX_SCENE_LIST = 2000
 
 
 def parse_flix_pck(blob: bytes) -> dict:
@@ -293,7 +292,6 @@ def _pck_sections(blob, preview=False, input_pck=""):
         "scn_data_index": scn_data_idx,
         "inc_prop_names": inc_prop_names,
         "inc_cmd_names": inc_cmd_names,
-        "item_cnt": len(scn_names),
     }
     if not preview:
         return secs, meta
@@ -416,7 +414,7 @@ def _flix_pck_sections(blob, info):
         nm = names[i] or f"file#{i:d}"
         sec(off, off + sz, "D", nm)
     add_gap_sections(secs, used, n)
-    meta = {"header": h, "file_names": names, "item_cnt": cnt}
+    meta = {"header": h, "file_names": names}
     return secs, meta
 
 
@@ -1226,7 +1224,7 @@ def _pck_ss_word_rows(blob: bytes, hdr) -> dict:
             except ValueError:
                 inside_tmpdir = False
             if not inside_tmpdir:
-                raise OSError(f"invalid original-source path: {name!r}")
+                raise _ArchiveNameError(f"invalid original-source path: {name!r}")
             if not (os.path.isfile(out_path) and read_bytes(out_path) == raw):
                 directory, leaf = os.path.split(out_path)
                 written_path = _write_extracted_file(
@@ -1341,7 +1339,7 @@ def pck_word_count(
         input_pck = resolve_read_path(input_pck, kind="file")
     except (FileNotFoundError, NotADirectoryError):
         sys.stderr.write(f"not found: {input_pck}\n")
-        return 2
+        return 1
     csv_path = _pck_word_csv_path(input_pck, output_csv)
     inputs = {input_pck, *(key_paths or ())}
     try:
@@ -1488,12 +1486,8 @@ def pck(blob: bytes, input_pck: str = "", explicit_angou: str = "") -> int:
         fn = meta["file_names"]
         pv = fn[: C.MAX_LIST_PREVIEW]
         print(
-            f"file_names (preview): {', '.join([repr(s) for s in pv]) + (' ...' if len(fn) > len(pv) else '')}"
+            f"file_names (preview): {', '.join(map(format_value, pv)) + (' ...' if len(fn) > len(pv) else '')}"
         )
-        if meta["item_cnt"] > MAX_SCENE_LIST:
-            print(
-                f"note: entries={meta['item_cnt']:d} (listing omitted; limit={MAX_SCENE_LIST:d})"
-            )
         print()
         print_sections(secs, len(blob))
         return 0
@@ -1522,19 +1516,19 @@ def pck(blob: bytes, input_pck: str = "", explicit_angou: str = "") -> int:
     if sn:
         pv = sn[: C.MAX_LIST_PREVIEW]
         print(
-            f"scene_names (preview): {', '.join([repr(s) for s in pv]) + (' ...' if len(sn) > len(pv) else '')}"
+            f"scene_names (preview): {', '.join(map(format_value, pv)) + (' ...' if len(sn) > len(pv) else '')}"
         )
     ip = meta.get("inc_prop_names") or []
     if ip:
         pv = ip[: C.MAX_LIST_PREVIEW]
         print(
-            f"inc_prop_names (preview): {', '.join([repr(s) for s in pv]) + (' ...' if len(ip) > len(pv) else '')}"
+            f"inc_prop_names (preview): {', '.join(map(format_value, pv)) + (' ...' if len(ip) > len(pv) else '')}"
         )
     ic = meta.get("inc_cmd_names") or []
     if ic:
         pv = ic[: C.MAX_LIST_PREVIEW]
         print(
-            f"inc_cmd_names (preview): {', '.join([repr(s) for s in pv]) + (' ...' if len(ic) > len(pv) else '')}"
+            f"inc_cmd_names (preview): {', '.join(map(format_value, pv)) + (' ...' if len(ic) > len(pv) else '')}"
         )
     read_flag_stats = _collect_pck_read_flag_stats(
         blob,
@@ -1574,10 +1568,6 @@ def pck(blob: bytes, input_pck: str = "", explicit_angou: str = "") -> int:
     if unavailable_scene_files > 0:
         print(
             f"note: read_flag stats skipped for {unavailable_scene_files:d} unavailable scene_data item(s)"
-        )
-    if meta.get("item_cnt", 0) > MAX_SCENE_LIST:
-        print(
-            f"note: scene_data entries={meta.get('item_cnt', 0):d} (listing omitted; limit={MAX_SCENE_LIST:d})"
         )
     print()
     print_sections(secs, len(blob), meta.get("scene_script_ids") or {})
@@ -2096,13 +2086,17 @@ def _create_extract_dir(output_dir: str) -> str:
             timestamp_ns += 1
 
 
+class _ArchiveNameError(OSError, ValueError):
+    pass
+
+
 def _validate_archive_output_name(name):
     if name in ("", ".", "..") or "\0" in name or os.path.basename(name) != name:
-        raise OSError(f"invalid archive output name: {name!r}")
+        raise _ArchiveNameError(f"invalid archive output name: {name!r}")
     try:
         os.fsencode(name)
     except UnicodeEncodeError as exc:
-        raise OSError(f"invalid archive output name: {name!r}") from exc
+        raise _ArchiveNameError(f"invalid archive output name: {name!r}") from exc
     if os.name == "nt":
         if hasattr(os.path, "isreserved"):
             reserved = os.path.isreserved(name)
@@ -2113,7 +2107,7 @@ def _validate_archive_output_name(name):
                 or PureWindowsPath(name).is_reserved()
             )
         if reserved:
-            raise OSError(f"invalid archive output name: {name!r}")
+            raise _ArchiveNameError(f"invalid archive output name: {name!r}")
 
 
 def _reserve_extracted_path(directory, name, next_suffixes):
@@ -2145,6 +2139,14 @@ def _write_extracted_file(
             path = None
         else:
             return path
+
+
+def _extract_archive_file(directory, name, data, next_suffixes):
+    try:
+        return _write_extracted_file(directory, name, data, next_suffixes)
+    except _ArchiveNameError as exc:
+        sys.stderr.write(f"Failed: {exc}\n")
+        return None
 
 
 def source_angou_decrypt(enc: bytes | memoryview, *, only_names=()):
@@ -2293,12 +2295,16 @@ def extract_pck(
             nm = names[i] or f"file_{i:d}.bin"
             out_name = os.path.basename(_safe_relpath(nm)) or "unknown.bin"
             off, sz = entries[i]
-            _write_extracted_file(
+            if _extract_archive_file(
                 out_dir, out_name, memoryview(dat)[off : off + sz], output_names
-            )
-            ok_cnt += 1
+            ):
+                ok_cnt += 1
+            else:
+                fail_cnt += 1
         sys.stdout.write(f"Extracted files: {ok_cnt:d}\n")
-        return 0
+        if fail_cnt:
+            sys.stderr.write(f"Failed files: {fail_cnt:d}\n")
+        return 1 if fail_cnt else 0
     if not looks_like_siglus_pck(dat):
         sys.stderr.write("Invalid pck\n")
         return 1
@@ -2357,15 +2363,19 @@ def extract_pck(
         and not source_failed
         and int(hdr.get("original_source_header_size", 0) or 0) != 0
     ):
+        source_cnt = 0
         try:
             for name, _start, _end, raw in source_entries:
                 out_name = os.path.basename(_safe_relpath(name)) or "unknown.bin"
+                directory, used_names = out_dir, output_names
                 if separate_key and is_named_filename(out_name, ANGOU_DAT_NAME):
-                    key_dir = os.path.join(out_dir, PCK_KEY_DIR)
-                    _write_extracted_file(key_dir, out_name, raw, key_output_names)
+                    directory = os.path.join(out_dir, PCK_KEY_DIR)
+                    used_names = key_output_names
+                if _extract_archive_file(directory, out_name, raw, used_names):
+                    source_cnt += 1
                 else:
-                    _write_extracted_file(out_dir, out_name, raw, output_names)
-            sys.stdout.write(f"Extracted original sources: {len(source_entries):d}\n")
+                    source_failed = True
+            sys.stdout.write(f"Extracted original sources: {source_cnt:d}\n")
         except Exception as e:
             source_failed = True
             sys.stderr.write(f"Failed to extract original sources: {e}\n")
@@ -2377,11 +2387,14 @@ def extract_pck(
         for name, (offset, size) in zip(scene_names, data_entries):
             out_name = os.path.basename(_safe_relpath(name + ".enc"))
             start = data_start + offset
-            _write_extracted_file(
+            if _extract_archive_file(
                 out_dir, out_name, view[start : start + size], output_names
-            )
-        sys.stdout.write(f"Extracted encrypted scene files: {len(data_entries):d}\n")
-        return 1 if source_failed or dat_txt or decompile else 0
+            ):
+                ok_cnt += 1
+            else:
+                fail_cnt += 1
+        sys.stdout.write(f"Extracted encrypted scene files: {ok_cnt:d}\n")
+        return 1 if source_failed or fail_cnt or dat_txt or decompile else 0
     D = None
     disam_stats = None
     disam_fail_cnt = 0
@@ -2437,13 +2450,23 @@ def extract_pck(
             blob = item.get("blob")
             if decompile:
                 with reserve_lock:
-                    out_path = _reserve_extracted_path(out_dir, out_name, output_names)
+                    try:
+                        out_path = _reserve_extracted_path(
+                            out_dir, out_name, output_names
+                        )
+                    except _ArchiveNameError as exc:
+                        sys.stderr.write(f"Failed: {exc}\n")
+                        fail_cnt += 1
+                        continue
             else:
                 if not blob or not scn_structure_valid(blob):
                     sys.stderr.write(f"Failed: {out_name} (scene decode failed)\n")
                     fail_cnt += 1
                     continue
-                out_path = _write_extracted_file(out_dir, out_name, blob, output_names)
+                out_path = _extract_archive_file(out_dir, out_name, blob, output_names)
+                if out_path is None:
+                    fail_cnt += 1
+                    continue
                 ok_cnt += 1
             if D:
                 yield {

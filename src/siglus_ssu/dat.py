@@ -20,6 +20,7 @@ from .native_ops import (
 from .common import (
     hx,
     fmt_ts,
+    format_value,
     content_digest,
     I32_STRUCT,
     I32_PAIR_STRUCT,
@@ -397,7 +398,7 @@ def _pack_context_bytes(context):
     if not context:
         return b""
     section = "\n\n---- pack_context ----" + "".join(
-        f"\n{key}: {value!r}"
+        f"\n{key}: {format_value(value)}"
         for key, value in context.items()
         if key != "_global_elements"
     )
@@ -462,19 +463,19 @@ def _write_dat_txt(
         lines.append(f"---- {key} ----")
         values = (meta.get("raw_names") or {}).get(key, meta.get(key)) or []
         for idx, value in enumerate(values):
-            lines.append(f"[{idx:d}] {value!r}")
+            lines.append(f"[{idx:d}] {format_value(value)}")
     if pack_bytes is None:
         pack_bytes = _pack_context_bytes(bundle["pack_context"])
     header = "\n".join(lines).replace("\n", "\r\n").encode("utf-8")
     lines = ["", "", "---- str_list (xor utf16le) ----"]
     for i, s in enumerate(str_list or []):
-        lines.append(f"[{i:d}] {s!r}")
+        lines.append(f"[{i:d}] {format_value(s)}")
     lines.append("")
     lines.append("---- namae_list ----")
     for idx, sid in enumerate(meta["namae_list"]):
         text = str_list[sid] if 0 <= sid < len(str_list) else None
         lines.append(
-            f"[{idx:d}] str[{sid:d}] {repr(text) if text is not None else ''}".rstrip()
+            f"[{idx:d}] str[{sid:d}] {format_value(text) if text is not None else ''}".rstrip()
         )
     lines.append("")
     lines.append("---- read_flag_list ----")
@@ -483,11 +484,11 @@ def _write_dat_txt(
     lines.append("")
     lines.append("---- label_list ----")
     for i, ofs in enumerate(label_list):
-        lines.append(f"L{i:d} = {ofs:08X}")
+        lines.append(f"L{i:d} = {ofs & 0xFFFFFFFF:08X}")
     lines.append("")
     lines.append("---- z_label_list ----")
     for i, ofs in enumerate(z_label_list):
-        lines.append(f"Z{i:d} = {ofs:08X}")
+        lines.append(f"Z{i:d} = {ofs & 0xFFFFFFFF:08X}")
     used = [(0, min(C.SCN_HDR_SIZE, len(blob)))]
     used.extend(
         (start, end)
@@ -587,8 +588,8 @@ def process_dat_output_items(
             largest = max(sizes, default=0)
             if largest * workers > sum(sizes) and 2 * largest <= byte_limit:
                 index = sizes.index(largest)
-                if index >= workers:
-                    preview = deque(islice(source, index + 1))
+                preview = deque(islice(source, index + 1)) if index >= workers else ()
+                if preview:
                     item = preview[-1]
                     priority = (
                         item,
@@ -790,18 +791,18 @@ def process_dat_output_items(
 
 
 def _write_dat_disassembly(dat_path, blob, out_dir, stats):
+    write_status(f"Disassembling {os.path.basename(str(dat_path))} ...")
+    started = time.perf_counter()
     try:
-        name = os.path.basename(str(dat_path))
-        write_status(f"Disassembling {name} ...")
-        started = time.perf_counter()
         bundle = dat_disassembly_bundle(blob, dat_path, with_trace=False)
         if bundle is None:
-            return None
+            raise ValueError("scene data could not be parsed")
         out_path = _write_dat_txt(dat_path, blob, out_dir, stats, bundle)
-        add_elapsed_seconds(stats, "disassembly_seconds", time.perf_counter() - started)
-        return out_path
-    except Exception:
+    except Exception as exc:
+        sys.stderr.write(f"failed to disassemble {dat_path}: {exc}\n")
         return None
+    add_elapsed_seconds(stats, "disassembly_seconds", time.perf_counter() - started)
+    return out_path
 
 
 def read_validated_scn_header(blob):
@@ -1237,19 +1238,19 @@ def dat(path, blob: bytes, disam_out_dir=None) -> int:
     if sp:
         pv = sp[: C.MAX_LIST_PREVIEW]
         print(
-            f"scn_prop_names (preview): {', '.join([repr(s) for s in pv]) + (' ...' if len(sp) > len(pv) else '')}"
+            f"scn_prop_names (preview): {', '.join(map(format_value, pv)) + (' ...' if len(sp) > len(pv) else '')}"
         )
     sc = (meta.get("raw_names") or {}).get("scn_cmd_names") or []
     if sc:
         pv = sc[: C.MAX_LIST_PREVIEW]
         print(
-            f"scn_cmd_names (preview): {', '.join([repr(s) for s in pv]) + (' ...' if len(sc) > len(pv) else '')}"
+            f"scn_cmd_names (preview): {', '.join(map(format_value, pv)) + (' ...' if len(sc) > len(pv) else '')}"
         )
     cp = (meta.get("raw_names") or {}).get("call_prop_names") or []
     if cp:
         pv = cp[: C.MAX_LIST_PREVIEW]
         print(
-            f"call_prop_names (preview): {', '.join([repr(s) for s in pv]) + (' ...' if len(cp) > len(pv) else '')}"
+            f"call_prop_names (preview): {', '.join(map(format_value, pv)) + (' ...' if len(cp) > len(pv) else '')}"
         )
     print()
     print_sections(secs, len(blob))
@@ -1310,7 +1311,7 @@ def analyze_gameexe_dat(path, explicit_angou: str = ""):
         path = resolve_read_path(path, kind="file")
     except (FileNotFoundError, NotADirectoryError):
         sys.stderr.write(f"not found: {path}\n")
-        return 2
+        return 1
     blob = read_bytes(path)
     st = read_file_stat(path)
     print("==== Analyze ====")
@@ -1358,9 +1359,9 @@ def compare_gameexe_dat(p1, p2, explicit_angou: str = ""):
     try:
         p1 = resolve_read_path(p1, kind="file")
         p2 = resolve_read_path(p2, kind="file")
-    except (FileNotFoundError, NotADirectoryError):
-        sys.stderr.write("not found\n")
-        return 2
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        sys.stderr.write(f"not found: {exc.filename or exc}\n")
+        return 1
     validate_input_paths([p1, p2], allow_same_file=True)
     b1 = read_bytes(p1)
     b2 = read_bytes(p2)
@@ -1426,7 +1427,7 @@ def compare_dat(
             v1 = a[i] if i < len(a) else None
             v2 = b[i] if i < len(b) else None
             if v1 != v2:
-                print(f"  [{i:d}] {v1!r} -> {v2!r}")
+                print(f"  [{i:d}] {format_value(v1)} -> {format_value(v2)}")
 
     _cmp_list(
         "scn_prop_names",

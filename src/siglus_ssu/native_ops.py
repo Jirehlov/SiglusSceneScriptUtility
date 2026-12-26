@@ -237,6 +237,7 @@ def disassemble_scn_bytes_native(
                 "scn_cmd_list",
                 "scn_cmd_names",
                 "cmd_label_list",
+                "read_flag_list",
             )
         }
     result = native_accel.disassemble_scn_bytes(

@@ -1363,7 +1363,7 @@ def main(argv):
         return 2
     if not os.path.isfile(in_path):
         sys.stderr.write(f"not found: {in_path}\n")
-        return 2
+        return 1
     explicit_out_path = ""
     if output_given:
         explicit_out_path = os.path.abspath(str(args.output or ""))

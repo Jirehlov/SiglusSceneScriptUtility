@@ -1,5 +1,5 @@
 from . import const as C
-from .common import read_i32_le, append_diff, print_limited_diffs
+from .common import append_diff, format_value, print_limited_diffs, read_i32_le
 from .native_ops import xor_cycle_inplace, lzss_unpack
 
 
@@ -134,7 +134,7 @@ def cgm(blob):
     n = C.MAX_LIST_PREVIEW
     for i, (name, flag, cec, codes) in enumerate(es[:n]):
         print(
-            f"[{i:d}] flag_no={flag:d} code_exist_cnt={cec:d} code={codes[0]:d},{codes[1]:d},{codes[2]:d},{codes[3]:d},{codes[4]:d} name={name!r}"
+            f"[{i:d}] flag_no={flag:d} code_exist_cnt={cec:d} code={codes[0]:d},{codes[1]:d},{codes[2]:d},{codes[3]:d},{codes[4]:d} name={format_value(name)}"
         )
     if len(es) > n:
         print(f"... ({len(es) - n:d} entries omitted)")
@@ -168,7 +168,9 @@ def compare_cgm(b1, b2):
             diffs.append(f"entry[{i:d}]: present -> <missing>")
             continue
         if ea[i] != eb[i]:
-            diffs.append(f"entry[{i:d}]: {ea[i]!r} -> {eb[i]!r}")
+            diffs.append(
+                f"entry[{i:d}]: {format_value(ea[i])} -> {format_value(eb[i])}"
+            )
         if len(diffs) > 5000:
             break
     return print_limited_diffs(

@@ -376,7 +376,7 @@ def disassemble_scn_bytes(
                 command_ranges[i] = target
             result = _apply(opname, label_id=lid)
             if render_text:
-                dest = f" -> {target:08X}" if target is not None else ""
+                dest = f" -> {target & 0xFFFFFFFF:08X}" if target is not None else ""
                 cond_expr = result.get("_cond")
                 cond_s = f" ; cond={cond_expr}" if cond_expr else ""
                 out.append(f"{ofs:08X}: {opname} L{lid:d}{dest}{cond_s}")
@@ -403,7 +403,7 @@ def disassemble_scn_bytes(
             target = _label_target(lid)
             result = _apply(opname, label_id=lid, arg_layout=arg_forms)
             if render_text:
-                dest = f" -> {target:08X}" if target is not None else ""
+                dest = f" -> {target & 0xFFFFFFFF:08X}" if target is not None else ""
                 gosub_exprs = result.get("_arg_exprs", [])
                 gosub_kw = "gosub" if op == cd_gosub else "gosubstr"
                 gosub_ss = (

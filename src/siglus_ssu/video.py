@@ -86,7 +86,7 @@ _OUTER_TEMPLATE = (
     0,
     0,
     0,
-    33333,
+    0,
     0,
     0,
     1,
@@ -416,13 +416,14 @@ def build_omv_from_ogv(ogv_path, out_omv_path, *, exclusive, mode=None, flags_hi
         theora_info, table_a, table_b, expected_digest = _index_ogv(
             source, theora_serial, flags_hi24
         )
-        pic_w, pic_h = theora_info[4:]
+        fps_num, fps_den, _, _, pic_w, pic_h = theora_info
         dword_28 = 2 if mode is None else int(mode)
         pic_h2 = pic_h * 3 // 4 if dword_28 == 1 else pic_h
         header = _build_outer_header(
             dword_28=int(dword_28),
             dword_2c=int(pic_w),
             qword_30=int(pic_h2),
+            dword_3c=1_000_000 * fps_den // fps_num if fps_num else 0,
             dword_40=int(theora_serial),
             dword_4c=len(table_a),
             dword_50=len(table_b),
@@ -547,11 +548,14 @@ def _fill_tablea_backlinks(entries):
         entries[index] = entry._replace(back_link=back_link)
 
 
-def _build_outer_header(*, dword_28, dword_2c, qword_30, dword_40, dword_4c, dword_50):
+def _build_outer_header(
+    *, dword_28, dword_2c, qword_30, dword_3c, dword_40, dword_4c, dword_50
+):
     arr = list(_OUTER_TEMPLATE)
     arr[10] = int(dword_28) & 4294967295
     arr[11] = int(dword_2c) & 4294967295
     arr[12] = int(qword_30) & 4294967295
+    arr[15] = int(dword_3c) & 4294967295
     arr[16] = int(dword_40) & 4294967295
     arr[19] = int(dword_4c) & 4294967295
     arr[20] = int(dword_50) & 4294967295
@@ -559,8 +563,6 @@ def _build_outer_header(*, dword_28, dword_2c, qword_30, dword_40, dword_4c, dwo
 
 
 def _parse_tablea(buf):
-    if len(buf) % 28:
-        raise ValueError("OMV: invalid tableA size")
     return tuple(
         TableAEntry(
             int(page_no),
@@ -579,8 +581,6 @@ def _parse_tablea(buf):
 
 
 def _parse_tableb(buf):
-    if len(buf) % 32:
-        raise ValueError("OMV: invalid tableB size")
     return tuple(
         TableBEntry(
             int(seq),

@@ -110,7 +110,8 @@ def main(argv):
     try:
         in_path = resolve_read_path(args[0])
     except (FileNotFoundError, NotADirectoryError):
-        return 2
+        sys.stderr.write(f"not found: {args[0]}\n")
+        return 1
     is_dir = os.path.isdir(in_path)
     if gei:
         from . import GEI
@@ -120,7 +121,8 @@ def main(argv):
         if is_dir:
             in_path = find_named_path(in_path, "Gameexe.dat")
             if not in_path:
-                return 2
+                sys.stderr.write(f"Gameexe.dat not found: {args[0]}\n")
+                return 1
         try:
             out_path = GEI.restore_gameexe_ini(
                 in_path, out_dir, explicit_angou=explicit_angou

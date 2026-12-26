@@ -192,6 +192,30 @@ def quote_ss_text(text):
     return f'"{s}"'
 
 
+_ESCAPED_TEXT = re.compile(rf"[\\{C.UNICODE_NONPRINTING_RANGES}]+")
+
+
+def format_value(value):
+    if isinstance(value, str):
+        text = _ESCAPED_TEXT.sub(
+            lambda match: match[0].encode("unicode_escape").decode("ascii"), value
+        )
+        if "'" not in text:
+            return f"'{text}'"
+        if '"' not in text:
+            return f'"{text}"'
+        return "'" + text.replace("'", "\\'") + "'"
+    if isinstance(value, list):
+        return f"[{', '.join(map(format_value, value))}]"
+    if isinstance(value, tuple):
+        items = ", ".join(map(format_value, value))
+        return f"({items},)" if len(value) == 1 else f"({items})"
+    if isinstance(value, dict):
+        items = (f"{format_value(k)}: {format_value(v)}" for k, v in value.items())
+        return "{" + ", ".join(items) + "}"
+    return repr(value)
+
+
 def normalize_atom(a):
     a = a if isinstance(a, dict) else {}
     return {
@@ -1264,7 +1288,7 @@ def new_expression_state(
                         ret_form = array_result_form(parent_form)
                         if ret_form is None or idx + 1 >= len(items):
                             break
-                        if int(items[idx + 1].get("form", -1)) != int(fm_int):
+                        if items[idx + 1].get("form") != fm_int:
                             break
                         if command_matches is None and idx + 1 == len(items) - 1:
                             return {"ret_form": ret_form, "path": dict(reversed(path))}
@@ -1686,40 +1710,29 @@ def new_expression_state(
     )
 
 
-def find_siglus_engine_exe(base_dir: str) -> str:
+def find_siglus_engine_exes(base_dir: str) -> list[str]:
     try:
         _, entries = read_directory(base_dir)
     except (FileNotFoundError, NotADirectoryError):
-        return ""
-    exact = [
-        entry.path
+        return []
+    paths = [
+        _safe_abspath(entry.path)
         for entry in entries
-        if windows_filename_key(entry.name) == "siglusengine.exe" and entry.is_file()
+        if (name := windows_filename_key(entry.name)).startswith("siglusengine")
+        and name.endswith(".exe")
+        and entry.is_file()
     ]
-    if exact:
-        exact.sort(
-            key=lambda path: (os.path.basename(path) != "SiglusEngine.exe", path)
-        )
-        validate_input_paths(exact, warn_only=True)
-        return _safe_abspath(exact[0])
-    cands = []
-    for entry in entries:
-        cf = windows_filename_key(entry.name)
-        if (not cf.startswith("siglusengine")) or (not cf.endswith(".exe")):
-            continue
-        if entry.is_file():
-            cands.append(_safe_abspath(entry.path))
-    if not cands:
-        return ""
-    cands.sort(
-        key=lambda p: (
-            len(os.path.basename(p)),
-            windows_filename_key(os.path.basename(p)),
-            os.path.basename(p),
-        )
-    )
-    validate_input_paths(cands, warn_only=True)
-    return cands[0]
+
+    def priority(path):
+        name = os.path.basename(path)
+        key = windows_filename_key(name)
+        return len(name), key, name != "SiglusEngine.exe", name
+
+    paths.sort(key=priority)
+    selected = {}
+    for path in validate_input_paths(paths, warn_only=True):
+        selected.setdefault(windows_filename_key(path), path)
+    return list(selected.values())
 
 
 def parse_pe32_layout(b: bytes):
@@ -2670,17 +2683,18 @@ def iter_directory_key_paths(directory, *, warn_key_errors=False):
     for kind, finder in (
         ("angou_dat", partial(find_angou_dat, warn_key_errors=warn_key_errors)),
         ("key_txt", partial(find_named_path, target_name=KEY_TXT_NAME)),
-        ("siglusengine_exe", find_siglus_engine_exe),
+        ("siglusengine_exe", find_siglus_engine_exes),
     ):
         try:
-            path = finder(directory)
+            found = finder(directory)
         except OSError as exc:
             if not warn_key_errors:
                 raise
             sys.stderr.write(f"warning: {exc}\n")
             continue
-        if path:
-            yield kind, path
+        for path in [found] if isinstance(found, str) else found:
+            if path:
+                yield kind, path
 
 
 def iter_exe_el_sources(
@@ -3450,7 +3464,7 @@ def exe_angou_element(angou_bytes: bytes) -> bytes:
 
 
 def diff_kv(k, a, b):
-    return f"{k}: {a!r} -> {b!r}"
+    return f"{k}: {format_value(a)} -> {format_value(b)}"
 
 
 def build_source_angou_layout(smd5_code, lzsz):

@@ -704,15 +704,7 @@ def decode_nwa_to_pcm_bytes(data: bytes) -> Tuple[bytes, NWAHeader]:
     if len(data) < table_end:
         raise EOFError("NWA table truncated")
     if native_accel is not None and not _runtime._LEGACY_FULL:
-        pcm = native_accel.nwa_decode_pcm(data)
-        if not isinstance(pcm, (bytes, bytearray, memoryview)):
-            raise TypeError("native_accel.nwa_decode_pcm returned non-bytes")
-        pcm_b = bytes(pcm)
-        if len(pcm_b) != h.original_size:
-            raise ValueError(
-                f"native_accel.nwa_decode_pcm size mismatch: got={len(pcm_b)} expected={h.original_size}"
-            )
-        return pcm_b, h
+        return native_accel.nwa_decode_pcm(data), h
     offsets = struct.unpack_from(f"<{unit_cnt}I", data, table_off)
     mv = memoryview(data)
     out = bytearray()

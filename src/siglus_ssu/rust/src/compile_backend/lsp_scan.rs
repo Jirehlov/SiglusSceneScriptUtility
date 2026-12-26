@@ -931,6 +931,7 @@ fn scan_document<'a>(
     let mut lex = match lex_scene_text::<true>(
         &scene.text,
         &ia_data.codes.la,
+        std::mem::take(&mut ca.macro_ends),
         ca.sidecar.then_some(scene.source_map.as_slice()),
         origins.as_deref().filter(|_| read_flags),
         document.then_some(&mut token_texts),
@@ -980,6 +981,7 @@ fn scan_document<'a>(
                             &ia_data,
                             Vec::new(),
                             lex.label_list.len(),
+                            &lex.expanded_lines,
                             call_property_names,
                             read_flag_atoms.as_mut(),
                         )

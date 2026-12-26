@@ -50,6 +50,7 @@ _G00_TYPE_DESC = {
 }
 _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg")
 _JPEG_SUFFIXES = (".jpg", ".jpeg")
+_PNG_GREY_SCALES = {"L;2": 85, "L;4": 17}
 _SIMPLE_G00_TYPES = (0, 1, 3)
 _SIMPLE_EXT = {0: ".png", 1: ".png", 3: ".jpeg"}
 _SIMPLE_COMP = {0: "LZSS32", 1: "LZSS"}
@@ -388,13 +389,17 @@ def extract_outputs(path, out, trim):
 
 def publish_output(dst, parts, check, writer):
     if parts:
-        mode = "w" if isinstance(parts[0], str) else "wb"
-        encoding = "utf-8" if mode == "w" else None
+        is_text = isinstance(parts[0], str)
+        options = {"encoding": "utf-8", "newline": "\r\n"} if is_text else {}
         try:
             with (
                 writer,
                 open_atomic_output(
-                    dst, mode, exclusive=True, sync=False, encoding=encoding
+                    dst,
+                    "w" if is_text else "wb",
+                    exclusive=True,
+                    sync=False,
+                    **options,
                 ) as output,
             ):
                 output.writelines(parts)
@@ -512,9 +517,11 @@ def run_extract(inp, out_dir, trim: bool = False):
     try:
         fs = iter_g00(inp)
     except (FileNotFoundError, NotADirectoryError):
-        return 2
+        print(f"[!] input not found: {inp}", file=sys.stderr)
+        return 1
     if not fs:
-        return 2
+        print(f"[!] no .g00 files found: {inp}", file=sys.stderr)
+        return 1
     try:
         _validate_extract_outputs(fs)
     except (EOFError, OSError, ValueError, struct.error) as exc:
@@ -544,11 +551,41 @@ def _is_jpeg_file(p: Path) -> bool:
     return ascii_lower(p.suffix) in _JPEG_SUFFIXES
 
 
+def _png16_rgba(source, key):
+    if isinstance(key, tuple):
+        with Image.open(source.fp, formats=["PNG"]) as low:
+            low.tile[0] = low.tile[0]._replace(args="RGB;16L")
+            low.info["transparency"] = tuple(value & 255 for value in key)
+            low_alpha = low.convert("RGBA").getchannel("A")
+        high = source
+        high.info["transparency"] = tuple(value >> 8 for value in key)
+    else:
+        samples = source.tobytes("raw", "I;16B")
+        low = Image.frombytes("L", source.size, samples[1::2])
+        low_alpha = low.point(lambda value: 0 if value == key & 255 else 255)
+        high = Image.frombytes("L", source.size, samples[::2])
+        high.info["transparency"] = key >> 8
+    rgba = high.convert("RGBA")
+    rgba.putalpha(ImageChops.lighter(rgba.getchannel("A"), low_alpha))
+    return rgba
+
+
 def _load_image_bgra(p: Path):
     need_pil()
     p = Path(resolve_read_path(p, kind="file"))
-    with Image.open(p) as img:
-        rgba = img.convert("RGBA")
+    with Image.open(p) as source:
+        key = source.info.get("transparency")
+        raw_mode = (
+            source.tile[0][3] if source.format == "PNG" and key is not None else None
+        )
+        if raw_mode in ("I;16B", "RGB;16B"):
+            rgba = _png16_rgba(source, key)
+        elif source.mode in ("I", "I;16"):
+            rgba = source.point(lambda value: value / 256).convert("L").convert("RGBA")
+        else:
+            if raw_mode in _PNG_GREY_SCALES:
+                source.info["transparency"] = key * _PNG_GREY_SCALES[raw_mode]
+            rgba = source.convert("RGBA")
         w, h = rgba.size
         return rgba.tobytes("raw", "BGRA"), w, h
 
@@ -786,7 +823,7 @@ def _official_type2_group_chips(tiles):
                     bbox[2] = max(bbox[2], x1)
                     bbox[3] = max(bbox[3], y1)
     if bbox is None:
-        bbox = [0, 0, 0, 0]
+        bbox = [-1, -1, -1, -1]
     return chips, tuple(bbox)
 
 
@@ -971,7 +1008,9 @@ def _parse_json_rect(obj, field_name: str):
 
 def _load_type2_layout_json(config_path: Path, default_source_hint: Path | None = None):
     try:
-        with open_read(config_path, mode="r", encoding="utf-8", errors="replace") as f:
+        with open_read(
+            config_path, mode="r", encoding="utf-8-sig", errors="replace"
+        ) as f:
             text = _strip_json_comments(f.read())
         obj = json.loads(text)
     except ValueError as exc:
@@ -1484,7 +1523,9 @@ def _run_compose_file(ip: Path, out_arg, type_opt, refer_arg=None):
             raise ValueError("json input is only accepted with --type 2")
         base_name, cut_idx = _layout_base_name(ip), None
     else:
-        return 2
+        raise ValueError(
+            f"unsupported input type (expected PNG, JPEG or a Type 2 layout): {ip}"
+        )
     base_path = _resolve_refer_base(refer_arg, base_name) if do_update else None
     out_path = (
         base_path
@@ -1543,7 +1584,7 @@ def _run_compose_dir(ip: Path, out_arg, type_opt, refer_arg=None):
         if entry.is_file() and _is_image_file(Path(entry.path))
     ]
     if not imgs:
-        return 2
+        raise ValueError(f"no PNG or JPEG files found: {ip}")
     validate_input_paths(imgs)
     groups = {}
     for p in imgs:
@@ -1613,7 +1654,8 @@ def run_compose(inp: str, out_arg, type_opt, refer_arg=None):
     try:
         ip = Path(resolve_read_path(inp))
     except (FileNotFoundError, NotADirectoryError):
-        return 2
+        print(f"[!] input not found: {inp}", file=sys.stderr)
+        return 1
     return (
         _run_compose_file(ip, out_arg, type_opt, refer_arg)
         if ip.is_file()
