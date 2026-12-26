@@ -46,9 +46,9 @@ enum CompileStep<'a, 'src> {
     Statements(std::slice::Iter<'a, AstNode<'src>>),
     Expression(&'a AstNode<'src>, bool),
     ElementExpression(&'a AstNode<'src>, bool),
-    Element(&'a ElementPart<'src>, &'a AstNode<'src>),
+    Element(&'a ElementPart<'src>),
     ElementEnd(&'a AstNode<'src>, bool),
-    ElementCommand(&'a ElementPart<'src>, &'a AstNode<'src>),
+    ElementCommand(&'a ElementPart<'src>),
     Property(&'a FormSpec<'src>, i32),
     DeclareProperty(i32, i32),
     Parameters(std::slice::Iter<'a, super::ast::Parameter<'src>>),
@@ -74,11 +74,8 @@ enum CompileStep<'a, 'src> {
 }
 
 impl<'a> BytecodeBuilder<'a> {
-    fn error(code: &'static str, node: &AstNode<'_>) -> Result<(), BsError> {
-        Err(BsError {
-            code,
-            line: node.line,
-        })
+    fn error(code: &'static str, line: usize) -> Result<(), BsError> {
+        Err(BsError { code, line })
     }
 
     fn push_u8(&mut self, value: i32) {
@@ -413,7 +410,7 @@ impl<'a> BytecodeBuilder<'a> {
                         element_type,
                     } = &node.payload
                     else {
-                        return Self::error("TNMSERR_BS_NEED_VALUE", node);
+                        return Self::error("TNMSERR_BS_NEED_VALUE", node.line);
                     };
                     if *element_type == self.codes.element_type.command
                         && let Some(element) = elements.last()
@@ -444,7 +441,7 @@ impl<'a> BytecodeBuilder<'a> {
                         {
                             pending.push(CompileStep::Byte(self.codes.cd.property));
                         }
-                        pending.push(CompileStep::Element(element, node));
+                        pending.push(CompileStep::Element(element));
                     }
                 }
                 CompileStep::ElementEnd(node, need_value) => {
@@ -482,11 +479,11 @@ impl<'a> BytecodeBuilder<'a> {
                         {
                             self.push_u8(self.codes.cd.property);
                         } else {
-                            return Self::error("TNMSERR_BS_NEED_VALUE", node);
+                            return Self::error("TNMSERR_BS_NEED_VALUE", node.line);
                         }
                     }
                 }
-                CompileStep::Element(element, node) => {
+                CompileStep::Element(element) => {
                     self.push_u8(self.codes.cd.push);
                     self.push_form(self.codes.forms.int.code);
                     self.push_i32(if element.name.is_some() {
@@ -496,7 +493,7 @@ impl<'a> BytecodeBuilder<'a> {
                     });
                     if element.name.is_some() {
                         if element.element_type == self.codes.element_type.command {
-                            pending.push(CompileStep::ElementCommand(element, node));
+                            pending.push(CompileStep::ElementCommand(element));
                             for argument in element.args.args.iter().rev() {
                                 let form = argument.value.temp_form;
                                 pending.push(CompileStep::Expression(
@@ -509,7 +506,7 @@ impl<'a> BytecodeBuilder<'a> {
                         pending.push(CompileStep::Expression(index, true));
                     }
                 }
-                CompileStep::ElementCommand(element, node) => {
+                CompileStep::ElementCommand(element) => {
                     let mut argument_count = element.args.args.len();
                     let ia_data = self.ia_data;
                     let missing = ia_data
@@ -535,7 +532,7 @@ impl<'a> BytecodeBuilder<'a> {
                         self.push_u8(self.codes.cd.push);
                         self.push_form(form);
                         if form != self.codes.forms.int.code {
-                            return Self::error("TNMSERR_BS_ILLEGAL_DEFAULT_ARG", node);
+                            return Self::error("TNMSERR_BS_ILLEGAL_DEFAULT_ARG", element.line);
                         }
                         self.push_i32(argument.def_int);
                         argument_count += 1;
@@ -595,7 +592,7 @@ impl<'a> BytecodeBuilder<'a> {
                     }
                     AstPayload::ExpressionList { values, .. } => {
                         if !need_value {
-                            return Self::error("TNMSERR_BS_NEED_REFERENCE", node);
+                            return Self::error("TNMSERR_BS_NEED_REFERENCE", node.line);
                         }
                         pending.extend(
                             values
@@ -606,19 +603,19 @@ impl<'a> BytecodeBuilder<'a> {
                     }
                     AstPayload::Goto { kind, target, args } => {
                         if !need_value {
-                            return Self::error("TNMSERR_BS_NEED_REFERENCE", node);
+                            return Self::error("TNMSERR_BS_NEED_REFERENCE", node.line);
                         }
                         pending.push(CompileStep::Gosub(*kind, target, args, true));
                     }
                     AstPayload::Literal { atom } => {
                         if !need_value {
-                            return Self::error("TNMSERR_BS_NEED_REFERENCE", node);
+                            return Self::error("TNMSERR_BS_NEED_REFERENCE", node.line);
                         }
                         self.compile_literal(atom, node.form);
                     }
                     AstPayload::Unary { operators, value } => {
                         if !need_value {
-                            return Self::error("TNMSERR_BS_NEED_REFERENCE", node);
+                            return Self::error("TNMSERR_BS_NEED_REFERENCE", node.line);
                         }
                         pending.push(CompileStep::Unary(operators, self.dereference(value.form)));
                         pending.push(CompileStep::Expression(value, true));
@@ -630,7 +627,7 @@ impl<'a> BytecodeBuilder<'a> {
                         ..
                     } => {
                         if !need_value {
-                            return Self::error("TNMSERR_BS_NEED_REFERENCE", node);
+                            return Self::error("TNMSERR_BS_NEED_REFERENCE", node.line);
                         }
                         pending.push(CompileStep::Binary(
                             self.dereference(left.form),
@@ -731,7 +728,7 @@ impl<'a> BytecodeBuilder<'a> {
                                 } else {
                                     "TNMSERR_BS_BREAK_NO_LOOP"
                                 },
-                                node,
+                                node.line,
                             );
                         };
                         self.push_u8(self.codes.cd.goto);

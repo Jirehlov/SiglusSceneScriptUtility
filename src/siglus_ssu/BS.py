@@ -564,53 +564,10 @@ def build_scn_dat(out_scn):
 
 
 class BS:
-    def error(s, code, atom):
+    def error(s, code, line):
         s.error_code = code
-        s.error_line = int((atom or {}).get("line", 0) or 0)
+        s.error_line = int(line or 0)
         return False
-
-    def _first_atom(s, node):
-        pending = [node]
-        while pending:
-            node = pending.pop()
-            if isinstance(node, dict):
-                a = node.get("atom")
-                if isinstance(a, dict):
-                    return a
-                keys = (
-                    "Literal",
-                    "label",
-                    "z_label",
-                    "Goto",
-                    "name",
-                    "opr",
-                    "exp",
-                    "exp_1",
-                    "exp_2",
-                    "smp_exp",
-                    "elm_exp",
-                    "elm_list",
-                )
-                pending.extend(
-                    value for key, value in reversed(node.items()) if key not in keys
-                )
-                pending.extend(node[key] for key in reversed(keys) if key in node)
-            elif isinstance(node, list):
-                pending.extend(reversed(node))
-        return None
-
-    def _last_atom(s, node):
-        pending = [node]
-        while pending:
-            node = pending.pop()
-            if isinstance(node, dict):
-                a = node.get("atom")
-                if isinstance(a, dict):
-                    return a
-                pending.extend(node.values())
-            elif isinstance(node, list):
-                pending.extend(node)
-        return None
 
     def _bs_write_cd_nl(s, node_line):
         s.out_scn["scn"].push_u8(C.CD_NL)
@@ -894,7 +851,9 @@ class BS:
         if cont is None:
             return True
         if not s.loop_label:
-            return s.error("TNMSERR_BS_CONTINUE_NO_LOOP", cont["Continue"]["atom"])
+            return s.error(
+                "TNMSERR_BS_CONTINUE_NO_LOOP", cont["Continue"]["atom"]["line"]
+            )
         label_no = s.loop_label[-1].get("Continue", 0)
         s.out_scn["scn"].push_u8(C.CD_GOTO)
         s.out_scn["scn"].push_i32(label_no)
@@ -904,7 +863,7 @@ class BS:
         if brk is None:
             return True
         if not s.loop_label:
-            return s.error("TNMSERR_BS_BREAK_NO_LOOP", brk["Break"]["atom"])
+            return s.error("TNMSERR_BS_BREAK_NO_LOOP", brk["Break"]["atom"]["line"])
         label_no = s.loop_label[-1].get("Break", 0)
         s.out_scn["scn"].push_u8(C.CD_GOTO)
         s.out_scn["scn"].push_i32(label_no)
@@ -1045,7 +1004,7 @@ class BS:
             if nt not in (C.NT_EXP_OPR1, C.NT_EXP_OPR2):
                 return False
             if not need_value:
-                return s.error("TNMSERR_BS_NEED_REFERENCE", node["opr"]["atom"])
+                return s.error("TNMSERR_BS_NEED_REFERENCE", node["node_line"])
             if not visited:
                 pending.append((node, True, True))
                 if nt == C.NT_EXP_OPR2:
@@ -1075,7 +1034,7 @@ class BS:
         if nt == C.NT_SMP_ELM_EXP:
             return (yield (s.bs_elm_exp, smp_exp["elm_exp"], need_value))
         if not need_value:
-            return s.error("TNMSERR_BS_NEED_REFERENCE", s._first_atom(smp_exp))
+            return s.error("TNMSERR_BS_NEED_REFERENCE", smp_exp["node_line"])
         if nt == C.NT_SMP_GOTO:
             return (yield (s.bs_goto, smp_exp["Goto"], True))
         if nt == C.NT_SMP_EXP_LIST:
@@ -1142,7 +1101,7 @@ class BS:
                         else:
                             return s.error(
                                 "TNMSERR_BS_ILLEGAL_DEFAULT_ARG",
-                                element["name"]["atom"],
+                                element["name"]["atom"]["line"],
                             )
                         s.out_scn["default_arg_fills"] = (
                             int(s.out_scn.get("default_arg_fills", 0) or 0) + 1
@@ -1239,7 +1198,7 @@ class BS:
             elif nf in (C.FM_INTREF, C.FM_STRREF, C.FM_INTLISTREF, C.FM_STRLISTREF):
                 s.out_scn["scn"].push_u8(C.CD_PROPERTY)
             else:
-                return s.error("TNMSERR_BS_NEED_VALUE", s._last_atom(elm_list))
+                return s.error("TNMSERR_BS_NEED_VALUE", elm_exp["node_line"])
         return True
 
     def bs_literal(s, Literal):

@@ -384,7 +384,7 @@ fn format_path_error(path: &Path, error: std::io::Error) -> String {
     if error.kind() == std::io::ErrorKind::NotFound {
         format!("[Errno 2] No such file or directory: '{}'", path.display())
     } else {
-        error.to_string()
+        format!("{error}: '{}'", path.display())
     }
 }
 
@@ -1490,14 +1490,22 @@ fn link_compiled_scenes<'a, const FULL_STATS: bool>(
                     Ok(())
                 },
             )?;
-            Ok(window.map(|(first, last)| (last - first).as_secs_f64()))
+            Ok::<_, String>(window.map(|(first, last)| (last - first).as_secs_f64()))
         });
-        produce(&mut |key, scene| {
-            tx.send((key, scene))
-                .map_err(|_| "scene linker closed".to_string())
-        })?;
+        let mut send_failed = false;
+        let produced = produce(&mut |key, scene| {
+            tx.send((key, scene)).map_err(|_| {
+                send_failed = true;
+                "scene linker closed".to_string()
+            })
+        });
         drop(tx);
-        linker.join().expect("scene linker panicked")
+        let linked = linker.join().expect("scene linker panicked");
+        match (produced, linked) {
+            (Err(compile), Err(link)) if !send_failed => Err(format!("{compile}\n{link}")),
+            (Err(error), Ok(_)) => Err(error),
+            (_, result) => result,
+        }
     })
 }
 

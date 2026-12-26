@@ -1101,10 +1101,10 @@ impl<'a, 'data: 'a> SemanticSession<'a, 'data> {
                                     analyze_node(condition, &mut condition_selection)
                                 )
                             );
-                            if condition_selection {
+                            if !self.analyzer.is_int(condition_form) {
                                 return (
                                     self.analyzer.fail(
-                                        "TNMSERR_MA_SEL_CANNOT_USE_IN_COND",
+                                        "TNMSERR_MA_IF_COND_IS_NOT_INT",
                                         branch.line,
                                         None,
                                     ),
@@ -1112,10 +1112,10 @@ impl<'a, 'data: 'a> SemanticSession<'a, 'data> {
                                     self,
                                 );
                             }
-                            if !self.analyzer.is_int(condition_form) {
+                            if condition_selection {
                                 return (
                                     self.analyzer.fail(
-                                        "TNMSERR_MA_IF_COND_IS_NOT_INT",
+                                        "TNMSERR_MA_SEL_CANNOT_USE_IN_COND",
                                         branch.line,
                                         None,
                                     ),

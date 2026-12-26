@@ -493,6 +493,7 @@ class MA:
             str_list.append(element_name)
             lit = {"node_form": C.FM_STR, "atom": atom}
             smp_new = {
+                "node_line": n["node_line"],
                 "node_form": C.FM_STR,
                 "node_type": C.NT_SMP_LITERAL,
                 "Literal": lit,

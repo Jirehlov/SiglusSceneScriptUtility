@@ -558,29 +558,13 @@ def disassemble_scn_bytes(
                     out.append(f"{ofs:08X}: {opname} <truncated>")
                 break
             named_cnt = 0 if C.EARLY_BYTECODE else read_i32(p_next)
-            if named_cnt is None or named_cnt < 0:
-                if render_text:
-                    out.append(f"{ofs:08X}: {opname} <truncated>")
-                break
             i = p_next if C.EARLY_BYTECODE else p_next + 4
-            named_ids = []
-            for _k in range(max(0, named_cnt)):
-                ni = read_i32(i)
-                if ni is None:
-                    if render_text:
-                        out.append(f"{ofs:08X}: {opname} <truncated>")
-                    i = len(scn)
-                    break
-                i += 4
-                named_ids.append(ni)
-            if i >= len(scn):
-                break
-            ret_form = read_i32(i)
-            if ret_form is None:
+            if named_cnt is None or not 0 <= named_cnt < (scn_len - i) // 4:
                 if render_text:
                     out.append(f"{ofs:08X}: {opname} <truncated>")
                 break
-            i += 4
+            *named_ids, ret_form = struct.unpack_from(f"<{named_cnt + 1}i", scn, i)
+            i += (named_cnt + 1) * 4
             command_event = {
                 "op": opname,
                 "arg_layout": arg_forms,
