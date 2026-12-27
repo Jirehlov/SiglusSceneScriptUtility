@@ -602,7 +602,7 @@ def _parse_scn_dat(blob: bytes):
         "scn_bytes": blob[so : so + h["scn_size"]],
         "str_sort_index": order,
     }
-    scn_meta = read_scn_metadata(blob, h, allow_empty_name_blob=True)
+    scn_meta = read_scn_metadata(blob, h)
     for key in (
         "label_list",
         "z_label_list",

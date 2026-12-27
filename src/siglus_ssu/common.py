@@ -374,7 +374,7 @@ def scan_text_comments(
     with_map: bool = False,
     map_source_id: int | None = None,
 ):
-    text = str(text or "") + ("\0" * 256)
+    text = str(text or "") + "\0"
     out = []
     source_map = [] if with_map else None
     if map_source_id is None:
@@ -385,10 +385,7 @@ def scan_text_comments(
     line = 1
     column = 0
     i = 0
-    translate = {
-        "lower": _ASCII_LOWER_TRANS,
-        "upper": _ASCII_UPPER_TRANS,
-    }.get(case_mode)
+    translate = _ASCII_LOWER_TRANS if case_mode == "lower" else _ASCII_UPPER_TRANS
     next_delimiter = (
         _COMMENT_DELIMITER_WITH_CR if normalize_line_endings else _COMMENT_DELIMITER
     ).search
@@ -396,8 +393,7 @@ def scan_text_comments(
         if state == 0:
             end = next_delimiter(text, i).start()
             if end != i:
-                chunk = text[i:end]
-                out.append(chunk if translate is None else chunk.translate(translate))
+                out.append(text[i:end].translate(translate))
                 length = end - i
                 if source_map is not None:
                     columns = range(column, column + length)
@@ -420,13 +416,7 @@ def scan_text_comments(
         source_line = line
         source_column = column
         if ch == "\n":
-            if single_quote_mode == "string" and state in (1, 2):
-                return {
-                    "ok": False,
-                    "line": line,
-                    "message": newline_single_message,
-                }
-            if single_quote_mode == "char" and state in (1, 2, 3):
+            if state in (1, 2, 3):
                 return {
                     "ok": False,
                     "line": line,
@@ -530,10 +520,7 @@ def scan_text_comments(
             column = 0
         else:
             column += 1
-    if single_quote_mode == "string":
-        if state == 1 or (state == 2 and not allow_trailing_escape_eof):
-            return {"ok": False, "line": line, "message": unclosed_single_message}
-    if single_quote_mode == "char" and state in (1, 2, 3):
+    if state in (1, 3) or (state == 2 and not allow_trailing_escape_eof):
         return {"ok": False, "line": line, "message": unclosed_single_message}
     if state == 4 or (state == 5 and not allow_trailing_escape_eof):
         return {"ok": False, "line": line, "message": unclosed_double_message}
@@ -3284,7 +3271,7 @@ def decode_utf16le_strings(
     return out
 
 
-def read_scn_metadata(blob, header, *, allow_empty_name_blob: bool = False):
+def read_scn_metadata(blob, header):
     h = header
     out = {
         "label_list": read_struct_list(
@@ -3329,17 +3316,7 @@ def read_scn_metadata(blob, header, *, allow_empty_name_blob: bool = False):
         blob_end = int(blob_ofs or 0) + max_pair_end(indices) * 2
         out[f"{name}_index_list"] = indices
         out[f"{name}_blob_end"] = blob_end
-        out[f"{name}_list"] = (
-            decode_utf16le_strings(
-                blob,
-                indices,
-                blob_ofs,
-                blob_end,
-                allow_empty_blob=allow_empty_name_blob,
-            )
-            if indices
-            else []
-        )
+        out[f"{name}_list"] = decode_utf16le_strings(blob, indices, blob_ofs, blob_end)
     return out
 
 

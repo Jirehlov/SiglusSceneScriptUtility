@@ -1221,16 +1221,6 @@ class SA:
         return 1, p, x
 
     def analize(s):
-        for _ in range(256):
-            s.atom_list.append(
-                {
-                    "id": len(s.atom_list),
-                    "line": 0,
-                    "type": C.LA_T["NONE"],
-                    "opt": 0,
-                    "subopt": 0,
-                }
-            )
         s.clear()
         s.warnings.clear()
         ok, root = s.sa_ss()[::2]

@@ -181,13 +181,7 @@ pub fn scan_text_comments(
         let source_line = line;
         let source_column = column;
         if ch == '\n' {
-            if options.single_quote_mode == SingleQuoteMode::String && matches!(state, 1 | 2) {
-                return Err(TextCommentError {
-                    line,
-                    message: options.newline_single_message,
-                });
-            }
-            if options.single_quote_mode == SingleQuoteMode::Char && matches!(state, 1..=3) {
+            if matches!(state, 1..=3) {
                 return Err(TextCommentError {
                     line,
                     message: options.newline_single_message,
@@ -297,7 +291,7 @@ pub fn scan_text_comments(
             continue;
         } else if options.case_mode == CaseMode::Lower {
             out_ch = ch.to_ascii_lowercase();
-        } else if options.case_mode == CaseMode::Upper {
+        } else {
             out_ch = ch.to_ascii_uppercase();
         }
         if let Some(source_map) = source_map.as_mut() {
@@ -317,15 +311,7 @@ pub fn scan_text_comments(
             column += 1;
         }
     }
-    if options.single_quote_mode == SingleQuoteMode::String
-        && (state == 1 || (state == 2 && !options.allow_trailing_escape_eof))
-    {
-        return Err(TextCommentError {
-            line,
-            message: options.unclosed_single_message,
-        });
-    }
-    if options.single_quote_mode == SingleQuoteMode::Char && matches!(state, 1..=3) {
+    if matches!(state, 1 | 3) || (state == 2 && !options.allow_trailing_escape_eof) {
         return Err(TextCommentError {
             line,
             message: options.unclosed_single_message,
