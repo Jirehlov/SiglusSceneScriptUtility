@@ -14,7 +14,7 @@ from .common import (
     first_option_token,
     is_option_token,
 )
-from .path_policy import resolve_read_path, validate_input_paths
+from .path_policy import check_output_inputs, resolve_read_path, validate_input_paths
 
 
 def _build_hi24_ranges(hi24):
@@ -282,12 +282,14 @@ def main(argv):
                     flags_hi24 = uniq[0]
                 else:
                     flags_hi24 = _build_hi24_ranges(hi24)
-        overwrite = os.path.lexists(outp2)
-        if overwrite and not _confirm_overwrite(outp2):
-            eprint("Not overwriting - exiting")
-            return 1
-        _warn_lossy_ogv_streams(inp)
         try:
+            inputs = (inp,) if refer_path is None else (inp, refer_path)
+            check_output_inputs([outp2], inputs)
+            overwrite = os.path.lexists(outp2)
+            if overwrite and not _confirm_overwrite(outp2):
+                eprint("Not overwriting - exiting")
+                return 1
+            _warn_lossy_ogv_streams(inp)
             video.build_omv_from_ogv(
                 inp,
                 outp2,
@@ -318,10 +320,20 @@ def main(argv):
     if rc is not None:
         return rc
 
+    outputs = {}
+    for src_path in files:
+        rel = (
+            os.path.relpath(src_path, inp) if src_is_dir else os.path.basename(src_path)
+        )
+        outputs[src_path] = os.path.join(out_root, os.path.splitext(rel)[0] + ".ogv")
+    try:
+        check_output_inputs(outputs.values(), files, distinct=True)
+    except (OSError, ValueError) as exc:
+        eprint(f"video output: {exc}")
+        return 1
+
     def _proc(src_path):
-        rel_dir = os.path.dirname(os.path.relpath(src_path, inp)) if src_is_dir else ""
-        stem = os.path.splitext(os.path.basename(src_path))[0]
-        out_path = os.path.join(out_root, rel_dir, stem + ".ogv")
+        out_path = outputs[src_path]
         overwrite = os.path.lexists(out_path)
         if overwrite and not _confirm_overwrite(out_path):
             raise ValueError("Not overwriting")

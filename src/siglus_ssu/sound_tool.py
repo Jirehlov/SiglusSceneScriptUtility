@@ -437,15 +437,17 @@ def _ffmpeg_trim_ogg_bytes(
     if end_sample != -1 and end_sample <= start_sample:
         raise RuntimeError("invalid trim range (end_sample <= start_sample)")
     os.makedirs(tmp_dir, exist_ok=True)
-    in_fd, in_path = tempfile.mkstemp(prefix="siglus_in_", suffix=".ogg", dir=tmp_dir)
-    out_fd, out_path = tempfile.mkstemp(
-        prefix="siglus_out_", suffix=".ogg", dir=tmp_dir
-    )
-    os.close(in_fd)
-    os.close(out_fd)
-    try:
-        with open(in_path, "wb") as f:
-            f.write(ogg_bytes)
+    with (
+        tempfile.NamedTemporaryFile(
+            suffix=".ogg", dir=tmp_dir, delete_on_close=False
+        ) as source,
+        tempfile.NamedTemporaryFile(
+            suffix=".ogg", dir=tmp_dir, delete_on_close=False
+        ) as target,
+    ):
+        source.write(ogg_bytes)
+        source.close()
+        target.close()
         af = f"atrim=start_sample={start_sample}"
         if end_sample != -1:
             af += f":end_sample={end_sample}"
@@ -457,7 +459,7 @@ def _ffmpeg_trim_ogg_bytes(
             "-xerror",
             "-y",
             "-i",
-            in_path,
+            source.name,
             "-vn",
             "-af",
             f"{af},asettb=1/sr,asetpts=N",
@@ -465,7 +467,7 @@ def _ffmpeg_trim_ogg_bytes(
             "libvorbis",
             "-q:a",
             "6",
-            out_path,
+            target.name,
         ]
         p = subprocess.run(
             cmd,
@@ -476,15 +478,10 @@ def _ffmpeg_trim_ogg_bytes(
         if p.returncode != 0:
             err = (p.stderr or b"").decode("utf-8", "backslashreplace").strip()
             raise RuntimeError("ffmpeg trim failed: " + (err or "unknown error"))
-        trimmed = read_bytes(out_path)
+        trimmed = read_bytes(target.name)
         if sound.ogg_sample_info(trimmed)[1] <= 0:
             raise RuntimeError("ffmpeg trim produced no audio samples")
         return trimmed
-    finally:
-        with suppress(OSError):
-            os.remove(in_path)
-        with suppress(OSError):
-            os.remove(out_path)
 
 
 def _trim_nwa_to_wav_bytes(
@@ -508,8 +505,6 @@ def _trim_nwa_to_wav_bytes(
             pcm, header = sound.decode_nwa_to_pcm_bytes(source.read())
             pcm_size = len(pcm)
         bytes_per_frame = header.channels * (header.bits_per_sample // 8)
-        if header.samples_per_sec <= 0:
-            raise RuntimeError("invalid NWA sample rate")
         total_sample_cnt = pcm_size // bytes_per_frame
         if total_sample_cnt <= 0:
             raise RuntimeError("failed to determine audio sample count")
@@ -612,8 +607,6 @@ def _prepare_playback_input(src_path: str) -> _PreparedPlaybackInput:
         with open_read(src_path) as f:
             pcm, header = sound.decode_nwa_to_pcm_bytes(f.read())
         sample_rate = header.samples_per_sec
-        if sample_rate <= 0:
-            raise RuntimeError("failed to determine audio sample rate")
         total_sample_cnt = len(pcm) // (header.channels * header.bits_per_sample // 8)
         channel_layout = "mono" if header.channels == 1 else "stereo"
         data = sound._build_wav(

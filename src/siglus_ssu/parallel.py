@@ -6,6 +6,7 @@ import sys
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from itertools import islice
+from types import SimpleNamespace
 import siglus_ssu as _runtime
 from . import const as C
 from .native_ops import (
@@ -481,14 +482,19 @@ def _init_g00_worker(files, cursor, writer):
     _G00_WORK = files, cursor, writer
 
 
-def _extract_g00_worker(out_dir, trim, work=None):
+def _extract_g00_worker(out_dir, trim, files=None):
     from .g00 import extract_outputs, publish_output
 
-    files, cursor, writer = _G00_WORK if work is None else work
+    if files is None:
+        files, cursor, writer = _G00_WORK
+        lock = cursor.get_lock()
+    else:
+        cursor = SimpleNamespace(value=0)
+        lock = writer = nullcontext()
 
     def next_batch(path=None, outputs=None):
         if outputs is None:
-            with cursor.get_lock():
+            with lock:
                 i = cursor.value
                 if i >= len(files):
                     return None
@@ -541,13 +547,23 @@ def _extract_g00_worker(out_dir, trim, work=None):
 
 
 def parallel_g00_extract(g00_files, out_dir, trim=False):
-    import multiprocessing
-
     workers = min(len(g00_files), get_max_workers())
-    inherited = multiprocessing.Value("Q", 0), multiprocessing.Lock()
-    if workers == 1:
-        return _extract_g00_worker(out_dir, trim, (g00_files, *inherited))
-    with process_pool(workers, _init_g00_worker, (g00_files,), inherited) as executor:
+    with ExitStack() as stack:
+        executor = None
+        if workers > 1:
+            with suppress(ImportError, OSError, MemoryError):
+                import multiprocessing
+
+                executor = stack.enter_context(
+                    process_pool(
+                        workers,
+                        _init_g00_worker,
+                        (g00_files,),
+                        (multiprocessing.Value("Q", 0), multiprocessing.Lock()),
+                    )
+                )
+        if executor is None:
+            return _extract_g00_worker(out_dir, trim, g00_files)
         futures = [
             executor.submit(_extract_g00_worker, out_dir, trim) for _ in range(workers)
         ]

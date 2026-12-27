@@ -1597,7 +1597,7 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
                 ctx["scn_list"] = [os.path.basename(x) for x in dats]
                 compile_list = []
             stats["inc_files"] = len(inc)
-            stats["scene_files"] = len(ss)
+            stats["scene_files"] = len(ctx["scn_list"])
             stats["compiled_scene_files"] = len(compile_list)
             stats["full_compile_stats"] = full_compile_stats
             stage = "compile"

@@ -55,6 +55,7 @@ _SIMPLE_G00_TYPES = (0, 1, 3)
 _SIMPLE_EXT = {0: ".png", 1: ".png", 3: ".jpeg"}
 _SIMPLE_COMP = {0: "LZSS32", 1: "LZSS"}
 _TYPE2_SOURCE_CACHE_BYTES = 64 * 1024 * 1024
+_TYPE2_MAX_IMPLICIT_SLOTS = 65_536
 if len(C.G00_XOR_T) != 256:
     raise SystemExit(f"bad G00_XOR_T: {len(C.G00_XOR_T)}")
 
@@ -1038,23 +1039,22 @@ def _load_type2_layout_json(config_path: Path, default_source_hint: Path | None 
     cuts_in = obj.get("cuts")
     if not isinstance(cuts_in, list):
         raise ValueError("type2 layout json requires cuts[]")
+    cut_limit = min(len(cuts_in) + _TYPE2_MAX_IMPLICIT_SLOTS, (0xFFFFFFFF - 4) // 8)
     cuts = []
     sources = {}
     for raw in cuts_in:
-        if raw is None:
-            cuts.append(None)
-            continue
-        if not isinstance(raw, dict):
+        if raw is not None and not isinstance(raw, dict):
             raise ValueError("each cuts[] entry must be an object or null")
-        idx = raw.get("index")
-        if idx is None:
-            idx = len(cuts)
-        else:
-            idx = _layout_integer(idx)
-            if idx < 0:
-                raise ValueError("cut index must be >= 0")
-            while len(cuts) <= idx:
-                cuts.append(None)
+        index = raw.get("index") if raw is not None else None
+        idx = len(cuts) if index is None else _layout_integer(index)
+        if not 0 <= idx < cut_limit:
+            raise ValueError(f"cut index must be in 0..{cut_limit - 1}")
+        if idx >= len(cuts):
+            cuts.extend([None] * (idx + 1 - len(cuts)))
+        elif cuts[idx] is not None:
+            raise ValueError(f"duplicate cut index: {idx}")
+        if raw is None:
+            continue
         source = raw.get("source", default_source)
         if source is None:
             raise ValueError(
@@ -1074,18 +1074,12 @@ def _load_type2_layout_json(config_path: Path, default_source_hint: Path | None 
             "cuts[].canvas_rect/target_rect",
         )
         center = _parse_json_xy(raw.get("center"), "cuts[].center") or default_center
-        cut = {
+        cuts[idx] = {
             "source": sources[candidate],
             "source_rect": source_rect,
             "canvas_rect": canvas_rect,
             "center": center,
         }
-        if idx < len(cuts):
-            if cuts[idx] is not None:
-                raise ValueError(f"duplicate cut index: {idx}")
-            cuts[idx] = cut
-        else:
-            cuts.append(cut)
     return {
         "canvas": (canvas_w, canvas_h),
         "cuts": cuts,

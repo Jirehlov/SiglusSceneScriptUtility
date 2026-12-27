@@ -35,6 +35,7 @@ from . import cgm
 from . import tcr
 
 SUPPORTED_TYPES = ("pck", "dat", "gan", "sav", "cgm", "tcr")
+_SAV_ERRORS = (EOFError, OSError, RuntimeError, ValueError, struct.error)
 
 
 def _backup_file(path, blob):
@@ -190,25 +191,13 @@ def analyze_file(
                     return 1
                 try:
                     updated, stats = sav.apply_global_txt(blob, txt_blob)
-                except (
-                    ValueError,
-                    OSError,
-                    RuntimeError,
-                    EOFError,
-                    struct.error,
-                ) as exc:
+                except _SAV_ERRORS as exc:
                     print(f"apply_error: {exc}")
                     return 1
             else:
                 try:
                     updated = sav.readall(blob)
-                except (
-                    ValueError,
-                    OSError,
-                    RuntimeError,
-                    EOFError,
-                    struct.error,
-                ) as exc:
+                except _SAV_ERRORS as exc:
                     print(f"readall_error: {exc}")
                     return 1
             try:
@@ -229,7 +218,7 @@ def analyze_file(
                 print(f"readall_written: {path}")
         try:
             return sav.sav(blob, path=path)
-        except (EOFError, OSError, ValueError, struct.error) as exc:
+        except _SAV_ERRORS as exc:
             sys.stderr.write(f"analyze: failed to read .sav: {exc}\n")
             return 1
 
@@ -289,7 +278,7 @@ def analyze_read_flags(
                     if len(lines) != header["read_flag_cnt"]:
                         lines = None
                 scene_lines[name] = lines
-    except (OSError, ValueError, RuntimeError, struct.error) as exc:
+    except _SAV_ERRORS as exc:
         sys.stderr.write(f"analyze: failed to read flags: {exc}\n")
         return 1
     mapping_counts = dict.fromkeys(
@@ -499,7 +488,11 @@ def compare_files(
             disam_to_input_dir=dat_disam,
         )
     if t1 == "sav":
-        return sav.compare_sav(b1, b2)
+        try:
+            return sav.compare_sav(b1, b2)
+        except _SAV_ERRORS as exc:
+            sys.stderr.write(f"analyze: failed to compare .sav: {exc}\n")
+            return 1
     if t1 == "cgm":
         return cgm.compare_cgm(b1, b2)
     if t1 == "tcr":

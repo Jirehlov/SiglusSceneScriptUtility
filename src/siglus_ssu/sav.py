@@ -733,11 +733,11 @@ def _try_parse_local(blob):
             "full_message": rd[4],
             "comment": rd[5],
             "comment2": rd[6],
-            "flags_nonzero": int(sum(1 for x in flags if x)),
+            "flags": flags,
             "data_size": int(data_size),
             "pack_size": int(lz[0]) if lz else None,
             "org_size": int(lz[1]) if lz else None,
-            "wide": bool(wide),
+            "payload_offset": p,
         }
     return None
 
@@ -1027,43 +1027,43 @@ def sav(blob, path=None, *, metadata=None):
         else:
             _dump_payload_full("", p)
         return 0
-    if k["kind"] == "local":
-        w = int(C.NAME_W)
-        print("==== local save (.sav) ====")
-        print(f"version: {k['major']}.{k['minor']}")
-        print(
-            f"time: {k['year']:04d}-{k['month']:02d}-{k['day']:02d} (w={k['weekday']}) {k['hour']:02d}:{k['minute']:02d}:{k['second']:02d}.{k['millisecond']:03d}"
-        )
-        print(f"append_name: {dn(k['append_name'], w)}")
-        print(f"title: {dn(k['title'], w)}")
-        print(f"message: {dn(k['message'], w)}")
-        print(f"full_message: {dn(k['full_message'], w)}")
-        print(f"comment: {dn(k['comment'], w)}")
-        print(f"comment2: {dn(k['comment2'], w)}")
-        print(f"flags_nonzero: {k['flags_nonzero']}/256")
-        print(f"data_size: {k['data_size']}")
-        if k.get("pack_size") is not None:
-            print(f"packed_size: {k['pack_size']}")
-            print(f"org_size: {k['org_size']}")
-        data_size = int(k.get("data_size") or 0)
-        if data_size > 0:
-            wide = bool(k.get("wide"))
-            ssz = 2 if wide else 1
-            payload_off = 40 + (7 * 256 * ssz) + (256 * 4) + 4
-            enc = bytearray(blob[payload_off : payload_off + data_size])
-            xor_cycle_inplace(enc, C.TPC, 0)
-            try:
-                unpacked = lzss_unpack(bytes(enc))
-                print(f"unpacked_sha256: {content_digest(unpacked)}")
-                try:
-                    p, var = _parse_local_payload(unpacked)
-                    print(f"parse_variant: {var!s}")
-                    _dump_payload_full("", p)
-                except Exception as e:
-                    print(f"payload_parse_error: {e!s}")
-            except Exception as e:
-                print(f"payload_error: {e!s}")
+    w = int(C.NAME_W)
+    print("==== local save (.sav) ====")
+    print(f"version: {k['major']}.{k['minor']}")
+    print(
+        f"time: {k['year']:04d}-{k['month']:02d}-{k['day']:02d} (w={k['weekday']}) {k['hour']:02d}:{k['minute']:02d}:{k['second']:02d}.{k['millisecond']:03d}"
+    )
+    print(f"append_name: {dn(k['append_name'], w)}")
+    print(f"title: {dn(k['title'], w)}")
+    print(f"message: {dn(k['message'], w)}")
+    print(f"full_message: {dn(k['full_message'], w)}")
+    print(f"comment: {dn(k['comment'], w)}")
+    print(f"comment2: {dn(k['comment2'], w)}")
+    flags = k["flags"]
+    print(f"flags_nonzero: {sum(1 for value in flags if value)}/{len(flags)}")
+    data_size = k["data_size"]
+    print(f"data_size: {data_size}")
+    if k["pack_size"] is not None:
+        print(f"packed_size: {k['pack_size']}")
+        print(f"org_size: {k['org_size']}")
+    if not data_size:
         return 0
+    offset = k["payload_offset"]
+    enc = bytearray(memoryview(blob)[offset : offset + data_size])
+    xor_cycle_inplace(enc, C.TPC, 0)
+    try:
+        unpacked = lzss_unpack(bytes(enc))
+    except ValueError as exc:
+        print(f"payload_error: {exc}")
+        return 1
+    print(f"unpacked_sha256: {content_digest(unpacked)}")
+    try:
+        payload, variant = _parse_local_payload(unpacked)
+    except (ValueError, struct.error) as exc:
+        print(f"payload_parse_error: {exc}")
+        return 1
+    print(f"parse_variant: {variant}")
+    _dump_payload_full("", payload)
     return 0
 
 
@@ -1318,49 +1318,49 @@ def compare_sav(b1, b2):
         return 0
     print("==== Compare .sav ====")
     print(f"kind: {k1['kind']}")
-    if k1["kind"] == "local":
-        w = int(C.NAME_W)
+    w = int(C.NAME_W)
 
-        def ts(k):
-            return f"{k['year']:04d}-{k['month']:02d}-{k['day']:02d} {k['hour']:02d}:{k['minute']:02d}:{k['second']:02d}.{k['millisecond']:03d}"
+    def ts(k):
+        return f"{k['year']:04d}-{k['month']:02d}-{k['day']:02d} {k['hour']:02d}:{k['minute']:02d}:{k['second']:02d}.{k['millisecond']:03d}"
 
-        print(
-            f"ver1: {k1['major']}.{k1['minor']}  time1={ts(k1)}  title1={dn(k1['title'], w)}"
-        )
-        print(
-            f"ver2: {k2['major']}.{k2['minor']}  time2={ts(k2)}  title2={dn(k2['title'], w)}"
-        )
-        diff = []
-        for key in (
-            "year",
-            "month",
-            "day",
-            "weekday",
-            "hour",
-            "minute",
-            "second",
-            "millisecond",
-            "append_dir",
-            "append_name",
-            "title",
-            "message",
-            "full_message",
-            "comment",
-            "comment2",
-            "flags_nonzero",
-            "data_size",
-            "pack_size",
-            "org_size",
-        ):
-            if k1.get(key) != k2.get(key):
-                diff.append(key)
-        print(f"diff_fields: {len(diff)}")
-        for key in diff:
-            v1 = k1.get(key)
-            v2 = k2.get(key)
-            if isinstance(v1, str) or isinstance(v2, str):
-                v1 = dn(v1, w)
-                v2 = dn(v2, w)
-            print(f"{key}: {v1!s} -> {v2!s}")
-        return 0
+    print(
+        f"ver1: {k1['major']}.{k1['minor']}  time1={ts(k1)}  title1={dn(k1['title'], w)}"
+    )
+    print(
+        f"ver2: {k2['major']}.{k2['minor']}  time2={ts(k2)}  title2={dn(k2['title'], w)}"
+    )
+    diff = []
+    for key in (
+        "year",
+        "month",
+        "day",
+        "weekday",
+        "hour",
+        "minute",
+        "second",
+        "millisecond",
+        "append_dir",
+        "append_name",
+        "title",
+        "message",
+        "full_message",
+        "comment",
+        "comment2",
+        "data_size",
+        "pack_size",
+        "org_size",
+    ):
+        if k1.get(key) != k2.get(key):
+            diff.append(key)
+    flag_indices = _diff_indices(k1["flags"], k2["flags"])
+    print(f"diff_fields: {len(diff) + len(flag_indices)}")
+    for key in diff:
+        v1 = k1.get(key)
+        v2 = k2.get(key)
+        if isinstance(v1, str) or isinstance(v2, str):
+            v1 = dn(v1, w)
+            v2 = dn(v2, w)
+        print(f"{key}: {v1!s} -> {v2!s}")
+    for i in flag_indices:
+        print(f"flags[{i}]: {k1['flags'][i]} -> {k2['flags'][i]}")
     return 0

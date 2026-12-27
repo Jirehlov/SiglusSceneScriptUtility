@@ -682,6 +682,10 @@ def _validate_nwa_pcm_format(header: NWAHeader):
         raise ValueError(f"Unsupported NWA bits_per_sample: {header.bits_per_sample}")
     if header.channels not in (1, 2):
         raise ValueError(f"Unsupported NWA channels: {header.channels}")
+    if header.samples_per_sec <= 0:
+        raise ValueError("invalid NWA sample rate")
+    if header.original_size % (header.channels * 2):
+        raise ValueError("incomplete NWA PCM frame")
 
 
 def decode_nwa_to_pcm_bytes(data: bytes) -> Tuple[bytes, NWAHeader]:

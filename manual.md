@@ -423,6 +423,7 @@ siglus-ssu -a --gei <Gameexe.dat> [Gameexe.dat_2] [--angou VALUE]
 - `--readall`, `--apply`, `--read-flags`, and `--word` are standalone sub-operations and cannot be combined with each other or with comparison modifiers.
 - For scene `.pck` files, `-a` adds an `ID` column when it finds `// #SCENE_SCRIPT_ID = NNNN` on the first line of an embedded `.ss` file. It reads UTF-8, CP932, and BOM-marked UTF-16/UTF-32. Comparisons take ID differences into account.
 - Inspecting `config.sav` or `global.sav` exports a single-line escaped text dump `<stem>.txt` in the same directory if not already present (existing files are preserved).
+- When inspecting a local save, `-a` returns `1` if it cannot decompress or parse a nonempty payload. When comparing two local saves, `-a` compares header fields and lists each changed flag by zero-based index with its old and new values. Each changed flag counts once in `diff_fields`.
 
 #### Mode-Specific Options
 
@@ -724,7 +725,7 @@ Untrimmed Type 2 extraction preserves original RGB values underneath alpha=0 pix
 - `type`: Optional; if present must be `2`.
 - `canvas`: Required; accepts `{"width": w, "height": h}` or `[w, h]`.
 - `defaults` (optional) and top-level `default_source` / `default_center`: `center` accepts `{"x": x, "y": y}` or `[x, y]` (default `(0, 0)`).
-- In `cuts[]`, `null` marks an empty slot. Each object can specify `index`, `source` (relative to the layout, with `/` or `\`), `center` (defaults to `default_center`), `source_rect` (aliases `crop` and `rect`, defaults to the whole image) and `canvas_rect` (alias `target_rect`, defaults to `source_rect`). If `source` is omitted, the tool uses the configured default source (`default_source` or `defaults.source`) or the image that selected the sidecar. Both rectangles must have the same size. Use `{"x","y","w","h"}`, `{"x0","y0","x1","y1"}` with inclusive endpoints, or `[x,y,w,h]`.
+- In `cuts[]`, `null` marks an empty slot. Zero-based `index` values can expand the cut table by up to 65,536 slots beyond the length of `cuts[]`. Use explicit `null` entries for larger gaps. Each object can specify `index`, `source` (relative to the layout, with `/` or `\`), `center` (defaults to `default_center`), `source_rect` (aliases `crop` and `rect`, defaults to the whole image) and `canvas_rect` (alias `target_rect`, defaults to `source_rect`). If `source` is omitted, the tool uses the configured default source (`default_source` or `defaults.source`) or the image that selected the sidecar. Both rectangles must have the same size. Use `{"x","y","w","h"}`, `{"x0","y0","x1","y1"}` with inclusive endpoints, or `[x,y,w,h]`.
 
 #### Examples
 
@@ -754,6 +755,7 @@ siglus-ssu -s --play <input_file.(nwa|owp)|input_dir> [Gameexe.dat|Gameexe.ini] 
 #### Parameters and Format Notes
 
 - **`--x`**: Extracts `.nwa` (`pack_mod` -1 and 0..5, 16-bit mono/stereo PCM), `.owp`, and `.ovk`. Extensions follow fixed case mapping (see [Section 2](#path-case-policy-write-safety-and-lock-directories)); directory input **recurses** and preserves subdirectories; overwrites existing targets by default unless colliding with inputs or other outputs (failed decode/trim or truncated NWA preserves old target); OVK extraction validates the full archive before publishing and rolls back on failure.
+- NWA extraction, trimming, and playback require a positive sample rate and whole PCM frames. If validation fails, the tool leaves any existing WAV file intact.
 - **`--trim <Gameexe.dat|Gameexe.ini>`**: Trims matched `.nwa` / `.owp` files to their `repeat`–`end` loop span (requires `ffmpeg` for `.owp`, not `.nwa`; ignores `.ovk`; fails and preserves prior target if the loop range has no samples).
 - **`--a`**: Inspects one `.nwa`/`.ovk`/`.owp` or compares two `.ovk` archives entry by entry (entry no, `KOE_NO`, size, samples, and decoded payload SHA-256).
 - **`--c`**: Directory input **recurses** and preserves subdirectories. Both `.ovk`/`.owp` extract and build require valid Ogg streams:
@@ -797,7 +799,7 @@ siglus-ssu -s --play bgm/
 
 ### 5.10 Video Mode (`-v` / `--video`)
 
-Extracts all embedded Ogg streams verbatim (including audio tracks); creates `.omv` from the first Theora video stream without re-encoding. Both strictly validate missing, truncated, or CRC-invalid Ogg pages; existing targets prompt `y`/`yes` to confirm overwrite (refusal or locked target preserves the existing file and fails; source Theora changes during packaging also fail). Directory extraction recurses and preserves structure; batch mode continues past declined overwrites.
+Extracts all embedded Ogg streams verbatim (including audio tracks); creates `.omv` from the first Theora video stream without re-encoding. Both strictly validate missing, truncated, or CRC-invalid Ogg pages; existing targets prompt `y`/`yes` to confirm overwrite (refusal or locked target preserves the existing file and fails; source Theora changes during packaging also fail). The tool rejects outputs that would overwrite an input or the `--refer` file before prompting. Directory extraction preserves subdirectories and checks all paths for conflicts before writing. Declining an overwrite skips that file and continues the batch.
 
 #### Syntax
 

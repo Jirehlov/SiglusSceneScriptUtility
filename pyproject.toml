@@ -26,8 +26,6 @@ Issues = "https://github.com/Jirehlov/SiglusSceneScriptUtility/issues"
 dev = [
     "maturin>=1.15.0",
     "ruff>=0.16.6",
-    "pillow>=12.3.0",
-    "psutil>=7.2.2",
 ]
 
 [tool.ruff.lint]

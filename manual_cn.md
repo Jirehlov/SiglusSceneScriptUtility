@@ -423,6 +423,7 @@ siglus-ssu -a --gei <Gameexe.dat> [Gameexe.dat_2] [--angou VALUE]
 - `--readall`、`--apply`、`--read-flags` 与 `--word` 均为独立子操作，彼此及对比修饰符均不可混用。
 - 分析或对比场景 `.pck` 时，如果 `-a` 在内嵌 `.ss` 的首行读到 `// #SCENE_SCRIPT_ID = NNNN`，表格会显示 `ID` 列。支持 UTF-8、CP932 及带 BOM 的 UTF-16/UTF-32。对比时会计入 ID 差异。
 - 分析 `config.sav` 或 `global.sav` 时会在同目录导出单行化转义字符串的 `<stem>.txt`（若已存在则保留不覆盖）。
+- 单独分析本地存档时，若非空载荷解压或解析失败，`-a` 返回 `1`。对比两个本地存档时，`-a` 比较头部字段，按从 0 开始的下标列出每个变动标志的原值和新值。每个变动标志在 `diff_fields` 中计为一项。
 
 #### 专项选项说明
 
@@ -724,7 +725,7 @@ siglus-ssu -g --c [--type N] [--refer <ref_g00|ref_dir>] <input_png|input_jpeg|i
 - `type`：可选，若出现必须为 `2`。
 - `canvas`：必填，支持 `{"width": w, "height": h}` 或 `[w, h]`。
 - `defaults`（可选）与顶层 `default_source` / `default_center`：`center` 支持 `{"x": x, "y": y}` 或 `[x, y]`（默认 `(0, 0)`）。
-- `cuts[]` 中的 `null` 表示空槽位。每个对象可指定 `index`、`source`（相对布局路径，`/` 与 `\` 均可）、`center`（缺省取 `default_center`）、`source_rect`（别名 `crop` 和 `rect`，缺省取整张图片）及 `canvas_rect`（别名 `target_rect`，缺省同 `source_rect`）。省略 `source` 时使用配置的默认图片（`default_source` 或 `defaults.source`），或自动匹配到该侧车布局的输入图片。两个矩形的宽高必须一致，支持 `{"x","y","w","h"}`、`{"x0","y0","x1","y1"}`（含右下端点）或 `[x,y,w,h]`。
+- `cuts[]` 中的 `null` 表示空槽位。`index` 从 0 开始，自动扩展后的槽位总数最多比 `cuts[]` 的长度多 65,536 个。更大的间隔需显式填写 `null`。每个对象可指定 `index`、`source`（相对布局路径，`/` 与 `\` 均可）、`center`（缺省取 `default_center`）、`source_rect`（别名 `crop` 和 `rect`，缺省取整张图片）及 `canvas_rect`（别名 `target_rect`，缺省同 `source_rect`）。省略 `source` 时使用配置的默认图片（`default_source` 或 `defaults.source`），或自动匹配到该侧车布局的输入图片。两个矩形的宽高必须一致，支持 `{"x","y","w","h"}`、`{"x0","y0","x1","y1"}`（含右下端点）或 `[x,y,w,h]`。
 
 #### 示例
 
@@ -754,6 +755,7 @@ siglus-ssu -s --play <input_file.(nwa|owp)|input_dir> [Gameexe.dat|Gameexe.ini] 
 #### 参数与格式说明
 
 - **`--x`**：提取 `.nwa`（`pack_mod` -1 与 0..5，16 位单/双声道 PCM）、`.owp` 与 `.ovk`。按固定大小写映射（见 [第 2 节](#路径大小写策略写入安全与锁目录)）检查扩展名；目录输入**递归**并保留子目录结构；默认覆盖已存在输出（除非与本轮其他输出或输入冲突；解码、裁剪或非完整 NWA 块失败时保留旧目标）；OVK 提取先完整读取再发布并在失败时回滚。
+- 提取、裁剪和播放 NWA 时，采样率必须大于 0，PCM 数据必须由完整的采样帧组成。校验失败时保留已有的 WAV 文件。
 - **`--trim <Gameexe.dat|Gameexe.ini>`**：仅将匹配的 `.nwa` / `.owp` 裁剪至 `repeat`–`end` 循环区间（`.owp` 需 `ffmpeg`，`.nwa` 无需；不影响 `.ovk`；循环区无采样时失败并保留旧文件）。
 - **`--a`**：分析单个 `.nwa`/`.ovk`/`.owp`，或逐条对比两个 `.ovk` 归档（编号、`KOE_NO`、体积、采样数与解码后载荷 SHA-256）。
 - **`--c`**：目录输入**递归**并保留子目录。创建或提取 `.ovk`/`.owp` 均要求完整无误的 Ogg 流：
@@ -797,7 +799,7 @@ siglus-ssu -s --play bgm/
 
 ### 5.10 视频模式（`-v` / `--video`）
 
-提取拷贝内嵌全部 Ogg 流（含音轨）；封装 `.omv` 仅取第一条 Theora 视频流且不重编码。两者均严格校验缺失、截断或 CRC 无效的 Ogg 分页；已有目标需输入 `y`/`yes` 确认覆盖（拒绝或途中目标被占用则保旧文件并返回失败；封装中途源 Theora 数据变动亦报错）。目录提取递归扫描并保留子目录；批量模式遇到单文件拒绝覆盖后会继续处理其余文件。
+提取拷贝内嵌全部 Ogg 流（含音轨）；封装 `.omv` 仅取第一条 Theora 视频流且不重编码。两者均严格校验缺失、截断或 CRC 无效的 Ogg 分页；已有目标需输入 `y`/`yes` 确认覆盖（拒绝或途中目标被占用则保旧文件并返回失败；封装中途源 Theora 数据变动亦报错）。若输出会覆盖输入文件或 `--refer` 参考文件，工具会在询问前拒绝操作。目录提取递归扫描并保留子目录，写入前统一检查路径冲突。批量模式下拒绝覆盖单个文件后会继续处理其余文件。
 
 #### 语法
 
