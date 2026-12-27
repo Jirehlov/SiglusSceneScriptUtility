@@ -446,6 +446,18 @@ def ovk_scene_no(filename: str) -> int | None:
     return int(match[1]) if match else None
 
 
+def validate_koe_entry_no(no: int, path: str) -> None:
+    if not 0 <= no < KOE_ENTRIES_PER_SCENE:
+        raise ValueError(
+            f"{path}: KOE entry number {no} is outside 0..{KOE_ENTRIES_PER_SCENE - 1}"
+        )
+
+
+def koe_no_from_entry(scene_no: int, no: int, path: str) -> int:
+    validate_koe_entry_no(no, path)
+    return scene_no * KOE_ENTRIES_PER_SCENE + no
+
+
 def read_ovk_table(f) -> List[OVKEntry]:
     f.seek(0)
     cnt = read_u32_le_from_file(f)

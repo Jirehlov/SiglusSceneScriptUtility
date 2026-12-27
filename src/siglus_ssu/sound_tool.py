@@ -143,28 +143,30 @@ def _analyze_one(path: str) -> int:
 
 @dataclass(frozen=True)
 class _OvkCompareEntry:
-    entry_no: int
-    occurrence: int
+    koe_no: int | None
     size: int
     sample_count: int
     payload_sha256: str
     error: str = ""
 
 
-def _ovk_koe_no_label(key, scene_no: int | None) -> str:
-    entry_no, _occurrence = key
-    if scene_no is None:
-        return "-"
-    return str(int(scene_no) * sound.KOE_ENTRIES_PER_SCENE + int(entry_no))
-
-
-def _ovk_compare_entries(path: str) -> list[_OvkCompareEntry]:
+def _ovk_compare_entries(
+    path: str, scene_no: int | None
+) -> dict[tuple[int, int], _OvkCompareEntry]:
     seen = {}
-    out = []
+    out = {}
     with open_read(path) as f:
         for entry in sound.read_ovk_table(f):
-            occurrence = int(seen.get(entry.entry_no, 0))
-            seen[entry.entry_no] = occurrence + 1
+            no = entry.entry_no
+            occurrence = seen.get(no, 0) + 1
+            seen[no] = occurrence
+            koe_no = None
+            if scene_no is not None:
+                try:
+                    koe_no = sound.koe_no_from_entry(scene_no, no, path)
+                except ValueError as exc:
+                    if occurrence == 1:
+                        eprint(f"warning: {exc}, KOE_NO unavailable")
             payload_sha256 = ""
             error = ""
             try:
@@ -172,15 +174,12 @@ def _ovk_compare_entries(path: str) -> list[_OvkCompareEntry]:
                 payload_sha256 = content_digest(ogg)
             except Exception as exc:
                 error = str(exc)
-            out.append(
-                _OvkCompareEntry(
-                    entry_no=int(entry.entry_no),
-                    occurrence=occurrence,
-                    size=int(entry.size),
-                    sample_count=int(entry.sample_count),
-                    payload_sha256=payload_sha256,
-                    error=error,
-                )
+            out[no, occurrence] = _OvkCompareEntry(
+                koe_no=koe_no,
+                size=entry.size,
+                sample_count=entry.sample_count,
+                payload_sha256=payload_sha256,
+                error=error,
             )
     return out
 
@@ -194,8 +193,10 @@ def _compare_ovk(p1: str, p2: str) -> int:
     try:
         st1 = read_file_stat(p1)
         st2 = read_file_stat(p2)
-        e1 = _ovk_compare_entries(p1)
-        e2 = _ovk_compare_entries(p2)
+        scene_no1 = sound.ovk_scene_no(os.path.basename(p1))
+        scene_no2 = sound.ovk_scene_no(os.path.basename(p2))
+        m1 = _ovk_compare_entries(p1, scene_no1)
+        m2 = _ovk_compare_entries(p2, scene_no2)
     except Exception as exc:
         eprint(f"error: OVK compare failed: {exc}")
         return 1
@@ -206,35 +207,31 @@ def _compare_ovk(p1: str, p2: str) -> int:
     print(f"type1: ovk  size1={st1.st_size:d} ({hx(st1.st_size)})")
     print(f"type2: ovk  size2={st2.st_size:d} ({hx(st2.st_size)})")
     print()
-    print(_fmt_kv("koe_count_1", len(e1)))
-    print(_fmt_kv("koe_count_2", len(e2)))
-    scene_no1 = sound.ovk_scene_no(os.path.basename(p1))
-    scene_no2 = sound.ovk_scene_no(os.path.basename(p2))
+    print(_fmt_kv("koe_count_1", len(m1)))
+    print(_fmt_kv("koe_count_2", len(m2)))
     if scene_no1 is not None:
         print(_fmt_kv("scene_no_1", scene_no1))
     if scene_no2 is not None:
         print(_fmt_kv("scene_no_2", scene_no2))
+    compare_koe = scene_no1 is not None and scene_no2 is not None
+    if not compare_koe:
+        print("koe_no: unavailable (unknown scene number)")
 
-    m1 = {(e.entry_no, e.occurrence): e for e in e1}
-    m2 = {(e.entry_no, e.occurrence): e for e in e2}
-    keys1 = set(m1.keys())
-    keys2 = set(m2.keys())
-    common = keys1 & keys2
-    only1 = keys1 - keys2
-    only2 = keys2 - keys1
-    print(
-        "koe_set: common=%d only1=%d only2=%d" % (len(common), len(only1), len(only2))
-    )
-    order1 = [(e.entry_no, e.occurrence) for e in e1]
-    order2 = [(e.entry_no, e.occurrence) for e in e2]
-    print("koe_order: " + ("identical" if order1 == order2 else "different"))
+    keys1 = m1.keys()
+    keys2 = m2.keys()
+    common = len(keys1 & keys2)
+    only1 = len(keys1) - common
+    only2 = len(keys2) - common
+    print(f"entry_set: common={common} only1={only1} only2={only2}")
+    print("entry_order: " + ("identical" if list(m1) == list(m2) else "different"))
 
     rows = []
+    koe_diff = 0
     payload_diff = 0
     size_diff = 0
     sample_diff = 0
     read_errors = 0
-    for key in sorted(keys1 | keys2, key=lambda x: (int(x[0]), int(x[1]))):
+    for key in sorted(keys1 | keys2):
         a = m1.get(key)
         b = m2.get(key)
         if a is None or b is None:
@@ -245,6 +242,9 @@ def _compare_ovk(p1: str, p2: str) -> int:
             rows.append((key, a, b, status))
             continue
         status = []
+        if compare_koe and a.koe_no != b.koe_no:
+            koe_diff += 1
+            status.append("koe_no")
         if a.size != b.size:
             size_diff += 1
             status.append("size")
@@ -261,87 +261,60 @@ def _compare_ovk(p1: str, p2: str) -> int:
             rows.append((key, a, b, "+".join(status)))
 
     if not rows:
-        print("koe: identical by (koe_no, size, smp_cnt, decoded payload)")
+        fields = "entry_no, occurrence"
+        if compare_koe:
+            fields += ", koe_no"
+            if any(e.koe_no is None for e in m1.values()):
+                fields += " where available"
+        print(f"koe: identical by ({fields}, size, smp_cnt, decoded payload)")
         return 0
 
     print()
     print("KOE differences:")
-    same_scene = scene_no1 is not None and scene_no1 == scene_no2
-    if same_scene:
-        print("KOE_NO          SIZE1       SMP1       SIZE2       SMP2  STATUS")
-        print("---------  ----------  ---------  ----------  ---------  ----------")
-    else:
-        print(
-            "KOE_NO1    KOE_NO2         SIZE1       SMP1       SIZE2       SMP2  STATUS"
-        )
-        print(
-            "---------  ---------  ----------  ---------  ----------  ---------  ----------"
-        )
+    row = "%-10s  %4s  %-9s  %-9s  %10s  %9s  %10s  %9s  %s"
+    columns = (
+        "ENTRY_NO",
+        "OCC",
+        "KOE_NO1",
+        "KOE_NO2",
+        "SIZE1",
+        "SMP1",
+        "SIZE2",
+        "SMP2",
+        "STATUS",
+    )
+    print(row % columns)
 
     def _cell_entry(e: _OvkCompareEntry | None):
         if e is None:
-            return "-", "-"
-        return str(e.size), str(e.sample_count)
+            return "-", "-", "-"
+        return e.koe_no if e.koe_no is not None else "-", e.size, e.sample_count
 
-    for key, a, b, status in rows[:5000]:
-        size1, smp1 = _cell_entry(a)
-        size2, smp2 = _cell_entry(b)
-        if same_scene:
-            print(
-                "%-9s  %10s  %9s  %10s  %9s  %s"
-                % (
-                    _ovk_koe_no_label(key, scene_no1),
-                    size1,
-                    smp1,
-                    size2,
-                    smp2,
-                    status,
-                )
-            )
-        else:
-            print(
-                "%-9s  %-9s  %10s  %9s  %10s  %9s  %s"
-                % (
-                    _ovk_koe_no_label(key, scene_no1 if a is not None else None),
-                    _ovk_koe_no_label(key, scene_no2 if b is not None else None),
-                    size1,
-                    smp1,
-                    size2,
-                    smp2,
-                    status,
-                )
-            )
+    for (no, occurrence), a, b, status in rows[:5000]:
+        koe1, size1, smp1 = _cell_entry(a)
+        koe2, size2, smp2 = _cell_entry(b)
+        print(row % (no, occurrence, koe1, koe2, size1, smp1, size2, smp2, status))
     if len(rows) > 5000:
         print(f"... ({len(rows) - 5000:d} rows omitted)")
     print()
     print(
-        "summary: rows=%d size_diff=%d smp_cnt_diff=%d payload_diff=%d read_error=%d only1=%d only2=%d"
-        % (
-            len(rows),
-            size_diff,
-            sample_diff,
-            payload_diff,
-            read_errors,
-            len(only1),
-            len(only2),
-        )
+        f"summary: rows={len(rows)} koe_no_diff={koe_diff if compare_koe else '-'}"
+        f" size_diff={size_diff} smp_cnt_diff={sample_diff} payload_diff={payload_diff}"
+        f" read_error={read_errors} only1={only1} only2={only2}"
     )
     return 1 if read_errors else 0
 
 
 _BGM_SPACE = rf"[{C.UNICODE_WHITESPACE}]*"
-_BGM_INTEGER = rf"(?:[+-][ \t]*)?[{C.UNICODE_DECIMAL_RANGES}]+"
 _BGM_SEPARATOR = rf"{_BGM_SPACE},{_BGM_SPACE}"
 _BGM_QUOTED = r'(?:[^"\\]|\\["\\])*'
 _BGM_ESCAPE = re.compile(r'\\(["\\])')
-_BGM_RE = re.compile(
-    rf"{_BGM_SPACE}#BGM[ \t]*\.[ \t]*(?P<index>{_BGM_INTEGER})"
-    rf'{_BGM_SPACE}={_BGM_SPACE}"(?P<name>{_BGM_QUOTED})"'
+_BGM_VALUE = re.compile(
+    rf'{_BGM_SPACE}"(?P<name>{_BGM_QUOTED})"'
     rf'{_BGM_SEPARATOR}"(?P<filename>{_BGM_QUOTED})"'
-    rf"{_BGM_SEPARATOR}(?P<start>{_BGM_INTEGER})"
-    rf"{_BGM_SEPARATOR}(?P<end>{_BGM_INTEGER})"
-    rf"{_BGM_SEPARATOR}(?P<repeat>{_BGM_INTEGER}){_BGM_SPACE}",
-    re.ASCII | re.IGNORECASE,
+    rf"{_BGM_SEPARATOR}(?P<start>{GEI.BGM_INTEGER_PATTERN})"
+    rf"{_BGM_SEPARATOR}(?P<end>{GEI.BGM_INTEGER_PATTERN})"
+    rf"{_BGM_SEPARATOR}(?P<repeat>{GEI.BGM_INTEGER_PATTERN}){_BGM_SPACE}"
 )
 
 
@@ -357,17 +330,19 @@ class _BgmLoopEntry:
 def _parse_bgm_table(gameexe_ini_text: str):
     entries = {}
     for line in gameexe_ini_text.split("\n"):
-        match = _BGM_RE.fullmatch(line)
+        key, _, value = line.partition("=")
+        index = GEI.bgm_index(key)
+        if index is None:
+            continue
+        match = _BGM_VALUE.fullmatch(value)
         if not match:
             continue
         try:
-            index, start, end, repeat = (
+            start, end, repeat = (
                 parse_integer(match[field].replace(" ", "").replace("\t", ""))
-                for field in ("index", "start", "end", "repeat")
+                for field in ("start", "end", "repeat")
             )
         except ValueError:
-            continue
-        if index < 0:
             continue
         filename = _BGM_ESCAPE.sub(r"\1", match["filename"])
         entries[index] = (
@@ -1520,11 +1495,8 @@ def main(argv) -> int:
                             f"{path}: OVK {field} {order} is also used by "
                             f"{files_by_order[order][1]}"
                         )
-                    if is_koe and not 0 <= no < sound.KOE_ENTRIES_PER_SCENE:
-                        raise ValueError(
-                            f"{path}: KOE entry number {no} is outside "
-                            f"0..{sound.KOE_ENTRIES_PER_SCENE - 1}"
-                        )
+                    if is_koe:
+                        sound.validate_koe_entry_no(no, path)
                     files_by_order[order] = (no, path)
                 data = sound.encode_oggs_to_ovk_bytes(
                     [

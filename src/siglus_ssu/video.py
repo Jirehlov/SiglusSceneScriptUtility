@@ -152,9 +152,9 @@ def _parse_outer_header(file_obj):
         return None
 
 
-def _find_oggs_offset(file_obj, start_off=0):
-    file_obj.seek(start_off)
-    offset = start_off
+def _find_oggs_offset(file_obj):
+    file_obj.seek(0)
+    offset = 0
     tail = b""
     while True:
         block = file_obj.read(1024 * 1024)
@@ -219,24 +219,21 @@ def read_omv_full_info(path):
         oggs_off = _omv_ogg_offset(file_obj, outer)
         table_a = ()
         table_b = ()
-        ogg_data_offset = oggs_off
         if outer:
-            table_a, table_b, data_off = _try_parse_tables(file_obj, outer, size)
-            if data_off is not None:
-                ogg_data_offset = int(data_off)
+            table_a, table_b = _try_parse_tables(file_obj, outer, oggs_off)
         theora_serial = theora_fps_num = theora_fps_den = theora_kfgshift = (
             theora_pixfmt
         ) = theora_pic_w = theora_pic_h = None
         stream_kinds = ()
         try:
-            kinds = _parse_ogg_stream_kinds_by_serial(file_obj, ogg_data_offset)
+            kinds = _parse_ogg_stream_kinds_by_serial(file_obj, oggs_off)
             stream_kinds = tuple(kinds[serial] for serial in sorted(kinds))
             theora_serial = next(
                 (serial for serial, kind in kinds.items() if kind == "theora"), None
             )
             if theora_serial is not None:
                 theora_info = _read_theora_ident_from_stream(
-                    file_obj, ogg_data_offset, theora_serial
+                    file_obj, oggs_off, theora_serial
                 )
                 if theora_info:
                     (
@@ -254,7 +251,7 @@ def read_omv_full_info(path):
         outer,
         table_a,
         table_b,
-        ogg_data_offset,
+        oggs_off,
         theora_serial,
         theora_fps_num,
         theora_fps_den,
@@ -598,39 +595,16 @@ def _parse_tableb(buf):
     )
 
 
-def _try_parse_tables(file_obj, outer, size):
-    table_a_count = int(outer.dword_4c)
-    if table_a_count <= 0 or table_a_count > 5000000:
-        return (), (), None
-    table_a_bytes = 28 * table_a_count
-    after_a = 168 + table_a_bytes
-    if after_a > size:
-        return (), (), None
+def _try_parse_tables(file_obj, outer, oggs_off):
+    if not 0 < outer.dword_4c <= 5000000:
+        return (), ()
+    table_a_bytes = TABLEA_STRUCT.size * outer.dword_4c
+    table_b_bytes = oggs_off - OUTER_STRUCT.size - table_a_bytes
+    if table_b_bytes < 0:
+        return (), ()
     file_obj.seek(OUTER_STRUCT.size)
     table_a = _parse_tablea(_read_exact(file_obj, table_a_bytes))
-    table_b_count = int(outer.dword_50)
-    table_b = ()
-    data_off_guess = int(after_a)
-    if 0 < table_b_count <= 50000000:
-        table_b_len = 32 * table_b_count
-        if after_a + table_b_len <= size:
-            file_obj.seek(after_a)
-            table_b = _parse_tableb(_read_exact(file_obj, table_b_len))
-            data_off_guess = int(after_a + table_b_len)
-    ogg_off = None
-    for off in (data_off_guess, after_a, 0):
-        try:
-            ogg_off = _find_oggs_offset(file_obj, int(off))
-            break
-        except _OMV_PARSE_ERRORS:
-            pass
-    if ogg_off is None:
-        return table_a, table_b, None
-    if not table_b:
-        tail_len = int(ogg_off - after_a)
-        if tail_len > 0 and tail_len % 32 == 0:
-            fb_n = tail_len // 32
-            if 0 < fb_n <= 50000000:
-                file_obj.seek(after_a)
-                table_b = _parse_tableb(_read_exact(file_obj, tail_len))
-    return table_a, table_b, int(ogg_off)
+    count, remainder = divmod(table_b_bytes, TABLEB_STRUCT.size)
+    if remainder or not 0 < count <= 50000000:
+        return table_a, ()
+    return table_a, _parse_tableb(_read_exact(file_obj, table_b_bytes))

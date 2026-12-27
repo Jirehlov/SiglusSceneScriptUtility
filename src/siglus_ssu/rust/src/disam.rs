@@ -5389,8 +5389,10 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
                     Arc::new(replay)
                 }),
             });
-            scene.analysis = if complete && annotation_budget.is_some() {
-                validate_decompile_strings(&scene)?;
+            scene.analysis = if complete
+                && annotation_budget.is_some()
+                && validate_decompile_strings(&scene).is_ok()
+            {
                 Some(Arc::new(analyze_decompile_scene(
                     &rt.native_tables,
                     &scene,
@@ -5849,14 +5851,14 @@ impl DecompileScene {
     }
 }
 fn validate_decompile_strings(scene: &DecompileScene) -> Result<(), Failure> {
-    if let Some(index) = scene
-        .strings
-        .iter()
-        .position(|text| text.chars.contains(&13))
-    {
-        return Err(Failure(format!(
-            "cannot decompile string {index}: carriage return (U+000D) cannot be represented in SS source"
-        )));
+    for (index, text) in scene.strings.iter().enumerate() {
+        for &code in &text.chars {
+            if matches!(code, 0 | 13 | 26) {
+                return Err(Failure(format!(
+                    "cannot decompile string {index}: U+{code:04X} cannot be represented in SS source"
+                )));
+            }
+        }
     }
     Ok(())
 }

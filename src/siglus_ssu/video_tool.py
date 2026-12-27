@@ -121,10 +121,9 @@ def _analyze_one(path):
         ]
         print(fmt_kv("flags_hi24_variants", ",".join(rs)))
         print(fmt_kv("flags_hi24_variant_count", len(uniq)))
-    if info.table_b and info.outer:
-        expected = info.outer.dword_50
-        got = len(info.table_b)
-        print(fmt_kv("expected_frames_match", 1 if expected == got else 0))
+    if info.outer and (info.table_b or info.outer.dword_50):
+        matches = info.outer.dword_50 == len(info.table_b)
+        print(fmt_kv("expected_frames_match", int(matches)))
     if info.theora_serial is not None:
         print(fmt_kv("theora_serial", info.theora_serial))
     if info.theora_fps_num and info.theora_fps_den:
@@ -272,6 +271,9 @@ def main(argv):
                 return 1
             if ref_info.outer is None or not ref_info.table_b:
                 eprint("error: refer .omv missing outer header or tableB")
+                return 1
+            if ref_info.outer.dword_50 != len(ref_info.table_b):
+                eprint("error: refer .omv frame count does not match tableB")
                 return 1
             if not mode_specified:
                 mode_override = ref_info.outer.dword_28

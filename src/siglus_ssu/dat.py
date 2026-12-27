@@ -1295,12 +1295,16 @@ def decode_scn_dat_with_candidates(blob: bytes, candidates=None):
 
 
 def _parse_gameexe_ini_configs(txt):
+    from . import GEI
+
     configs = {}
     for line in txt.split("\n"):
         key, separator, value = line.partition("=")
         key = key.strip(" \t\r")
         if separator and key:
-            configs.setdefault(key, []).append(value.strip(" \t\r"))
+            index = GEI.bgm_index(key)
+            group = f"#BGM.{index}" if index is not None else key
+            configs.setdefault(group, []).append((key, value.strip(" \t\r")))
     return configs
 
 
@@ -1387,10 +1391,16 @@ def compare_gameexe_dat(p1, p2, explicit_angou: str = ""):
     if not diffs:
         print("Configs are identical.")
         return 0
+
+    def format_values(group, entries):
+        if not entries:
+            return "<missing>"
+        return " | ".join(
+            value if key == group else f"{key}={value}" for key, value in entries
+        )
+
     for k, v1, v2 in diffs:
-        s1 = " | ".join(v1) if v1 else "<missing>"
-        s2 = " | ".join(v2) if v2 else "<missing>"
-        print(f"{k}: {s1} -> {s2}")
+        print(f"{k}: {format_values(k, v1)} -> {format_values(k, v2)}")
     return 0
 
 

@@ -371,7 +371,7 @@ siglus-ssu -x --gei <Gameexe.dat|input_dir> [output_dir] [--angou VALUE]
 | `<input_dir>` | 配合 `--disam` 时扫描直接下层 `.dat`（自动跳过非场景 `.dat`）；配合 `--gei` 时按固定大小写映射查找 `Gameexe.dat`（见 [第 2 节](#路径大小写策略写入安全与锁目录)）。 |
 | `[output_dir]` | 基础输出目录；省略时默认为输入文件所在目录（输入为目录时默认为该目录自身）。 |
 | `--disam` | 额外生成 `<scene>.dat.txt`（UTF-8 CRLF），涵盖包头、索引表、`pack_context`、解异或 `str_list`、`namae_list`、`read_flag_list`、标签、`uncovered_bytes` 与完整字节码反汇编。不可与 `--gei` 同用。 |
-| `--decompile` | 输入须为完整的场景 `.pck`，包括 FlixEngine 场景包。单个 `.dat`、目录与 FlixEngine 资源包均不支持。工具根据字节码和包元数据在 `<解包目录>/decompiled/` 下重构 `<scene>.ss` 与共享的 `__decompiled.inc`。重构无需内嵌源码，密钥可来自 OS 段。反汇编不完整时操作失败。说话人名直接以 `【】` 写出，必要时加引号（如 `【"Alice"】`）。与 `--disam` 合用时还会输出 `.dat.txt`。 |
+| `--decompile` | 输入须为完整的场景 `.pck`，包括 FlixEngine 场景包。单个 `.dat`、目录与 FlixEngine 资源包均不支持。工具根据字节码和包元数据在 `<解包目录>/decompiled/` 下重构 `<scene>.ss` 与共享的 `__decompiled.inc`。重构无需内嵌源码，密钥可来自 OS 段。反汇编不完整，或场景字符串含有 `U+0000`（NUL）、`U+000D`（回车）、`U+001A`（DOS 文件结束符）中的任意一个字符时，反编译失败。说话人名直接以 `【】` 写出，必要时加引号（如 `【"Alice"】`）。与 `--disam` 合用时还会输出 `.dat.txt`。 |
 | `--gei` | 将 `Gameexe.dat` 还原为 UTF-8 CRLF 编码的 `Gameexe.ini`；若目标文件已存在，自动递增命名 `Gameexe_1.ini`、`Gameexe_2.ini` 等以免覆盖。 |
 | `--angou VALUE` | 指定[解密密钥源](#3-加密密钥机制与---angou)；显式密钥文件也会与其他选中输入做大小写冲突检测。 |
 
@@ -419,10 +419,12 @@ siglus-ssu -a --gei <Gameexe.dat> [Gameexe.dat_2] [--angou VALUE]
 
 - `-a` 双文件模式下，只要任一输入是 FlixEngine 资源 `.pck`，即返回 `2`，使用 `--payload` 时也一样。要查看资源包结构，请单独传入该文件。
 - 对于其他输入，`-a` 对同类型文件执行结构对比，对不同类型文件分别进行分析。
-- 任一文件分析失败均返回非零退出码。截断的 `.tcr` 在单文件分析和对比时均返回 `1`；`.gan` 分析和对比会去除 G00 资源名末尾 NUL 字节；`.gan`、`.cgm` 或 `.tcr` 任一输入无法完整解析则结构对比失败。
+- 对比场景 `.pck` 时，即使不加 `--payload`，也会列出全局属性表和命令表的差异，包括名称索引和名称。
+- 任一文件分析失败均返回非零退出码。`.tcr` 文件被截断或非零曲线偏移指向文件头内部时，单文件分析和对比均返回 `1`。`.gan` 分析和对比会去除 G00 资源名末尾的 NUL 字节。对比 `.gan`、`.cgm` 或 `.tcr` 时，任一输入无法完整解析都会导致结构对比失败。
 - `--readall`、`--apply`、`--read-flags` 与 `--word` 均为独立子操作，彼此及对比修饰符均不可混用。
 - 分析或对比场景 `.pck` 时，如果 `-a` 在内嵌 `.ss` 的首行读到 `// #SCENE_SCRIPT_ID = NNNN`，表格会显示 `ID` 列。支持 UTF-8、CP932 及带 BOM 的 UTF-16/UTF-32。对比时会计入 ID 差异。
 - 分析 `config.sav` 或 `global.sav` 时会在同目录导出单行化转义字符串的 `<stem>.txt`（若已存在则保留不覆盖）。
+- 如果 `M` 或 `global_namae` 中的字符串超出所在数组的边界，`--readall` 和 `--apply` 会报错并保留原始 `global.sav`。比较这两个数组时，`None` 表示缺少该项，`""` 表示空字符串。
 - 单独分析本地存档时，若非空载荷解压或解析失败，`-a` 返回 `1`。对比两个本地存档时，`-a` 比较头部字段，按从 0 开始的下标列出每个变动标志的原值和新值。每个变动标志在 `diff_fields` 中计为一项。
 
 #### 专项选项说明
@@ -437,7 +439,7 @@ siglus-ssu -a --gei <Gameexe.dat> [Gameexe.dat_2] [--angou VALUE]
 | `--read-flags` | 在不修改存档的前提下将 `read.sav` 的未读标记导出为 UTF-8 JSON（默认 `<save_stem>.flags.json`）。可选传入 `Scene.pck` 以校验场景名与标记总数并回溯原 `.ss` 源码 1-based 行号；仅当提供 PCK 时才可搭配 `--angou`。 |
 | `--report-json FILE` | 配合 `--read-flags` 自定义 JSON 报告路径（亦支持 `--report-json=FILE`），自动创建缺失父目录，禁止覆盖输入存档、PCK 或密钥文件。 |
 | `--angou VALUE` | 作为 `.pck`/`.dat`/`Gameexe.dat`/`--word`/带 PCK 的 `--read-flags` 密钥源，或单独运行 `-a --angou VALUE` 检查并打印 `key.txt` 格式 16 字节密钥。 |
-| `--gei` | 分析单个或对比两个 `Gameexe.dat`。对比时引号外的 CRLF/LF/CR 视作等价，并保留键值中的非 ASCII 字符。仅可与 `--angou` 合用。 |
+| `--gei` | 分析单个或对比两个 `Gameexe.dat`。对比时引号外的 CRLF/LF/CR 视作等价，并保留键值中的非 ASCII 字符。`#BGM.N` 按编号的数值分组，按出现顺序对比同一编号的全部定义，保留原始键名。仅可与 `--angou` 合用。 |
 
 #### `--payload` 对比结果说明
 
@@ -603,9 +605,9 @@ siglus-ssu -k [--stats-only] --single KOE_NO <voice_dir> <output_dir>
 | 参数 / 选项 | 说明 |
 | :--- | :--- |
 | `<scene_input>` | `Scene.pck`、单个场景 `.dat` 或递归扫描的 `.dat` 目录（`--single` 时不传）。 |
-| `<voice_dir>` | 单个 `z%04d.ovk` 文件或**非递归直接下层**包含该命名规范文件的目录（场景号不足 4 位左补零，前缀 `z` 不分大小写；同一归档内若存在重复条目号，取索引表中首个匹配行）。 |
+| `<voice_dir>` | 单个 `z%04d.ovk` 文件，或包含此类文件的目录（**不递归**）。前缀 `z` 不区分大小写，场景号不足 4 位时左补零。条目号超出 `0`–`99999` 时中止索引。同一归档中条目号重复时取索引表中首个匹配行。 |
 | `<output_dir>` | 输出目录。 |
-| `--stats-only` | 不写出 `.ogg` 文件，仅生成统计摘要（常规模式下仍写出 `koe_master.csv`；与 `--single` 合用时仅打印摘要）。 |
+| `--stats-only` | 从输入 OVK 归档统计时长，不读写输出目录中的 `.ogg` 文件。常规模式打印摘要并写出 `koe_master.csv`，与 `--single` 合用时仅打印摘要。 |
 | `--single KOE_NO` / `--single=KOE_NO` | 按非负整数语音编号直接写出单个 `<output_dir>/KOE(%09d).ogg`，不建立角色子目录也不写 CSV；找不到对应条目返回 `1`；不兼容 `--angou`。 |
 | `--angou VALUE` | 解密加密场景输入（不可与 `--single` 同用）。 |
 
@@ -695,7 +697,7 @@ siglus-ssu -g --c [--type N] [--refer <ref_g00|ref_dir>] <input_png|input_jpeg|i
 - **`--x`** 提取单个文件或目录直接下层的 `.g00`，保留已存在的 PNG、JPEG 和 JSON 文件。为 Type 2 补写缺失的 `.type2.json` 时，工具会解码复用的 PNG，核对尺寸是否与对应 Cut 的画布一致。PNG 损坏或尺寸不符时不会写出布局。`--trim` 会裁掉透明边缘或左上角背景色边缘（也适用于 Type 3 JPEG），并省略布局文件。未启用 `--trim` 的 Type 3 会校验主 JPEG 标记后直接写出原 JPEG 字节。
   - 每行 `[*]` 表示工作进程刚领取的输入文件。多个进程可并行解码，同一时间只写出一个文件。所有待写文件处理完毕后才显示 `Done` 汇总。
   - 提取时先在输出目录暂存每个文件，由系统安排写盘。突然断电可能导致刚提取的文件丢失或不完整。请删除损坏的文件后重新提取。
-- **`--m`**：传入至少 2 个 `.g00`（支持 `:cutNNN` 后缀选中 Type 2 指定 Cut，如 `sprite.g00:cut002`），按 Cut 中心点 `center` 对齐 Alpha 合成至单个 `<层1>+<层2>+....png`。`--o`（别名 `-o`、`--output`、`--output-dir`）默认当前目录；`--trim` 裁掉合成结果透明/背景边缘。
+- **`--m`** 将至少 2 个 `.g00` 图层按中心点 `center` 对齐，进行 Alpha 合成并输出 `<层1>+<层2>+....png`。仅 Type 2 图层接受 `:cutNNN` 后缀，如 `sprite.g00:cut002`。`--o`（别名 `-o`、`--output`、`--output-dir`）默认为当前目录。`--trim` 裁掉合成结果的透明或背景边缘。
 - **`--c`（全新创建与参考更新）**：
   - `--type N`（别名 `--t N`）：在创建模式指定目标类型（`0`、`2`、`3`），或在 `--refer` 更新模式校验参考文件类型。
   - **创建模式（无 `--refer`）**默认将 PNG 编为 Type 0，JPEG 编为 Type 3。`--type 2` 接受 PNG、JPEG 或 `.json`/`.jsonc` 布局文件。传入单张图片时，工具会自动查找 `.g00.json`、`.g00.jsonc`、`.type2.json`、`.type2.jsonc`、`.json` 或 `.jsonc` 侧车布局，找不到时创建单个 Cut。传入目录时仅处理直接下层文件，指定 `--type 2` 时优先处理布局文件。直接用图片创建时拒绝 `_cut###` 后缀。省略输出路径时写到输入文件旁。
@@ -704,7 +706,7 @@ siglus-ssu -g --c [--type N] [--refer <ref_g00|ref_dir>] <input_png|input_jpeg|i
 
 #### Type 2 布局 JSON / JSONC 规范
 
-提取未裁剪的 Type 2 时，`.png` 会保留透明像素下方的原始 RGB 颜色值以供无损编辑与重建。布局文件支持标准 JSON 及含 `//` / `/* ... */` 注释的 **JSONC**（注意：**不支持尾随逗号**；整数支持按项目固定十进制表写成字符串）：
+提取未裁剪的 Type 2 时，`.png` 会保留透明像素下方的原始 RGB 颜色值以供无损编辑与重建。布局文件支持标准 JSON 及含 `//` 和 `/* ... */` 注释的 **JSONC**，**不支持尾随逗号**。整数字段接受 JSON 整数或按项目固定十进制数字表解析的字符串。浮点数和布尔值会报错。
 
 ```json
 {
@@ -757,7 +759,7 @@ siglus-ssu -s --play <input_file.(nwa|owp)|input_dir> [Gameexe.dat|Gameexe.ini] 
 - **`--x`**：提取 `.nwa`（`pack_mod` -1 与 0..5，16 位单/双声道 PCM）、`.owp` 与 `.ovk`。按固定大小写映射（见 [第 2 节](#路径大小写策略写入安全与锁目录)）检查扩展名；目录输入**递归**并保留子目录结构；默认覆盖已存在输出（除非与本轮其他输出或输入冲突；解码、裁剪或非完整 NWA 块失败时保留旧目标）；OVK 提取先完整读取再发布并在失败时回滚。
 - 提取、裁剪和播放 NWA 时，采样率必须大于 0，PCM 数据必须由完整的采样帧组成。校验失败时保留已有的 WAV 文件。
 - **`--trim <Gameexe.dat|Gameexe.ini>`**：仅将匹配的 `.nwa` / `.owp` 裁剪至 `repeat`–`end` 循环区间（`.owp` 需 `ffmpeg`，`.nwa` 无需；不影响 `.ovk`；循环区无采样时失败并保留旧文件）。
-- **`--a`**：分析单个 `.nwa`/`.ovk`/`.owp`，或逐条对比两个 `.ovk` 归档（编号、`KOE_NO`、体积、采样数与解码后载荷 SHA-256）。
+- **`--a`**：分析单个 `.nwa`/`.ovk`/`.owp`，或对比两个 `.ovk` 归档。按条目号和同号条目的出现次序（`OCC`，每个编号从 1 起算）配对，对比大小、采样数与解码后载荷的 SHA-256。两个文件名均能确定场景号时，还会对比全局语音编号 `KOE_NO`。场景号已知但条目号超出 `0`–`99999` 时，工具会发出警告，将该条目的 `KOE_NO` 显示为 `-`，并继续对比。
 - **`--c`**：目录输入**递归**并保留子目录。创建或提取 `.ovk`/`.owp` 均要求完整无误的 Ogg 流：
   - **OVK 提取命名**：多条目且条目号严格递增输出 `<basename>_<entry_no>.ogg`；单条目、含重复或乱序条目号输出 `<basename>.ovk.<position>.<entry_no>.ogg`（`position` 从 1 起，如 `z0502.ovk.102.593.ogg`）。
   - **OVK 打包规则**：`<basename>.ovk.<position>.<entry_no>.ogg` 即使单文件传入也可创建单条目 `.ovk`（`position` 归档内须唯一，保序且保留重复号）；目录输入时 ≥2 个 `<basename>_<N>.ogg` 自动按序号打包为 `<basename>.ovk`（同一 `z`/`Z` 场景号自动合并为小写 `zNNNN.ovk`，`zNNNN.ovk` 强制要求条目号 `0`–`99999`，超限报错并跳过该归档）；其余 `.ogg` 分别编码为 `.owp`（固定 XOR `0x39`）。
@@ -813,7 +815,7 @@ siglus-ssu -v --c <input_ogv> <output_omv|output_dir> [--refer ref.omv] [--mode 
 
 | 选项 | 说明 |
 | :--- | :--- |
-| `--refer <ref.omv>` | 从参考 `.omv` 复制 `mode` 与每帧 `flags_hi24`（区间分布）；显式 `--mode` / `--flags` 会覆盖对应项（仅复制元数据，不拷贝视频帧）。 |
+| `--refer <ref.omv>` | 从参考 `.omv` 复制 `mode` 与每帧 `flags_hi24` 的区间分布。显式指定 `--mode` 和 `--flags` 会覆盖对应值。参考文件的帧表（TableB）必须非空，且条目数须与文件头声明的帧数一致。若两者不一致，`-v --a` 会显示 `expected_frames_match: 0`。 |
 | `--mode N` | 设置头部（`@0x28`）像素解释模式（不转码像素），接受十进制或十六进制；无参考文件时默认为 `2`。 |
 | `--flags SPEC` | 设置 TableB 高 24 位标志（默认 `0`；低 8 位自动生成），如 `0x1A2B3C00` 或分段范围 `0-9:0x1A2B3C00,10-:0x00000000`。 |
 
@@ -1165,7 +1167,7 @@ arg            ::= [identifier "="] expr
 - `switch` 最多允许一个 `default` 分支，位置不限。含 `case` 的 `switch` 要求条件为整数或字符串，每个 `case` 值须与条件同为整数或同为字符串。运行时只对条件求值一次，按顺序比对各个 `case`，执行首个匹配分支。若均不匹配，则执行可选的 `default` 分支。分支执行完即退出 `switch`（**不穿透**）。
 - 跳转指令在表达式中对应的表单分别为：`goto` → `void`、`gosub` → `int`、`gosubstr` → `str`。若输出需要兼容反汇编与反编译，调用 `gosub` / `gosubstr` 时应单独传递标量整数或字符串参数。
 - 除档案 `4`、`6`、`14`、`15` 和 `18` 外，所选档案中的选择命令家族（`sel`、`sel_cancel`、`selmsg`、`selmsg_cancel`、`sel_image`）**禁止**出现在条件表达式、`case` 值、命令实参、独立语句形式的 `gosub` / `gosubstr` 实参以及下标 `[expr]` 中。
-- 独立 `string-token` 语句生成 `CD_TEXT`，分配从 0 递增的已读标记并记录当前源码行号。`【 string-token 】` 生成 `CD_NAME`，说话人名称去重记录至 `namae_list`。除档案 `18` 外，两种语句都先插入消息块。系统命令的消息块插入和已读标记分配也由[当前档案](#4-引擎常量配置档案--const-profile)决定。
+- 独立 `string-token` 语句生成 `CD_TEXT`，分配从 0 递增的已读标记并记录当前源码行号。`【 string-token 】` 生成 `CD_NAME`。除档案 `18` 外，两种语句都先插入消息块。调试表 `namae_list` 依据字符串存储顺序判断名称是否重复。字符串乱序后，表中的说话人名称可能重复或遗漏，不影响 `CD_NAME` 显示的名称。系统命令的消息块插入和已读标记分配也由[当前档案](#4-引擎常量配置档案--const-profile)决定。
 - 语法嵌套深度超过 `64` 或表达式树高度超过 `128` 时，编译器与 LSP 会发出警告并继续编译。
 
 ### 7.6 完整语法示例

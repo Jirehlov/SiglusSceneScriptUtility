@@ -255,6 +255,8 @@ def _decode_g00_main_layer(path, cut_index, type2_archives, reuse):
             raise ValueError("empty")
         type_id = data[0]
         if type_id in _SIMPLE_G00_TYPES:
+            if cut_index is not None:
+                raise ValueError(f"{path}: cut{cut_index:03d} requires type 2")
             w, h, payload = _parse_simple_g00(data)
             return _simple_to_pil(type_id, payload, w, h), (0, 0)
         if type_id != 2:
@@ -960,7 +962,11 @@ def _find_layout_sidecar(inp_p: Path):
 
 
 def _layout_integer(value):
-    return parse_integer(value) if isinstance(value, str) else int(value)
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        return parse_integer(value)
+    raise ValueError(f"type2 layout expected an integer, got {type(value).__name__}")
 
 
 def _parse_json_xy(obj, field_name: str):

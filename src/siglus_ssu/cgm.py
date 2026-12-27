@@ -1,3 +1,4 @@
+import struct
 from . import const as C
 from .common import append_diff, format_value, print_limited_diffs, read_i32_le
 from .native_ops import xor_cycle_inplace, lzss_unpack
@@ -39,15 +40,7 @@ def decode_cgm(blob):
         r["errors"].append("bad head")
         return r
     r["head"] = hb.decode("ascii", errors="replace")
-    cnt = read_i32_le(b, 16, default=None)
-    af = read_i32_le(b, 20, default=None)
-    r0 = read_i32_le(b, 24, default=None)
-    r1 = read_i32_le(b, 28, default=None)
-    if cnt is None or af is None or r0 is None or r1 is None:
-        r["errors"].append("bad header")
-        return r
-    r["cnt"] = cnt
-    r["auto_flag"] = af
+    r["cnt"], r["auto_flag"], r0, r1 = struct.unpack_from("<4i", b, 16)
     r["rev"] = (r0, r1)
     rec = 36 if hb == b"CGTABLE" else 60
     r["record_size"] = rec

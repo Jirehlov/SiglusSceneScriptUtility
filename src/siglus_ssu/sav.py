@@ -36,6 +36,10 @@ def _zstr_a(b):
     return s
 
 
+def _quote_string(value):
+    return json.dumps(value, ensure_ascii=False).translate(_JSON_LINE_BREAK_ESCAPES)
+
+
 def _dump_payload_full(prefix, v, out=None):
     def _emit(s: str) -> None:
         if out is None:
@@ -61,7 +65,7 @@ def _dump_payload_full(prefix, v, out=None):
         _emit(f"{prefix}: ")
         return
     if isinstance(v, str) and out is not None:
-        v = json.dumps(v, ensure_ascii=False).translate(_JSON_LINE_BREAK_ESCAPES)
+        v = _quote_string(v)
     _emit(f"{prefix}: {v!s}")
 
 
@@ -375,30 +379,22 @@ class _SaveStreamReader:
         if ln <= 0:
             return ""
         data = self._read(ln * 2, skip=skip)
-        return None if skip else data.decode("utf-16le", "replace")
+        return None if skip else str(data, "utf-16le", "replace")
 
     def c_size(self):
         return (int(self.i32()), int(self.i32()))
 
 
-def _read_fixed_array_header(r, item_size=None):
-    start = r.tell()
-    if start + 8 > len(r.buf):
-        raise ValueError("eof")
-    jump = struct.unpack_from("<i", r.buf, start)[0]
-    cnt = struct.unpack_from("<i", r.buf, start + 4)[0]
-    if not (start + 8 <= jump <= len(r.buf)) or cnt < 0:
+def _read_fixed_array_header(r):
+    jump = r.i32()
+    cnt = r.i32()
+    if cnt < 0 or not r.tell() + cnt * 4 <= jump <= len(r.buf):
         raise ValueError("bad fixed array")
-    if item_size is not None:
-        need = start + 8 + cnt * int(item_size)
-        if need > jump:
-            raise ValueError("bad fixed array")
-    r.seek(start + 8)
     return jump, cnt
 
 
 def _read_fixed_int_list(r, *, with_layout=False):
-    jump, cnt = _read_fixed_array_header(r, item_size=4)
+    jump, cnt = _read_fixed_array_header(r)
     offset = r.tell()
     if with_layout:
         out = {"data_offset": offset, "count": cnt}
@@ -410,12 +406,13 @@ def _read_fixed_int_list(r, *, with_layout=False):
 
 def _read_fixed_str_list(r, *, skip=False):
     jump, cnt = _read_fixed_array_header(r)
+    items = _SaveStreamReader(memoryview(r.buf)[r.tell() : jump])
     if skip:
         for _ in range(cnt):
-            r.str_u16(skip=True)
+            items.str_u16(skip=True)
         out = None
     else:
-        out = [r.str_u16() for _ in range(cnt)]
+        out = [items.str_u16() for _ in range(cnt)]
     r.seek(jump)
     return out
 
@@ -649,7 +646,7 @@ def _try_parse_global_or_config(blob):
             reader = _SaveStreamReader(raw)
             if minor >= 2:
                 reader.seek(8)
-            _read_fixed_array_header(reader, item_size=4)
+            _read_fixed_array_header(reader)
         except (ValueError, RuntimeError, struct.error):
             pass
         else:
@@ -1204,20 +1201,12 @@ def compare_sav(b1, b2):
                 sb = pb.get(key) or []
                 idx = _diff_indices(sa, sb)
                 print(f"diff_{key}: {len(idx)}")
-                shown = 0
-                for i in idx:
-                    va = sa[i] if i < len(sa) else ""
-                    vb = sb[i] if i < len(sb) else ""
-                    if va == vb:
-                        continue
-                    if (not va) and (not vb):
-                        continue
-                    print(f"{key}[{i}]: {dn(va, 60)!s} -> {dn(vb, 60)!s}")
-                    shown += 1
-                    if shown >= 200:
-                        break
-                if len(idx) > shown:
-                    print(f"{key}_more: {len(idx) - shown}")
+                for i in idx[:200]:
+                    va = _quote_string(dn(sa[i], 60)) if i < len(sa) else None
+                    vb = _quote_string(dn(sb[i], 60)) if i < len(sb) else None
+                    print(f"{key}[{i}]: {va} -> {vb}")
+                if len(idx) > 200:
+                    print(f"{key}_more: {len(idx) - 200}")
             ca = pa.get("chrkoe") or []
             cb = pb.get("chrkoe") or []
             _print_chrkoe_diff(

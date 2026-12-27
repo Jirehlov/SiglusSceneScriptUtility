@@ -293,9 +293,6 @@ def _pck_sections(blob, preview=False, input_pck=""):
         "inc_prop_names": inc_prop_names,
         "inc_cmd_names": inc_cmd_names,
     }
-    if not preview:
-        return secs, meta
-    sec(0, hs, "H", "pack_header")
     sec_fixed(
         h.get("inc_prop_list_ofs", 0), h.get("inc_prop_cnt", 0), 8, "P", "inc_prop_list"
     )
@@ -316,6 +313,17 @@ def _pck_sections(blob, preview=False, input_pck=""):
         "c",
         "inc_cmd_name_index_list",
     )
+    if h.get("inc_prop_name_list_ofs", 0) > 0 and ipp_end > h.get(
+        "inc_prop_name_list_ofs", 0
+    ):
+        sec(h.get("inc_prop_name_list_ofs", 0), ipp_end, "s", "inc_prop_name_list")
+    if h.get("inc_cmd_name_list_ofs", 0) > 0 and icn_end > h.get(
+        "inc_cmd_name_list_ofs", 0
+    ):
+        sec(h.get("inc_cmd_name_list_ofs", 0), icn_end, "n", "inc_cmd_name_list")
+    if not preview:
+        return secs, meta
+    sec(0, hs, "H", "pack_header")
     sec_fixed(
         h.get("scn_name_index_list_ofs", 0),
         h.get("scn_name_index_cnt", 0),
@@ -330,14 +338,6 @@ def _pck_sections(blob, preview=False, input_pck=""):
         "I",
         "scn_data_index_list",
     )
-    if h.get("inc_prop_name_list_ofs", 0) > 0 and ipp_end > h.get(
-        "inc_prop_name_list_ofs", 0
-    ):
-        sec(h.get("inc_prop_name_list_ofs", 0), ipp_end, "s", "inc_prop_name_list")
-    if h.get("inc_cmd_name_list_ofs", 0) > 0 and icn_end > h.get(
-        "inc_cmd_name_list_ofs", 0
-    ):
-        sec(h.get("inc_cmd_name_list_ofs", 0), icn_end, "n", "inc_cmd_name_list")
     if h.get("scn_name_list_ofs", 0) > 0 and sn_end > h.get("scn_name_list_ofs", 0):
         sec(h.get("scn_name_list_ofs", 0), sn_end, "S", "scn_name_list")
     scn_data_end = h["scn_data_list_ofs"] + max_pair_end(scn_data_idx)
@@ -472,10 +472,6 @@ def _pck_original_source_entries(blob, h, only_names=()):
             out.append((nm, pos, pos + sz, raw))
         pos += sz
     return out
-
-
-def _pck_original_source_rows(entries):
-    return [(nm, a, b, len(raw), raw) for nm, a, b, raw in entries]
 
 
 def _scene_script_id_keys(name):
@@ -1650,8 +1646,8 @@ def compare_pck(
     ignore_original_sources=False,
     read_paths=None,
 ) -> int:
-    m1 = _pck_sections(b1, preview=False, input_pck=p1)[1]
-    m2 = _pck_sections(b2, preview=False, input_pck=p2)[1]
+    inc1, m1 = _pck_sections(b1, preview=False, input_pck=p1)
+    inc2, m2 = _pck_sections(b2, preview=False, input_pck=p2)
     h1 = m1.get("header") or {}
     h2 = m2.get("header") or {}
     diffs = [
@@ -1745,8 +1741,8 @@ def compare_pck(
             inc_names=(m2["inc_prop_names"], m2["inc_cmd_names"]),
         )
 
-    def _iter_scene_pairs(left, right, scene_keys):
-        for key in scene_keys:
+    def _iter_section_pairs(left, right, sort_key):
+        for key in sorted(left.keys() | right.keys(), key=sort_key):
             left_items = left.get(key, [])
             right_items = right.get(key, [])
             for idx in range(max(len(left_items), len(right_items))):
@@ -1757,7 +1753,6 @@ def compare_pck(
                     right_items[idx] if idx < len(right_items) else None,
                 )
 
-    keys = sorted(set(sm1.keys()) | set(sm2.keys()), key=_id_sort_key)
     same_pack_context = pack_ctx1 == pack_ctx2
     rows = []
     payload_cmp_counts = {
@@ -1769,7 +1764,7 @@ def compare_pck(
     }
     payload_jobs = []
     identical_rows = set()
-    for k, i, r1, r2 in _iter_scene_pairs(sm1, sm2, keys):
+    for k, i, r1, r2 in _iter_section_pairs(sm1, sm2, _id_sort_key):
         row_sid1 = _scene_script_id_get(sid1, k)
         row_sid2 = _scene_script_id_get(sid2, k)
         same_data = bool(
@@ -1821,36 +1816,42 @@ def compare_pck(
             rows[int(row_index)] = tuple(row)
             payload_cmp_counts[payload_cmp] += 1
         rows = [row for row in rows if row is not None]
-    os1 = _pck_original_source_rows(source_entries1)
-    os2 = _pck_original_source_rows(source_entries2)
 
-    def _os_map(lst):
-        m = {}
-        for nm, a, b, sz, sh in lst:
-            m.setdefault(nm, []).append((a, b, sz, sh))
-        return m
+    def _inc_entries(blob, sections):
+        view = memoryview(blob)
+        for start, end, _, name in sections:
+            yield name, start, end, view[start:end]
 
-    om1 = _os_map(os1)
-    om2 = _os_map(os2)
-    okeys = sorted(set(om1.keys()) | set(om2.keys()), key=_id_sort_key)
-    orows = []
-    for k, i, r1, r2 in _iter_scene_pairs(om1, om2, okeys):
-        row_sid1 = _scene_script_id_get(sid1, k)
-        row_sid2 = _scene_script_id_get(sid2, k)
-        if r1 and r2 and r1[2] == r2[2] and r1[3] == r2[3] and row_sid1 == row_sid2:
-            continue
-        s1z = r1[2] if r1 else 0
-        s2z = r2[2] if r2 else 0
-        a1 = hx(r1[0]) if r1 else "-"
-        l1x = hx(r1[1] - 1) if r1 else "-"
-        a2 = hx(r2[0]) if r2 else "-"
-        l2x = hx(r2[1] - 1) if r2 else "-"
-        nm = k if i == 0 else f"{k}#{i:d}"
-        sid_text = _scene_script_id_pair(row_sid1, row_sid2)
-        if compare_payload:
-            orows.append((nm, a1, l1x, s1z, a2, l2x, s2z, sid_text, "-"))
-        else:
-            orows.append((nm, a1, l1x, s1z, a2, l2x, s2z, sid_text))
+    def _section_map(entries):
+        result = {}
+        for name, start, end, data in entries:
+            result.setdefault(name, []).append((start, end, data))
+        return result
+
+    def _section_rows(left, right, *, sources):
+        left = _section_map(left)
+        right = _section_map(right)
+        sort_key = _id_sort_key if sources else None
+        for k, i, r1, r2 in _iter_section_pairs(left, right, sort_key):
+            row_sid1 = _scene_script_id_get(sid1, k) if sources else None
+            row_sid2 = _scene_script_id_get(sid2, k) if sources else None
+            if r1 and r2 and r1[2] == r2[2] and row_sid1 == row_sid2:
+                continue
+            s1z = len(r1[2]) if r1 else 0
+            s2z = len(r2[2]) if r2 else 0
+            a1 = hx(r1[0]) if r1 else "-"
+            l1x = hx(r1[1] - 1) if r1 else "-"
+            a2 = hx(r2[0]) if r2 else "-"
+            l2x = hx(r2[1] - 1) if r2 else "-"
+            nm = k if i == 0 else f"{k}#{i:d}"
+            sid_text = _scene_script_id_pair(row_sid1, row_sid2)
+            row = (nm, a1, l1x, s1z, a2, l2x, s2z, sid_text)
+            yield (*row, "-") if compare_payload else row
+
+    inc_rows = list(
+        _section_rows(_inc_entries(b1, inc1), _inc_entries(b2, inc2), sources=False)
+    )
+    orows = list(_section_rows(source_entries1, source_entries2, sources=True))
 
     def _row_sort_key(row):
         parts = []
@@ -1866,13 +1867,13 @@ def compare_pck(
     if show_ids:
         rows = sorted(rows, key=_row_sort_key)
         orows = sorted(orows, key=_row_sort_key)
-    allrows = rows + orows
+    allrows = inc_rows + rows + orows
     if not allrows:
         if show_ids:
             print("Sections: identical by (name,size,bytes,id)")
         else:
             print("Sections: identical by (name,size,bytes)")
-        if (not os1) and (not os2):
+        if not source_entries1 and not source_entries2:
             print()
             print(
                 "Original sources: unavailable"

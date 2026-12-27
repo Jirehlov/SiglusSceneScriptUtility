@@ -8,6 +8,7 @@ from .common import (
     format_exe_el_source,
     iter_exe_el_sources,
     open_atomic_output,
+    parse_integer,
     read_bytes,
     write_text,
     write_bytes,
@@ -17,6 +18,21 @@ from .native_ops import lzss_pack, lzss_unpack, xor_cycle_inplace
 
 
 _GAMEEXE_ASSIGNMENT = re.compile(r"#?[ \t]*\w[\w.\[\] \t+-]*=", re.ASCII)
+BGM_INTEGER_PATTERN = rf"(?:[+-][ \t]*)?[{C.UNICODE_DECIMAL_RANGES}]+"
+_BGM_KEY = re.compile(
+    rf"#BGM[ \t]*\.[ \t]*({BGM_INTEGER_PATTERN})", re.ASCII | re.IGNORECASE
+)
+
+
+def bgm_index(key: str) -> int | None:
+    match = _BGM_KEY.fullmatch(key.strip(C.UNICODE_WHITESPACE))
+    if not match:
+        return None
+    try:
+        index = parse_integer(match[1].replace(" ", "").replace("\t", ""))
+    except ValueError:
+        return None
+    return index if index >= 0 else None
 
 
 class IniFileAnalizer:

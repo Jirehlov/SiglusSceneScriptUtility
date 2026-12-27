@@ -1,5 +1,11 @@
 from . import const as C
-from .common import format_value, hx, print_limited_diffs, read_i32_le_advancing
+from .common import (
+    append_diff,
+    format_value,
+    hx,
+    print_limited_diffs,
+    read_i32_le_advancing,
+)
 
 _GAN_CODE_VERSION = 10000
 _GAN_VERSION_10000 = 10000
@@ -237,15 +243,7 @@ def compare_gan(b1, b2):
                     print(f"{label} {kind[:-1]}: {message}")
         return 1
     diffs = []
-
-    def _d(k, v1, v2):
-        if v1 == v2:
-            return
-        diffs.append(f"{k}: {format_value(v1)} -> {format_value(v2)}")
-
-    _d("code_version", g1["code_version"], g2["code_version"])
-    _d("version", g1["version"], g2["version"])
-    _d("g00_file_name", g1["g00_file_name"], g2["g00_file_name"])
+    append_diff(diffs, "g00_file_name", g1["g00_file_name"], g2["g00_file_name"])
     s1 = g1["sets"]
     s2 = g2["sets"]
     if len(s1) != len(s2):
@@ -259,11 +257,7 @@ def compare_gan(b1, b2):
             continue
         a = s1[si]
         b = s2[si]
-        _d(
-            f"set[{si:d}].total_time",
-            a["total_time"],
-            b["total_time"],
-        )
+        append_diff(diffs, f"set[{si:d}].total_time", a["total_time"], b["total_time"])
         p1s = a["pats"]
         p2s = b["pats"]
         if len(p1s) != len(p2s):

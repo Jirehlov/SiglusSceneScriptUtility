@@ -197,6 +197,7 @@ def _join_inline_sentences(parts):
     return "\t".join(value for value in vals if value)
 
 
+_INVALID_SOURCE_CHAR_RE = re.compile(r"[\x00\r\x1a]")
 _LINE_LABEL_RE = re.compile(rf"^([{C.UNICODE_WHITESPACE}]*)(#[zl][0-9]+)(?:\t(.*))?$")
 _GOTO_LABEL_REF_RE = re.compile(
     r"[ \t]*(?:#(?:l|z)[0-9]+\t)?goto[ \t]+(#l[0-9]+)[ \t]*"
@@ -837,9 +838,9 @@ class _Decompiler:
         self.hints = hints
         self.str_list = self.bundle["str_list"]
         for index, text in enumerate(self.str_list):
-            if "\r" in text:
+            if match := _INVALID_SOURCE_CHAR_RE.search(text):
                 raise ValueError(
-                    f"cannot decompile string {index}: carriage return (U+000D) "
+                    f"cannot decompile string {index}: U+{ord(match[0]):04X} "
                     "cannot be represented in SS source"
                 )
         self.meta = self.bundle["meta"]

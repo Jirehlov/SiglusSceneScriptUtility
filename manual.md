@@ -371,7 +371,7 @@ siglus-ssu -x --gei <Gameexe.dat|input_dir> [output_dir] [--angou VALUE]
 | `<input_dir>` | With `--disam`, scans immediate `.dat` files (skipping non-scene `.dat`); with `--gei`, locates `Gameexe.dat` using fixed case mapping (see [Section 2](#path-case-policy-write-safety-and-lock-directories)). |
 | `[output_dir]` | Base output directory; defaults to the input file's directory (or the input directory itself). |
 | `--disam` | Also writes `<scene>.dat.txt` (UTF-8 CRLF) containing header, section offsets, `pack_context`, un-XORed `str_list`, `namae_list`, `read_flag_list`, labels, `uncovered_bytes`, and full bytecode disassembly. Incompatible with `--gei`. |
-| `--decompile` | Accepts complete scene `.pck` files, including those from FlixEngine. Standalone `.dat` files, directories and FlixEngine resource archives are unsupported. Reconstructs `<scene>.ss` and shared `__decompiled.inc` under `<extract_dir>/decompiled/` from bytecode and package metadata. Embedded source text is unnecessary, though the OS section may supply a key. Incomplete disassembly fails the operation. Speaker names appear in `【】` with quotes when needed (e.g. `【"Alice"】`). Combine with `--disam` to also emit `.dat.txt`. |
+| `--decompile` | Accepts complete scene `.pck` files, including those from FlixEngine. Standalone `.dat` files, directories and FlixEngine resource archives are unsupported. Reconstructs `<scene>.ss` and shared `__decompiled.inc` under `<extract_dir>/decompiled/` from bytecode and package metadata. Embedded source text is unnecessary, though the OS section may supply a key. Decompilation fails if disassembly is incomplete or a scene string contains `U+0000` (NUL), `U+000D` (CR), or `U+001A` (DOS end of file). Speaker names appear in `【】` with quotes when needed (e.g. `【"Alice"】`). Combine with `--disam` to also emit `.dat.txt`. |
 | `--gei` | Restores `Gameexe.dat` as UTF-8 CRLF `Gameexe.ini`; increments suffix `Gameexe_1.ini`, `Gameexe_2.ini`, etc. to avoid overwriting existing files. |
 | `--angou VALUE` | Specify [decryption key source](#3-encryption-keys-and---angou); explicit key files participate in case collision checks against other selected inputs. |
 
@@ -419,10 +419,12 @@ siglus-ssu -a --gei <Gameexe.dat> [Gameexe.dat_2] [--angou VALUE]
 
 - Two-file `-a` returns `2` if either input is a FlixEngine resource `.pck`, including when `--payload` is set. Use `-a` with one file to inspect the archive.
 - For other inputs, `-a` compares files of the same type structurally and analyzes files of different types separately.
-- Any per-file failure returns non-zero. Truncated `.tcr` files return `1` in both single-file analysis and comparison; `.gan` inspection and comparison strip trailing NUL bytes from G00 asset names; failure to parse either input fails structural comparison for `.gan`, `.cgm`, or `.tcr`.
+- Scene `.pck` comparisons list changes to the global property and command tables, including name indexes and names, even without `--payload`.
+- Any per-file failure returns a nonzero exit code. Both analysis and comparison return `1` for truncated `.tcr` files or nonzero curve offsets pointing into the file header. Both operations strip trailing NUL bytes from G00 asset names in `.gan` files. Structural comparison of `.gan`, `.cgm`, or `.tcr` fails if either input cannot be parsed completely.
 - `--readall`, `--apply`, `--read-flags`, and `--word` are standalone sub-operations and cannot be combined with each other or with comparison modifiers.
 - For scene `.pck` files, `-a` adds an `ID` column when it finds `// #SCENE_SCRIPT_ID = NNNN` on the first line of an embedded `.ss` file. It reads UTF-8, CP932, and BOM-marked UTF-16/UTF-32. Comparisons take ID differences into account.
 - Inspecting `config.sav` or `global.sav` exports a single-line escaped text dump `<stem>.txt` in the same directory if not already present (existing files are preserved).
+- If a string in `M` or `global_namae` extends past the end of its array, `--readall` and `--apply` report an error and leave `global.sav` unchanged. When comparing these arrays, `None` means the entry is missing and `""` means it contains an empty string.
 - When inspecting a local save, `-a` returns `1` if it cannot decompress or parse a nonempty payload. When comparing two local saves, `-a` compares header fields and lists each changed flag by zero-based index with its old and new values. Each changed flag counts once in `diff_fields`.
 
 #### Mode-Specific Options
@@ -437,7 +439,7 @@ siglus-ssu -a --gei <Gameexe.dat> [Gameexe.dat_2] [--angou VALUE]
 | `--read-flags` | Export unread flags from `read.sav` to UTF-8 JSON (default `<save_stem>.flags.json`) without modifying the save. Optionally pass `Scene.pck` to validate scene names and flag counts and map each flag to its original 1-based `.ss` source line; `--angou` is accepted only when a PCK is provided. |
 | `--report-json FILE` | Custom JSON report path for `--read-flags` (`--report-json=FILE` also accepted); creates missing parent directories and refuses to overwrite the save, PCK, or key file. |
 | `--angou VALUE` | Key source for `.pck`, `.dat`, `Gameexe.dat`, `--word`, or `--read-flags` with PCK, or run `-a --angou VALUE` alone to print the 16-byte key in `key.txt` format. |
-| `--gei` | Inspect one `Gameexe.dat` or compare two. Line endings (CRLF/LF/CR) outside quotes are normalized before comparison, and non-ASCII keys/values are preserved. Compatible only with `--angou`. |
+| `--gei` | Inspect one `Gameexe.dat` or compare two. Comparison normalizes line endings (CRLF/LF/CR) outside quotes and preserves non-ASCII characters in keys and values. It groups `#BGM.N` definitions by numeric ID and compares all definitions for each ID in order, preserving the original key spelling. Compatible only with `--angou`. |
 
 #### `--payload` Comparison Results
 
@@ -603,9 +605,9 @@ siglus-ssu -k [--stats-only] --single KOE_NO <voice_dir> <output_dir>
 | Parameter / Option | Description |
 | :--- | :--- |
 | `<scene_input>` | `Scene.pck`, single `.dat`, or a `.dat` directory scanned recursively (omitted with `--single`). |
-| `<voice_dir>` | A single `z%04d.ovk` file or a directory whose **immediate children** follow that pattern (4-digit zero-padded scene number, case-insensitive `z`; if duplicate entry numbers exist inside an archive, the first index row wins). |
+| `<voice_dir>` | A single `z%04d.ovk` file or a directory scanned **without recursion** for matching files. The `z` prefix is case-insensitive and scene numbers are padded to at least four digits. An entry number outside `0`–`99999` stops indexing. For duplicate numbers in one archive, the first row wins. |
 | `<output_dir>` | Output directory. |
-| `--stats-only` | Suppress writing `.ogg` files and print summary only (`koe_master.csv` is still written in normal mode; summary-only with `--single`). |
+| `--stats-only` | Measure durations from the input OVK archives without reading or writing `.ogg` files in the output directory. Print the summary and write `koe_master.csv`, or print only the summary with `--single`. |
 | `--single KOE_NO` / `--single=KOE_NO` | Extract one non-negative integer voice ID directly as `<output_dir>/KOE(%09d).ogg` without speaker subdirectories or CSV; returns `1` if missing; incompatible with `--angou`. |
 | `--angou VALUE` | Key source for encrypted scene inputs (incompatible with `--single`). |
 
@@ -695,7 +697,7 @@ siglus-ssu -g --c [--type N] [--refer <ref_g00|ref_dir>] <input_png|input_jpeg|i
 - **`--x`** extracts a single file or the `.g00` files directly in a directory. Existing PNG, JPEG and JSON files are preserved. When creating a missing `.type2.json` layout for Type 2, the tool decodes any reused PNGs and checks their dimensions against the cut canvases. A damaged or incorrectly sized PNG prevents layout creation. `--trim` crops transparent or top-left background borders, including on Type 3 JPEGs, and suppresses layout output. Without `--trim`, Type 3 extraction checks the main JPEG markers and writes the original JPEG bytes.
   - Each `[*]` line shows which input a worker has picked up. Workers can decode files in parallel while writing one output at a time. The `Done` summary appears after all pending writes finish.
   - Extraction stages each file in the output directory and lets the OS schedule disk writes. A power loss can leave recent outputs missing or incomplete. Delete any damaged files before extracting again.
-- **`--m`**: Alpha-composites 2 or more `.g00` layers (accepts `:cutNNN` cut selector on Type 2, e.g. `sprite.g00:cut002`) aligned by `center` into `<layer1>+<layer2>+....png`. `--o` (`-o`, `--output`, `--output-dir`) defaults to CWD; `--trim` crops transparent/background borders of the merged result.
+- **`--m`** aligns two or more `.g00` layers by `center` and alpha-composites them into `<layer1>+<layer2>+....png`. Only Type 2 layers accept `:cutNNN`, as in `sprite.g00:cut002`. `--o` (`-o`, `--output`, `--output-dir`) defaults to the current directory. `--trim` crops transparent or background borders from the result.
 - **`--c` (Create and Reference Update)**:
   - `--type N` (`--t N`): Selects output type (`0`, `2`, `3`) on create, or verifies the reference type on `--refer` update.
   - **Creating files without `--refer`** defaults to Type 0 for PNG and Type 3 for JPEG. `--type 2` accepts a PNG, a JPEG or a `.json`/`.jsonc` layout. For a single image, the tool looks for a `.g00.json`, `.g00.jsonc`, `.type2.json`, `.type2.jsonc`, `.json` or `.jsonc` sidecar and builds one cut if none exists. Directory input is non-recursive. With `--type 2`, the tool processes layouts if present and images otherwise. Direct image inputs with a `_cut###` suffix are rejected. Output defaults to the input directory.
@@ -704,7 +706,7 @@ siglus-ssu -g --c [--type N] [--refer <ref_g00|ref_dir>] <input_png|input_jpeg|i
 
 #### Type 2 Layout JSON / JSONC Specification
 
-Untrimmed Type 2 extraction preserves original RGB values underneath alpha=0 pixels in `.png` for lossless round-trip editing. Layouts accept JSON or **JSONC** (`//` and `/* ... */` comments; **trailing commas rejected**; integers may be strings parsed via the project decimal table):
+Untrimmed Type 2 extraction preserves original RGB values underneath alpha=0 pixels in `.png` for lossless round-trip editing. Layouts accept JSON or **JSONC** with `//` and `/* ... */` comments. **Trailing commas are rejected.** Integer fields accept JSON integers or strings parsed using the project's fixed decimal digit table. Floating-point numbers and booleans are rejected.
 
 ```json
 {
@@ -757,7 +759,7 @@ siglus-ssu -s --play <input_file.(nwa|owp)|input_dir> [Gameexe.dat|Gameexe.ini] 
 - **`--x`**: Extracts `.nwa` (`pack_mod` -1 and 0..5, 16-bit mono/stereo PCM), `.owp`, and `.ovk`. Extensions follow fixed case mapping (see [Section 2](#path-case-policy-write-safety-and-lock-directories)); directory input **recurses** and preserves subdirectories; overwrites existing targets by default unless colliding with inputs or other outputs (failed decode/trim or truncated NWA preserves old target); OVK extraction validates the full archive before publishing and rolls back on failure.
 - NWA extraction, trimming, and playback require a positive sample rate and whole PCM frames. If validation fails, the tool leaves any existing WAV file intact.
 - **`--trim <Gameexe.dat|Gameexe.ini>`**: Trims matched `.nwa` / `.owp` files to their `repeat`–`end` loop span (requires `ffmpeg` for `.owp`, not `.nwa`; ignores `.ovk`; fails and preserves prior target if the loop range has no samples).
-- **`--a`**: Inspects one `.nwa`/`.ovk`/`.owp` or compares two `.ovk` archives entry by entry (entry no, `KOE_NO`, size, samples, and decoded payload SHA-256).
+- **`--a`**: Inspects one `.nwa`/`.ovk`/`.owp` or compares two `.ovk` archives. Entries are paired by entry number and occurrence (`OCC`, starting at 1 for each number). The comparison checks size, sample count, and SHA-256 of the decoded payload. It also compares global `KOE_NO` values when both filenames identify a scene. For a known scene, an entry number outside `0`–`99999` triggers a warning. The comparison continues with `-` in place of that entry’s `KOE_NO`.
 - **`--c`**: Directory input **recurses** and preserves subdirectories. Both `.ovk`/`.owp` extract and build require valid Ogg streams:
   - **OVK extract naming**: Strictly ascending multi-entry archives emit `<basename>_<entry_no>.ogg`; single-entry, duplicate, or out-of-order archives emit `<basename>.ovk.<position>.<entry_no>.ogg` (`position` 1-based, e.g. `z0502.ovk.102.593.ogg`).
   - **OVK packing rules**: `<basename>.ovk.<position>.<entry_no>.ogg` builds a single-entry `.ovk` even from a single file (`position` unique per archive, preserving order and duplicate IDs); in directories, >=2 `<basename>_<N>.ogg` files group into `<basename>.ovk` (same `z`/`Z` scene number merges into lowercase `zNNNN.ovk`, requiring entry IDs `0`–`99999` and skipping the archive on overflow); remaining `.ogg` files encode individually as `.owp` (fixed XOR `0x39`).
@@ -813,7 +815,7 @@ siglus-ssu -v --c <input_ogv> <output_omv|output_dir> [--refer ref.omv] [--mode 
 
 | Option | Description |
 | :--- | :--- |
-| `--refer <ref.omv>` | Copy `mode` and per-frame `flags_hi24` ranges from reference `.omv`; explicit `--mode` / `--flags` override them (copies metadata only, not video frames). |
+| `--refer <ref.omv>` | Copy `mode` and per-frame `flags_hi24` ranges from the reference `.omv`. Explicit `--mode` and `--flags` override the corresponding values. The reference must have a nonempty frame table (TableB) whose entry count matches the header. `-v --a` reports a mismatch as `expected_frames_match: 0`. |
 | `--mode N` | Set header pixel-layout mode (`@0x28`) without transcoding (decimal or hex; defaults to `2` without reference). |
 | `--flags SPEC` | Set TableB upper 24-bit flags (default `0`; low 8 bits generated automatically), e.g., `0x1A2B3C00` or ranges `0-9:0x1A2B3C00,10-:0x00000000`. |
 
@@ -1165,7 +1167,7 @@ Assignment operators (`=` and 11 compound assignments):
 - `switch` allows at most one `default` arm in any position. A `switch` with `case` arms requires an integer or string condition and `case` values of the same type. The condition is evaluated once at runtime. The first matching `case` in source order runs, or the optional `default` runs if none match. Control then leaves the `switch` (**no fallthrough**).
 - Jump expressions have forms `goto` → `void`, `gosub` → `int`, `gosubstr` → `str`. Pass individual scalar integer/string arguments to `gosub` / `gosubstr` when output must remain compatible with disassembly and decompilation.
 - In all profiles except `4`, `6`, `14`, `15`, and `18`, the active profile's selection commands (`sel`, `sel_cancel`, `selmsg`, `selmsg_cancel`, `sel_image`) are **forbidden** inside loop/branch conditions, `case` values, command arguments, standalone `gosub`/`gosubstr` statement arguments, and array indices `[expr]`.
-- Standalone `string-token` statements emit `CD_TEXT` and allocate a zero-based read flag with the current line number. `【 string-token 】` emits `CD_NAME` and deduplicates speaker names in `namae_list`. Both statements insert a message block first, except in profile `18`. The [active profile](#4-engine-constant-profiles---const-profile) also controls automatic message blocks and read flags for built-in commands.
+- Standalone `string-token` statements emit `CD_TEXT` and allocate a zero-based read flag with the current line number. `【 string-token 】` emits `CD_NAME`. Both statements insert a message block first, except in profile `18`. The debug table `namae_list` uses the string storage order to check for duplicate names. Shuffling can cause repeated or missing names in this table without affecting the speaker shown by `CD_NAME`. The [active profile](#4-engine-constant-profiles---const-profile) also controls automatic message blocks and read flags for built-in commands.
 - Syntax nesting depth exceeding `64` or expression-tree height exceeding `128` produces a warning from the compiler and LSP and continues compilation.
 
 ### 7.6 Complete Example

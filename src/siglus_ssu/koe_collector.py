@@ -5922,8 +5922,8 @@ def _index_ovk(voice_dir: str):
             raise ValueError(f"koe: could not read OVK index {full}: {exc}") from exc
         ovk_tables[full] = table
         entry_count += len(table)
-        for e in table:
-            koe_no = scene_no * sound.KOE_ENTRIES_PER_SCENE + int(e.entry_no)
+        for entry in table:
+            koe_no = sound.koe_no_from_entry(scene_no, entry.entry_no, full)
             entries.setdefault(koe_no, {})
     return (
         scene_map,
@@ -6157,9 +6157,9 @@ def main(argv):
             else:
                 path = os.path.join(out_dir, "unreferenced")
             out_path = os.path.join(path, f"KOE({koe_no:09d}).ogg")
-            existing = single and os.path.isfile(out_path)
+            existing = not stats_only and os.path.isfile(out_path)
             duration = read_error = None
-            if not existing:
+            if not single or not existing:
                 try:
                     entry, ogg = read_audio(koe_no)
                     if not single or stats_only:
@@ -6168,7 +6168,6 @@ def main(argv):
                     read_error = exc
             if not single:
                 duration_by_koe[koe_no] = duration
-                existing = os.path.isfile(out_path)
             count_duration = single or bool(refs)
             if count_duration and existing:
                 duration = _duration_from_path(out_path)

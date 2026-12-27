@@ -35,7 +35,7 @@ def _parse(blob):
         of = int(raw_offset)
         if of == 0:
             continue
-        if of < 0 or of + _SUB_HDR_SIZE + 768 > n:
+        if of < _HDR_SIZE or of + _SUB_HDR_SIZE + 768 > n:
             out["errors"].append(f"bad offset[{i:d}]={of:d}")
             continue
         typ = int(read_i32_le(blob, of + 0, strict=True))
@@ -125,15 +125,8 @@ def compare_tcr(b1: bytes, b2: bytes) -> int:
     diffs = []
     append_diff(diffs, "max", int(a.get("max") or 0), int(b.get("max") or 0))
     append_diff(diffs, "cnt", int(a.get("cnt") or 0), int(b.get("cnt") or 0))
-    oa = a.get("offsets") or ()
-    ob = b.get("offsets") or ()
-    if len(oa) != len(ob):
-        diffs.append(f"offsets_len: {len(oa):d} -> {len(ob):d}")
-    for i in range(min(len(oa), len(ob))):
-        if int(oa[i]) != int(ob[i]):
-            diffs.append(f"offset[{i:d}]: {int(oa[i]):d} -> {int(ob[i]):d}")
-            if len(diffs) > 5000:
-                break
+    for i, (oa, ob) in enumerate(zip(a["offsets"], b["offsets"], strict=True)):
+        append_diff(diffs, f"offset[{i:d}]", oa, ob)
     ma = {int(c.get("no") or 0): c for c in (a.get("curves") or [])}
     mb = {int(c.get("no") or 0): c for c in (b.get("curves") or [])}
     for i in range(_OFFSET_COUNT):
