@@ -371,10 +371,12 @@ siglus-ssu -x --gei <Gameexe.dat|input_dir> [output_dir] [--angou VALUE]
 | `<input_dir>` | With `--disam`, scans immediate `.dat` files (skipping non-scene `.dat`); with `--gei`, locates `Gameexe.dat` using fixed case mapping (see [Section 2](#path-case-policy-write-safety-and-lock-directories)). |
 | `[output_dir]` | Base output directory; defaults to the input file's directory (or the input directory itself). |
 | `--disam` | Also writes `<scene>.dat.txt` (UTF-8 CRLF) containing header, section offsets, `pack_context`, un-XORed `str_list`, `namae_list`, `read_flag_list`, labels, `uncovered_bytes`, and full bytecode disassembly. Incompatible with `--gei`. |
-| `--decompile` | Accepts complete scene `.pck` files, including those from FlixEngine. Standalone `.dat` files, directories and FlixEngine resource archives are unsupported. Reconstructs `<scene>.ss` and shared `__decompiled.inc` under `<extract_dir>/decompiled/` from bytecode and package metadata. Embedded source text is unnecessary, though the OS section may supply a key. Decompilation fails if disassembly is incomplete or a scene string contains `U+0000` (NUL), `U+000D` (CR), or `U+001A` (DOS end of file). Speaker names appear in `【】` with quotes when needed (e.g. `【"Alice"】`). Combine with `--disam` to also emit `.dat.txt`. |
-| `--gei` | Restores `Gameexe.dat` as UTF-8 CRLF `Gameexe.ini`; increments suffix `Gameexe_1.ini`, `Gameexe_2.ini`, etc. to avoid overwriting existing files. |
+| `--decompile` | Accepts complete scene `.pck` files, including those from FlixEngine. Standalone `.dat` files, directories and FlixEngine resource archives are unsupported. Reconstructs `<scene>.ss` and shared `__decompiled.inc` under `<extract_dir>/decompiled/` from bytecode and package metadata. Both files use UTF-8 with a BOM and CRLF line endings so the compiler can identify their encoding. Embedded source text is unnecessary, though the OS section may supply a key. Decompilation fails if disassembly is incomplete or a scene string contains `U+0000` (NUL), `U+000D` (CR), or `U+001A` (DOS end of file). Speaker names appear in `【】` with quotes when needed (e.g. `【"Alice"】`). Combine with `--disam` to also emit `.dat.txt`. |
+| `--gei` | Restores `Gameexe.dat` as `Gameexe.ini` using UTF-8 with a BOM and CRLF line endings. Existing files are preserved by choosing the next available name (`Gameexe_1.ini`, `Gameexe_2.ini`, etc.). |
 | `--angou VALUE` | Specify [decryption key source](#3-encryption-keys-and---angou); explicit key files participate in case collision checks against other selected inputs. |
 
+- **Recompiling decompiled scripts**  `--decompile` preserves full-width spaces in global and scene-local property names. To retain unused strings, the generated source may include a string expression in brackets after a command's return type or string arguments after a property name, as in `a("memo")[1]`. These strings are never evaluated at runtime. Removing them changes the string pool and produces a difference in `--payload` comparisons.
+- When local command IDs differ from definition order or calls require different parameters from the implementation, `--decompile` writes scene-local `#command` declarations in ID order. It infers parameter types from calls and uses the implementation's parameters for commands with no calls.
 - **Timestamped directory and collisions**: Extracting a `.pck` always creates and prints an `output_YYYYMMDD_HHMMSS_nnnnnnnnn` subdirectory under `output_dir` (adding a numeric suffix if needed) and reports filenames unrepresentable on the target filesystem. You can edit the extracted OS sources and pass that folder directly to `-c`.
 - **When decryption fails**: If no valid key decrypts the scenes, extraction still saves any embedded original sources and writes encrypted scenes as `<scene>.enc`—returning `0` normally, or `1` after saving available files if `--disam` or `--decompile` was requested.
 
@@ -419,10 +421,10 @@ siglus-ssu -a --gei <Gameexe.dat> [Gameexe.dat_2] [--angou VALUE]
 
 - Two-file `-a` returns `2` if either input is a FlixEngine resource `.pck`, including when `--payload` is set. Use `-a` with one file to inspect the archive.
 - For other inputs, `-a` compares files of the same type structurally and analyzes files of different types separately.
-- Scene `.pck` comparisons list changes to the global property and command tables, including name indexes and names, even without `--payload`.
+- Scene `.pck` comparisons list changes to the global property and command tables, including name indexes and names, even without `--payload`. For embedded sources, the comparison uses the decoded file contents. `SIZE1` and `SIZE2` show the bytes each section occupies in its archive, including both `START` and `LAST`.
 - Any per-file failure returns a nonzero exit code. Both analysis and comparison return `1` for truncated `.tcr` files or nonzero curve offsets pointing into the file header. Both operations strip trailing NUL bytes from G00 asset names in `.gan` files. Structural comparison of `.gan`, `.cgm`, or `.tcr` fails if either input cannot be parsed completely.
 - `--readall`, `--apply`, `--read-flags`, and `--word` are standalone sub-operations and cannot be combined with each other or with comparison modifiers.
-- For scene `.pck` files, `-a` adds an `ID` column when it finds `// #SCENE_SCRIPT_ID = NNNN` on the first line of an embedded `.ss` file. It reads UTF-8, CP932, and BOM-marked UTF-16/UTF-32. Comparisons take ID differences into account.
+- For scene `.pck` files, `-a` adds an `ID` column when it finds `// #SCENE_SCRIPT_ID = NNNN` on the first line of an embedded `.ss` file. It reads UTF-8, CP932, and BOM-marked UTF-16/UTF-32. Each compiled scene uses the ID of the source named by appending `.ss` to the full scene name. For example, the scene `main.ss` takes its ID from `main.ss.ss`. Comparisons take ID differences into account.
 - Inspecting `config.sav` or `global.sav` exports a single-line escaped text dump `<stem>.txt` in the same directory if not already present (existing files are preserved).
 - If a string in `M` or `global_namae` extends past the end of its array, `--readall` and `--apply` report an error and leave `global.sav` unchanged. When comparing these arrays, `None` means the entry is missing and `""` means it contains an empty string.
 - When inspecting a local save, `-a` returns `1` if it cannot decompress or parse a nonempty payload. When comparing two local saves, `-a` compares header fields and lists each changed flag by zero-based index with its old and new values. Each changed flag counts once in `diff_fields`.
@@ -568,12 +570,14 @@ siglus-ssu -d --c [--type N] [--set-shuffle SEED] --test-shuffle [skip0] <expect
 | `--set-shuffle SEED` | Set MSVCRand seed (decimal or hex, default `1`) for trailing padding bytes. |
 | `--test-shuffle [skip0]` | Single-file builds only. Tries up to `16,777,216` MSVCRand skips starting at `skip0` (default `0`) to match `<expected.dbs>` trailing padding bytes. Also supports older files ending in an empty LZSS control group. **Writes output only on a byte-identical match** and protects the reference file. |
 
+Analysis, comparison and export reject out-of-range string offsets, misaligned UTF-16LE offsets and strings without a NUL terminator in the string pool. Export leaves no partial CSV for a rejected table.
+
 #### CSV Format Specification
 
 Exports use **UTF-8 with BOM + CRLF** for Excel. Compilation accepts UTF-8 with or without a BOM. Keep both header rows and the IDs in the first column.
 
 - The `#DATANO` header lists the column call numbers.
-- The `#DATATYPE` header specifies the column types (`S` for strings, `V` for 32-bit integers).
+- The `#DATATYPE` header specifies the column types (`S` for strings, `V` for signed 32-bit integers). The compiler reads the decimal prefix of a `V` cell as described below and uses `0` if the prefix is missing. Values outside `-2147483648` to `2147483647` stop compilation with the record’s starting line and column number.
 - The compiler reads a leading signed decimal integer after optional whitespace as the call number. It skips rows or columns without a numeric prefix, so these can contain comments. Data rows start after `#DATATYPE`.
 - Data rows begin with the row call number, followed by values in header order. All row and column call numbers must fit in **signed 32-bit integers**. When compiling a table, its offsets and total size before padding must also fit in signed 32 bits.
 - Standard CSV quoting applies: double quotes escape as `""`, backslashes remain literal, and literal newlines/tabs go inside quoted cells. Malformed CSV, extra columns, unencodable characters, or strings containing `U+0000` fail compilation with record start line and column coordinates.
@@ -672,6 +676,8 @@ siglus-ssu -m --apply extracted/chapter1.dat
 
 Inspects, extracts, merges, creates, and updates `.g00` image files. Requires `pillow` (see [Section 1](#optional-dependencies-and-external-tools)) for everything except `-g --a` inspection and Type 3 JPEG extraction without `--trim`.
 
+Type 0 requires positive dimensions and exactly four decoded bytes per pixel. If the LZSS32 header declares a different size, inspection, extraction, merging and reference updates fail. A failed update leaves the reference file intact.
+
 When extracting Type 0 and Type 2 without `--trim`, the encoder writes the stored pixels as uncompressed RGBA data in the PNG and compresses long gaps between Type 2 tiles. This preserves all color and alpha values. The combined PNG size can be close to the G00 payload size before LZSS compression. Headers, overlapping tiles and cuts that share data can affect the size. If Rust encoding is unavailable or fails, Python uses the same method.
 
 #### Supported Types
@@ -702,7 +708,7 @@ siglus-ssu -g --c [--type N] [--refer <ref_g00|ref_dir>] <input_png|input_jpeg|i
   - `--type N` (`--t N`): Selects output type (`0`, `2`, `3`) on create, or verifies the reference type on `--refer` update.
   - **Creating files without `--refer`** defaults to Type 0 for PNG and Type 3 for JPEG. `--type 2` accepts a PNG, a JPEG or a `.json`/`.jsonc` layout. For a single image, the tool looks for a `.g00.json`, `.g00.jsonc`, `.type2.json`, `.type2.jsonc`, `.json` or `.jsonc` sidecar and builds one cut if none exists. Directory input is non-recursive. With `--type 2`, the tool processes layouts if present and images otherwise. Direct image inputs with a `_cut###` suffix are rejected. Output defaults to the input directory.
   - **Replacing existing files**: If the output argument names an existing file, the G00 data is written to that file whatever its extension is. The tool prints a warning before it replaces an existing file and then continues. `--m` also warns before replacing an existing PNG. Updating a reference in place prints no warning.
-  - **Updating with `--refer <ref_g00|ref_dir>`** requires a reference directory for directory input. A single image accepts a reference file or directory. Directory lookup uses the [fixed case mapping](#path-case-policy-write-safety-and-lock-directories). Use `<basename>_cut###.png` to target a specific cut. Existing output directories are treated as directories even if their names end in `.g00`. Outputs must preserve input images and other targets' references. Omitting the output path updates the reference **in place**. In-place updates skip rewriting when the pixels match for Types 0–2 or when the JPEG bytes match for Type 3.
+  - **Updating with `--refer <ref_g00|ref_dir>`** requires a reference directory for directory input. A single image accepts a reference file or directory. Directory lookup uses the [fixed case mapping](#path-case-policy-write-safety-and-lock-directories). Use `<basename>_cut###.png` to target a specific cut. Existing output directories are treated as directories even if their names end in `.g00`. Outputs must preserve input images and other targets' references. Omitting the output path updates the reference **in place**. For Type 3, the tool checks the main JPEG markers in the reference before comparing the JPEG bytes. A failed check leaves the reference intact. In-place updates skip rewriting when the pixels match for Types 0–2 or the JPEG bytes match for Type 3.
 
 #### Type 2 Layout JSON / JSONC Specification
 
@@ -802,6 +808,8 @@ siglus-ssu -s --play bgm/
 ### 5.10 Video Mode (`-v` / `--video`)
 
 Extracts all embedded Ogg streams verbatim (including audio tracks); creates `.omv` from the first Theora video stream without re-encoding. Both strictly validate missing, truncated, or CRC-invalid Ogg pages; existing targets prompt `y`/`yes` to confirm overwrite (refusal or locked target preserves the existing file and fails; source Theora changes during packaging also fail). The tool rejects outputs that would overwrite an input or the `--refer` file before prompting. Directory extraction preserves subdirectories and checks all paths for conflicts before writing. Declining an overwrite skips that file and continues the batch.
+
+If the OMV header does not locate an Ogg start page, both analysis and extraction scan for the first valid start page and check its CRC. Extraction also validates the rest of the stream.
 
 #### Syntax
 
@@ -1063,7 +1071,7 @@ All include names visible within global `.inc` files or within a single scene sh
 
 #### Text Replacement and Macro Expansion Rules
 
-- **Body text capture**: During include comment stripping, single quotes receive string-level protection (supporting `\\`, `\"`, `\n` escapes without single-character length enforcement). When subsequently capturing a declaration body, leading whitespace (` `, `\t`, `\n`) is skipped and text is collected up to the next unescaped `#` or EOF without parsing quotes (so `##` is required for a literal `#` even inside quotes), turning newlines into spaces and trimming trailing spaces/tabs; conditional directives inside the body evaluate eagerly.
+- **Body text capture**: During include comment stripping, single quotes receive string-level protection (supporting `\\`, `\"`, `\n` escapes without single-character length enforcement). When subsequently capturing a declaration body, leading whitespace (` `, `\t`, `\n`) is skipped and text is collected up to the next unescaped `#` or EOF without parsing quotes (so `##` is required for a literal `#` even inside quotes), turning newlines into spaces and trimming trailing spaces/tabs; conditional directives inside the body evaluate eagerly. In a skipped branch, `##` emits no `#`.
 - **Matching and precedence**: Replacements match on the **raw character stream before tokenization** (including inside double-quoted strings). `#replace` advances past its inserted replacement (**no rescan**), whereas `#define` and `#define_s` **rescan** from the insertion start. Each trie picks its longest matching key; when both a normal replacement table and a macro parameter match, **the lexicographically larger name wins, with macro parameters winning exact ties**.
 - **Macro parameters and invocation**: Omit `()` when declaring a zero-parameter macro; omitted trailing macro parameters use non-empty defaults, whose body cannot contain `\t` or `\n` and ends at the first `)`. Call arguments follow the macro name immediately in parentheses, with bare `@name` or `@name()` both passing 0 arguments; arguments split at depth-0 unquoted `,`, rejecting empty arguments (`@m(a,,b)`) and excess arguments.
 - **Expansion order and duplicate parameters**: Arguments and defaults are expanded first, then the macro body is expanded with the bound argument values. If a macro repeats a parameter name, all occurrences bind to the **first** definition's argument/default while trailing slots still participate in argument-count and default-value parsing/validation; after body expansion, scanning resumes after the expanded result.

@@ -154,34 +154,23 @@ def _parse_outer_header(file_obj):
 
 def _find_oggs_offset(file_obj):
     file_obj.seek(0)
-    offset = 0
+    signature = OGGS_SIGNATURE + b"\x00"
     tail = b""
-    while True:
-        block = file_obj.read(1024 * 1024)
-        if not block:
-            break
+    while block := file_obj.read(1024 * 1024):
+        end = file_obj.tell()
         buf = tail + block
         search_from = 0
-        while True:
-            index = buf.find(OGGS_SIGNATURE, search_from)
-            if index < 0:
-                break
-            abs_off = offset - len(tail) + index
-            ver_pos = index + 4
-            if ver_pos < len(buf):
-                if buf[ver_pos] == 0:
-                    return abs_off
+        while (index := buf.find(signature, search_from)) >= 0:
+            candidate = end - len(buf) + index
+            try:
+                next(iter_complete_ogg_pages(file_obj, candidate))
+            except (EOFError, ValueError):
+                file_obj.seek(end)
+                search_from = index + 1
             else:
-                cur = file_obj.tell()
-                file_obj.seek(abs_off + 4)
-                vb = file_obj.read(1)
-                file_obj.seek(cur)
-                if vb == b"\x00":
-                    return abs_off
-            search_from = index + 1
-        tail = buf[-8:]
-        offset += len(block)
-    raise ValueError("OggS not found")
+                return candidate
+        tail = buf[-len(OGGS_SIGNATURE) :]
+    raise ValueError("no valid Ogg start page found")
 
 
 def _omv_ogg_offset(file_obj, outer):

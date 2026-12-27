@@ -76,22 +76,24 @@ def dbs_unpack(blob):
     return m_type, merged
 
 
-def _dbs_get_str(m_type, sblob: bytes, ofs: int) -> str:
-    if not sblob:
-        return ""
-    if ofs >= len(sblob):
-        return ""
-    if int(m_type) == 0:
-        end = sblob.find(b"\x00", ofs)
-        if end < 0:
-            end = len(sblob)
-        return sblob[ofs:end].decode("cp932", errors="replace")
-    end = ofs
-    while end + 1 < len(sblob):
-        if sblob[end] == 0 and sblob[end + 1] == 0:
-            break
-        end += 2
-    return sblob[ofs:end].decode("utf-16le", errors="replace")
+def _dbs_str_end(m_type: int, sblob: bytes, ofs: int) -> int:
+    if not 0 <= ofs < len(sblob):
+        raise ValueError(f"dbs string offset {ofs} out of range (size {len(sblob)})")
+    if m_type == 0:
+        end = sblob.find(b"\0", ofs)
+    else:
+        end = sblob.find(b"\0\0", ofs)
+        while end >= 0 and end % 2:
+            end = sblob.find(b"\0\0", end + 1)
+    if end < 0:
+        raise ValueError(f"dbs unterminated string at offset {ofs}")
+    return end
+
+
+def _dbs_get_str(m_type: int, sblob: bytes, ofs: int) -> str:
+    end = _dbs_str_end(m_type, sblob, ofs)
+    encoding = "cp932" if m_type == 0 else "utf-16le"
+    return sblob[ofs:end].decode(encoding, errors="replace")
 
 
 def parse_dbs(m_type: int, data: bytes):
@@ -151,10 +153,22 @@ def parse_dbs(m_type: int, data: bytes):
     if row_cnt:
         row_calls = list(struct.unpack_from(f"<{row_cnt:d}i", data, row_ofs))
     col_headers = []
+    str_blob = data[str_ofs:data_size]
+    stride = col_cnt * 4
+    max_str_ofs = -1
     for i in range(col_cnt):
         call_no, data_type = struct.unpack_from("<2i", data, col_ofs + i * 8)
         col_headers.append((int(call_no), int(data_type)))
-    str_blob = data[str_ofs:data_size] if str_ofs < data_size else b""
+        if data_type & 0xFF != ord("S"):
+            continue
+        for pos in range(data_ofs + i * 4, data_ofs + row_cnt * stride, stride):
+            ofs = struct.unpack_from("<I", data, pos)[0]
+            if m_type and ofs % 2:
+                raise ValueError(f"dbs unaligned UTF-16 string offset {ofs}")
+            if ofs > max_str_ofs:
+                max_str_ofs = ofs
+    if max_str_ofs >= 0:
+        _dbs_str_end(m_type, str_blob, max_str_ofs)
     return {
         "m_type": int(m_type),
         "data_size": int(data_size),
@@ -335,7 +349,7 @@ _DECIMAL_PREFIX = re.compile(
 )
 
 
-def _wtoi_prefix(s: str, *, call_location=None):
+def _wtoi_prefix(s: str, path, line, column, field="call number"):
     m = _DECIMAL_PREFIX.match(s)
     if not m:
         return None
@@ -343,12 +357,9 @@ def _wtoi_prefix(s: str, *, call_location=None):
         value = parse_integer(m.group(1))
     except ValueError:
         value = None
-    if call_location is not None and (
-        value is None or not -(1 << 31) <= value < 1 << 31
-    ):
-        path, line, column = call_location
+    if value is None or not -(1 << 31) <= value < 1 << 31:
         raise ValueError(
-            f"{path}:{line}:{column}: call number must fit a signed 32-bit integer"
+            f"{path}:{line}:{column}: {field} must fit a signed 32-bit integer"
         )
     return value
 
@@ -394,7 +405,9 @@ def _read_official_csv(csv_path: str):
     for ci in range(1, max_cols):
         call_no = _wtoi_prefix(
             datano_row[ci] if ci < len(datano_row) else "",
-            call_location=(csv_path, row_lines[datano_i], ci + 1),
+            csv_path,
+            row_lines[datano_i],
+            ci + 1,
         )
         if call_no is None:
             continue
@@ -424,7 +437,7 @@ def _read_official_csv(csv_path: str):
                 f"{csv_path}:{row_lines[i]}:{max_cols + 1}: "
                 f"CSV row has {len(row)} fields, expected at most {max_cols}"
             )
-        row_call = _wtoi_prefix(row[0], call_location=(csv_path, row_lines[i], 1))
+        row_call = _wtoi_prefix(row[0], csv_path, row_lines[i], 1)
         if row_call is None:
             continue
         row_calls.append(int(row_call))
@@ -493,12 +506,12 @@ def build_dbs_from_csv(
     string_encoding = "cp932" if m_type == 0 else "utf-16le"
     for r in range(row_cnt):
         row = data_rows[r]
+        line_no = data_lines[r]
         base = data_ofs + (r * col_cnt * 4)
         for c in range(col_cnt):
             csv_idx, call_no, dt = col_specs[c]
             cell = row[csv_idx] if csv_idx < len(row) else ""
             if dt == 83:
-                line_no = data_lines[r]
                 if "\0" in cell:
                     raise ValueError(
                         f"{csv_path}:{line_no}:{csv_idx + 1}: "
@@ -521,10 +534,8 @@ def build_dbs_from_csv(
                 str_blob.extend(encoded)
                 struct.pack_into("<I", prefix, base + c * 4, int(ofs))
             else:
-                v = _wtoi_prefix(cell)
-                if v is None:
-                    v = 0
-                struct.pack_into("<I", prefix, base + c * 4, int(v) & 0xFFFFFFFF)
+                v = _wtoi_prefix(cell, csv_path, line_no, csv_idx + 1, "V value")
+                struct.pack_into("<i", prefix, base + c * 4, v or 0)
     data_size = str_ofs + len(str_blob)
     struct.pack_into("<i", prefix, 0, int(data_size))
     expanded = bytes(prefix) + bytes(str_blob)

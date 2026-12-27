@@ -4,6 +4,7 @@ import os
 import struct
 import sys
 import time
+from codecs import BOM_UTF8
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -522,20 +523,6 @@ def _write_dat_txt(
     return write_unique_bytes(out_path, header, pack_bytes, body, dis)
 
 
-def _write_support_inc_lines(root, lines):
-    out_path = os.path.join(root, "__decompiled.inc")
-    merged = []
-    seen = set()
-    for decl in lines:
-        text = decl.strip(C.UNICODE_WHITESPACE)
-        if not text or text in seen:
-            continue
-        seen.add(text)
-        merged.append(text)
-    if merged:
-        write_text(out_path, "\n".join(merged) + "\n", enc="utf-8")
-
-
 def _write_decompiled_ss(dat_path, bundle, out_dir, hints):
     try:
         out_root = os.path.join(out_dir, "decompiled")
@@ -550,7 +537,7 @@ def _write_decompiled_ss(dat_path, bundle, out_dir, hints):
 
             text = _Decompiler(bundle, hints=hints).decompile()
             source = text.replace("\n", "\r\n").encode("utf-8")
-        return write_unique_bytes(out_path, source, sync=False)
+        return write_unique_bytes(out_path, BOM_UTF8, source, sync=False)
     except Exception as exc:
         sys.stderr.write(f"decompile: {dat_path}: {exc}\n")
         return None
@@ -756,7 +743,12 @@ def process_dat_output_items(
                 try:
                     out_root = os.path.join(ready_items[0]["out_dir"], "decompiled")
                     os.makedirs(out_root, exist_ok=True)
-                    _write_support_inc_lines(out_root, hints["inc_lines"])
+                    if hints["inc_lines"]:
+                        write_text(
+                            os.path.join(out_root, "__decompiled.inc"),
+                            "\n".join(hints["inc_lines"]) + "\n",
+                            enc="utf-8-sig",
+                        )
                 except Exception as exc:
                     sys.stderr.write(
                         f"decompile: failed to write shared declarations: {exc}\n"

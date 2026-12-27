@@ -161,7 +161,7 @@ def restore_gameexe_ini(gameexe_dat_path, output_dir, *, explicit_angou=""):
         out_path = os.path.join(out_dir, name)
         try:
             with open_atomic_output(
-                out_path, "w", exclusive=True, encoding="utf-8", newline="\r\n"
+                out_path, "w", exclusive=True, encoding="utf-8-sig", newline="\r\n"
             ) as f:
                 f.write(txt)
         except FileExistsError:

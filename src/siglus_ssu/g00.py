@@ -95,16 +95,28 @@ def de_xor(b: bytes) -> bytes:
     return bytes(out)
 
 
+def _check_type0_size(w: int, h: int, size: int):
+    if not w or not h or size != w * h * 4:
+        raise ValueError(f"type0 pixel data size mismatch: {w}x{h}, {size} bytes")
+
+
 def _parse_simple_g00(d: bytes):
     if len(d) < 5:
         raise ValueError("g00 short")
     w, h = struct.unpack_from("<HH", d, 1)
+    if d[0] == 0:
+        if len(d) < 13:
+            raise ValueError("type0 LZSS32 header is truncated")
+        _, size = struct.unpack_from("<II", d, 5)
+        _check_type0_size(w, h, size)
     return w, h, d[5:]
 
 
 def _decode_simple_g00_bgra(t: int, pay: bytes, w: int, h: int) -> bytes:
     if t == 0:
-        return lzss32(pay)
+        bgra = lzss32(pay)
+        _check_type0_size(w, h, len(bgra))
+        return bgra
     return type1_bgra(lzss(pay), w, h)
 
 
@@ -334,7 +346,7 @@ def _encode_simple(t, pay, w, h, trim):
             image.save(output, "JPEG")
             return (output.getvalue(),)
     bgra = _decode_simple_g00_bgra(t, pay, w, h)
-    if t == 0 and not trim and w and h and len(bgra) == w * h * 4:
+    if t == 0 and not trim:
         return _png_parts(bgra, w, h, [(0, 0, w, h, 0)])
     return _encode_png_bgra(bgra, w, h, trim)
 
@@ -1259,11 +1271,11 @@ def _apply_updates_to_g00(base_bytes: bytes, updates: list, type_expect, report:
             raise ValueError("this g00 type expects a single image (no _cut###)")
     if t == 0:
         img_p, _ = updates[0]
+        bw, bh, payload = _parse_simple_g00(base_bytes)
         bgra, w, h = _load_type0_image_bgra(img_p)
-        bw, bh = struct.unpack_from("<HH", base_bytes, 1)
         if (w, h) != (bw, bh):
             raise ValueError(f"size mismatch: image={w}x{h} base={bw}x{bh}")
-        base_bgra = lzss32(base_bytes[5:])
+        base_bgra = _decode_simple_g00_bgra(t, payload, bw, bh)
         is_changed = base_bgra != bgra
         _report_single_update(report, img_p, (bw, bh), is_changed)
         if not is_changed:
@@ -1271,11 +1283,11 @@ def _apply_updates_to_g00(base_bytes: bytes, updates: list, type_expect, report:
         return bytes([0]) + struct.pack("<HH", w, h) + lzss32_pack(bgra)
     if t == 3:
         img_p, _ = updates[0]
-        bw, bh = struct.unpack_from("<HH", base_bytes, 1)
+        bw, bh, payload = _parse_simple_g00(base_bytes)
         jpeg, w, h = _load_type3_jpeg(img_p)
         if (w, h) != (bw, bh):
             raise ValueError(f"size mismatch: image={w}x{h} base={bw}x{bh}")
-        base_jpeg = de_xor(base_bytes[5:])
+        base_jpeg = _decode_type3_jpeg(payload)
         is_changed = base_jpeg != jpeg
         _report_single_update(report, img_p, (bw, bh), is_changed)
         if not is_changed:

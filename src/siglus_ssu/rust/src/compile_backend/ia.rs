@@ -746,9 +746,11 @@ impl<const TRACK_USAGE: bool> IncAnalyzer<TRACK_USAGE> {
         };
         while pos < self.text.len() {
             if self.text[pos] == '#' && self.text.get(pos + 1) == Some(&'#') {
-                out.push('#');
-                if self.sidecar {
-                    out_source_map.push(source_at(&self.source_map, pos));
+                if !matches!(ifs[depth], 2 | 3) {
+                    out.push('#');
+                    if self.sidecar {
+                        out_source_map.push(source_at(&self.source_map, pos));
+                    }
                 }
                 pos += 2;
                 continue;

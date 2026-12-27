@@ -5,7 +5,6 @@ from collections import Counter
 from .CA import is_zen
 from . import ascii_lower, const as C
 from .common import (
-    format_arg_layout,
     append_element_member,
     delimited_expression,
     new_expression_item_formatter,
@@ -285,38 +284,32 @@ def _line_label_refs(lines):
     return refs
 
 
-def _copy_arg_layout(layout):
-    out = []
-    pending = [(iter(layout or []), out)]
-    while pending:
-        source, target = pending[-1]
-        try:
-            item = next(source)
-        except StopIteration:
-            pending.pop()
-            continue
-        arg = {"form": int(item["form"])}
-        target.append(arg)
-        if "sub" in item:
-            sub = []
-            arg["sub"] = sub
-            pending.append((iter(item["sub"] or []), sub))
-    return out
-
-
 def _merge_arg_layout(current, incoming):
     def _specificity(layout):
         fm_int = C._FORM_CODE[C.FM_INT]
-        return (
-            len(layout),
-            sum(1 for it in layout if it["form"] != fm_int),
-        )
+        return len(layout), sum(form != fm_int for form in layout)
 
-    if not incoming:
-        return _copy_arg_layout(current) or None
-    if not current or _specificity(incoming) >= _specificity(current):
-        return _copy_arg_layout(incoming)
-    return _copy_arg_layout(current)
+    if not current or (incoming and _specificity(incoming) >= _specificity(current)):
+        return incoming
+    return current
+
+
+def _merge_local_args(current, incoming):
+    if current is None or current == incoming:
+        return incoming
+    prefix = 0
+    for old, new in zip(current, incoming):
+        if old != new:
+            break
+        prefix += 1
+    refs = {
+        C._FORM_CODE[C.FM_INTREF],
+        C._FORM_CODE[C.FM_STRREF],
+        C._FORM_CODE[C.FM___ARGSREF],
+    }
+    by_ref = refs.intersection(current[prefix:] + incoming[prefix:])
+    tail = C.FM___ARGSREF if by_ref else C.FM___ARGS
+    return current[:prefix] + (C._FORM_CODE[tail],)
 
 
 def _prefer_return_form(forms):
@@ -740,7 +733,7 @@ def _support_inc_lines_from_hints(hints):
         lines.append(_format_property_decl("#property", name, form, tail))
     for idx in range(hints["global_command_count"]):
         info = hints["global_commands"][idx]
-        args = ", ".join(format_arg_layout(info.get("arg_layout") or [], _form_name))
+        args = ", ".join(map(_form_name, info.get("arg_layout") or ()))
         ret = _declaration_form_name(
             info.get("ret_form", _default_return_form()),
             0 if info.get("returns_value") else None,
@@ -823,7 +816,7 @@ def build_decompile_hints(bundles, status):
                 if def_ret is not None
                 else _default_return_form()
             ),
-            "arg_layout": _copy_arg_layout(info["arg_layout"]),
+            "arg_layout": info["arg_layout"],
             "returns_value": info["returns_value"],
         }
     hints["global_commands"] = {**seed["global_commands"], **out}
@@ -861,12 +854,18 @@ class _Decompiler:
             for ev in self.events
             if ev["op"] == "CD_PUSH" and ev["form"] == C._FORM_CODE[C.FM_STR]
         }
-        unused_strings = Counter(
+        unused_strings = (
             text for idx, text in enumerate(self.str_list) if idx not in used_strings
         )
-        unused_strings.subtract({"dummy": 1})
-        self.preserve_string_pool = any(count > 0 for count in unused_strings.values())
-        self.string_pool_carrier = False
+        self.preserve_string_pool = (
+            next(unused_strings, "dummy") != "dummy"
+            or next(unused_strings, None) is not None
+        )
+        self.command_carrier_ofs = (
+            min(self.local_command_by_ofs, default=None)
+            if self.preserve_string_pool
+            else None
+        )
         self.local_command_name_by_id = {
             info["cmd_id"]: info["name"]
             for info in self.local_command_by_ofs.values()
@@ -1104,10 +1103,11 @@ class _Decompiler:
             if info is None:
                 info = {"ret_forms": set(), "returns_value": False}
                 out[cmd_id] = info
+            layout = tuple(arg["form"] for arg in ev["arg_layout"])
             if cmd_id < self.global_command_count:
-                info["arg_layout"] = _merge_arg_layout(
-                    info.get("arg_layout"), ev["arg_layout"]
-                )
+                info["arg_layout"] = _merge_arg_layout(info.get("arg_layout"), layout)
+            else:
+                info["arg_layout"] = _merge_local_args(info.get("arg_layout"), layout)
             info["ret_forms"].add(ev["ret_form"])
             if self.event_ops[ev_idx + 1 : ev_idx + 2] == ["CD_POP"]:
                 info["returns_value"] = True
@@ -1128,7 +1128,7 @@ class _Decompiler:
             cmd_id = parsed["info"]["cmd_id"]
             if cmd_id >= 0:
                 out[cmd_id] = {
-                    "arg_layout": _copy_arg_layout(parsed["params"]),
+                    "arg_layout": tuple(p["form"] for p in parsed["params"]),
                     "ret_forms": self._return_forms_in_range(
                         parsed["body_ofs"], parsed["trim_end_ofs"]
                     ),
@@ -1140,7 +1140,7 @@ class _Decompiler:
     def _build_scene_inc_lines(self):
         lines = []
         for i, it in enumerate(self.meta["scn_prop_defs"]):
-            name = it["name"].strip(C.UNICODE_WHITESPACE) or f"__prop_{i:d}"
+            name = it["name"] or f"__prop_{i:d}"
             size = it["extra"]
             form = _declaration_form_name(it["form"], size)
             tail = ""
@@ -1148,20 +1148,25 @@ class _Decompiler:
                 tail = f"[{size:d}]"
             lines.append(_format_property_decl("#property", name, form, tail))
         command_offsets = [int(ofs) for ofs in self.meta.get("scn_cmd_list") or []]
-        if command_offsets != sorted(command_offsets):
-            for ofs in command_offsets:
-                command = self.local_command_by_ofs.get(ofs)
-                if not command:
-                    continue
-                cmd_id = int(command["cmd_id"])
-                info = self.command_def_info.get(cmd_id)
-                if not info:
-                    continue
-                args = ", ".join(format_arg_layout(info["arg_layout"], _form_name))
-                ret = self._pick_return_form(
-                    cmd_id,
-                    info["body_range"],
-                )
+        declare = command_offsets != sorted(command_offsets)
+        commands = []
+        for ofs in command_offsets:
+            command = self.local_command_by_ofs.get(ofs)
+            if not command:
+                continue
+            cmd_id = command["cmd_id"]
+            info = self.command_def_info.get(cmd_id)
+            if not info:
+                continue
+            call = self.command_call_info.get(cmd_id)
+            layout = call["arg_layout"] if call else info["arg_layout"]
+            if layout != info["arg_layout"]:
+                declare = True
+            commands.append((command, info, layout))
+        if declare:
+            for command, info, layout in commands:
+                args = ", ".join(map(_form_name, layout))
+                ret = self._pick_return_form(command["cmd_id"], info["body_range"])
                 lines.append(
                     _format_command_decl("#command", command["name"], args, ret)
                 )
@@ -2705,9 +2710,8 @@ class _Decompiler:
                 body_lines.extend(self._with_labels(tail_labels, [], tail.get("line")))
         self._add_suppressed_offsets(int(ev.get("target_ofs", -1) or -1))
         sig = ", ".join(self._render_param(k, p, ctx) for k, p in enumerate(params))
-        if self.preserve_string_pool and not self.string_pool_carrier:
+        if body_ofs == self.command_carrier_ofs:
             ret_name += "[0]"
-            self.string_pool_carrier = True
         head = (
             _format_command_decl(
                 "command",
@@ -3177,7 +3181,7 @@ class _Decompiler:
         return self._with_event(start_idx, out), tramp_idx
 
     def _restore_string_pool(self, lines):
-        if not self.preserve_string_pool or not self.string_pool_carrier:
+        if not self.preserve_string_pool:
             return lines
         from .BS import copy_ia_data
         from .CA import CharacterAnalizer, new_replace_tree
@@ -3194,7 +3198,7 @@ class _Decompiler:
             raise ValueError(f"cannot restore string pool: {ia.es}")
         iad = copy_ia_data(iad)
         text = "\n".join(lines)
-        ca = CharacterAnalizer()
+        ca = CharacterAnalizer(sidecar=True)
         pcad = {}
         if not ca.analize_file(text, iad, pcad):
             raise ValueError(f"cannot restore string pool: {ca.get_error_str()}")
@@ -3211,31 +3215,46 @@ class _Decompiler:
         missing = Counter(self.str_list) - Counter(lad.get("str_list") or [])
         if not missing:
             return lines
-        source_lad, err = la_analize({"scn_text": text, "sidecar": True})
-        if err:
-            raise ValueError(f"cannot restore string pool: {err}")
-        in_command = False
-        bracket = None
-        for atom, span in zip(
-            source_lad.get("atom_list") or [], source_lad.get("atom_span_list") or []
-        ):
-            token = atom.get("type")
-            if token == C.LA_T["COMMAND"]:
-                in_command = True
-            elif in_command and token == C.LA_T["OPEN_BRACKET"]:
-                bracket = span
-            elif in_command and token == C.LA_T["OPEN_BRACE"]:
-                break
-        if bracket is None:
+        carrier = None
+        if self.command_carrier_ofs is not None:
+            in_command = False
+            for atom in lad["atom_list"]:
+                token = atom["type"]
+                if token == C.LA_T["COMMAND"]:
+                    in_command = True
+                elif in_command and token == C.LA_T["OPEN_BRACKET"]:
+                    carrier = atom["id"]
+                elif in_command and token == C.LA_T["OPEN_BRACE"]:
+                    break
+        else:
+            pending = [sad["root"]]
+            while pending:
+                node = pending.pop()
+                if isinstance(node, list):
+                    pending.extend(node)
+                elif isinstance(node, dict):
+                    if (
+                        node.get("node_type") == C.NT_ELM_ELEMENT
+                        and node["element_type"] == C.ET_PROPERTY
+                    ):
+                        idx = node["name"]["atom"]["id"]
+                        if carrier is None or idx < carrier:
+                            carrier = idx
+                    pending.extend(node.values())
+        if carrier is None:
             raise ValueError("cannot locate string pool carrier")
-        index = int(bracket["line"]) - 1
-        column = int(bracket["end_char"])
-        if lines[index][column : column + 2] != "0]":
-            raise ValueError("invalid string pool carrier")
-        carrier = " + ".join(quote_ss_text(value) for value in missing.elements())
-        out = list(lines)
-        out[index] = out[index][:column] + carrier + out[index][column + 1 :]
-        return out
+        span = lad["atom_span_list"][carrier]
+        index = span["line"] - 1
+        column = span["end_char"]
+        line = lines[index]
+        values = [quote_ss_text(value) for value in missing.elements()]
+        if self.command_carrier_ofs is not None:
+            if line[column : column + 2] != "0]":
+                raise ValueError("invalid string pool carrier")
+            lines[index] = line[:column] + " + ".join(values) + line[column + 1 :]
+        else:
+            lines[index] = line[:column] + "(" + ", ".join(values) + ")" + line[column:]
+        return lines
 
     def decompile(self):
         eof_line = self.event_lines[-1] or 0

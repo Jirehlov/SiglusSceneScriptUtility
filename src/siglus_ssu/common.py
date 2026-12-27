@@ -3351,19 +3351,10 @@ def add_gap_sections(secs, used, total):
 def print_sections(secs, total, section_ids=None):
     secs = [s for s in (secs or []) if s[1] > s[0]]
     w = int(C.NAME_W)
-    section_ids = section_ids or {}
-
-    def _section_id(name):
-        key = str(name)
-        exact = ("exact", key)
-        if exact in section_ids:
-            return section_ids[exact]
-        return section_ids.get(("filename", windows_filename_key(key)))
-
     if section_ids:
 
         def _sort_key(t):
-            sid = _section_id(t[3])
+            sid = section_ids.get((t[2], t[3]))
             if sid is None:
                 return (0, t[0], -t[1], t[2], t[3])
             return (1, int(sid), windows_filename_key(t[3]), t[0])
@@ -3381,7 +3372,7 @@ def print_sections(secs, total, section_ids=None):
             f"{'-' * 3:3s}  {'-' * 10:<10s}  {'-' * 10:<10s}  {'-' * 10:10s}  {'-' * 4:<4s}  {'-' * w}"
         )
         for a, b, sym, name in secs:
-            sid = _section_id(name)
+            sid = section_ids.get((sym, name))
             sid_text = "%04d" % int(sid) if sid is not None else "-"
             print(
                 "%3s  %-10s  %-10s  %10d  %-4s  %-*s"

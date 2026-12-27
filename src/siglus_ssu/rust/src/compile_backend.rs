@@ -262,24 +262,44 @@ impl SourceFrontend {
         &self,
         declarations: &IaData,
         text: &str,
+        command_carrier: bool,
     ) -> Result<DecompileStringPool, String> {
-        let strings = analyze_scene(declarations, text, |scene| scene.strings)?;
-        let source = la::lex_scene_text::<true>(text, &self.codes.la, Vec::new(), None, None, None)
-            .map_err(|error| format!("lexer line {}", error.line))?;
-        let mut in_command = false;
-        let mut bracket = None;
-        for (atom, span) in source.atom_list.iter().zip(&source.atom_span_list) {
-            if atom.atom_type == self.codes.la.command {
-                in_command = true;
-            } else if in_command && atom.atom_type == self.codes.la.open_bracket {
-                bracket = Some((span.line, span.end_char));
-            } else if in_command && atom.atom_type == self.codes.la.open_brace {
-                break;
+        analyze_scene::<true, _>(declarations, text, |scene| {
+            let mut carrier = None;
+            if command_carrier {
+                let mut in_command = false;
+                for atom in scene.atoms {
+                    if atom.atom_type == self.codes.la.command {
+                        in_command = true;
+                    } else if in_command && atom.atom_type == self.codes.la.open_bracket {
+                        carrier = Some(atom.id);
+                    } else if in_command && atom.atom_type == self.codes.la.open_brace {
+                        break;
+                    }
+                }
+            } else {
+                let mut pending = vec![scene.root];
+                while let Some(node) = pending.pop() {
+                    if let ast::AstPayload::ElementExpression { elements, .. } = &node.payload {
+                        for element in elements {
+                            if element.element_type == self.codes.element_type.property
+                                && let Some(atom) = &element.name_atom
+                                && carrier.is_none_or(|id| atom.id < id)
+                            {
+                                carrier = Some(atom.id);
+                            }
+                        }
+                    }
+                    node.payload.visit_children(|child| pending.push(child));
+                }
             }
-        }
-        Ok(DecompileStringPool {
-            strings,
-            carrier: bracket,
+            DecompileStringPool {
+                strings: scene.strings,
+                carrier: carrier.and_then(|id| {
+                    let span = scene.spans.get(id as usize)?;
+                    Some((span.line, span.end_char))
+                }),
+            }
         })
     }
 }
@@ -288,6 +308,8 @@ struct AnalyzedScene<'a, 'src> {
     root: &'a ast::AstNode<'src>,
     declarations: &'a IaData,
     strings: Vec<String>,
+    atoms: &'a [la::Atom],
+    spans: &'a [frontend_common::SourceSpan],
     unknowns: &'src [String],
     label_count: usize,
     expanded_lines: &'a [usize],
@@ -316,14 +338,14 @@ impl AnalyzedScene<'_, '_> {
     }
 }
 
-fn analyze_scene<T>(
+fn analyze_scene<const DECOMPILED: bool, T>(
     declarations: &IaData,
     text: &str,
     output: impl FnOnce(AnalyzedScene<'_, '_>) -> T,
 ) -> Result<T, String> {
     let codes = &declarations.codes;
     let mut data = declarations.for_scene();
-    let mut ca = ca::CharacterAnalyzer::<false>::new_with_usage_tracking(false);
+    let mut ca = ca::CharacterAnalyzer::<false>::new_with_usage_tracking(DECOMPILED);
     let first = ca.analyze_file_1(text).map_err(|_| ca.error_str.clone())?;
     let second = ca
         .analyze_file_2_with_stats::<false>(first, &data)
@@ -339,12 +361,21 @@ fn analyze_scene<T>(
             .step2(&mut data, &scratch)
             .map_err(|_| analyzer.error_str.clone())?;
     }
-    let expanded = ca
-        .analyze_line(&second.scene_text, &data.replace_tree)
-        .map_err(|_| ca.error_str.clone())?;
-    let mut lex =
-        la::lex_scene_text::<false>(&expanded, &codes.la, ca.macro_ends, None, None, None)
-            .map_err(|error| format!("lexer line {}", error.line))?;
+    let expanded = if DECOMPILED {
+        second.scene_text
+    } else {
+        ca.analyze_line(&second.scene_text, &data.replace_tree)
+            .map_err(|_| ca.error_str.clone())?
+    };
+    let mut lex = la::lex_scene_text::<DECOMPILED>(
+        &expanded,
+        &codes.la,
+        ca.macro_ends,
+        DECOMPILED.then_some(&second.scene_source_map),
+        None,
+        None,
+    )
+    .map_err(|error| format!("lexer line {}", error.line))?;
     let mut syntax = sa::SyntaxAnalyzer::new(&lex, &lex.unknown_list, codes);
     let root = syntax
         .analyze(&mut data)
@@ -358,6 +389,8 @@ fn analyze_scene<T>(
         root: &root,
         declarations: &data,
         strings: lex.str_list,
+        atoms: &lex.atom_list,
+        spans: &lex.atom_span_list,
         unknowns: &lex.unknown_list,
         label_count: lex.label_list.len(),
         expanded_lines: &lex.expanded_lines,
@@ -382,7 +415,7 @@ impl DialogueProject {
     ) -> PyResult<DialogueAnalysis> {
         crate::catch_native_panic(|| {
             py.detach(|| {
-                analyze_scene(&self.0, text, |scene| {
+                analyze_scene::<false, _>(&self.0, text, |scene| {
                     let mut literal = !scene
                         .unknowns
                         .iter()
@@ -446,7 +479,7 @@ impl DialogueProject {
                     fields: &header_fields,
                     header_size,
                 };
-                analyze_scene(&self.0, text, |scene| {
+                analyze_scene::<false, _>(&self.0, text, |scene| {
                     scene.build_dat(&layout, string_xor_multiplier)
                 })?
             })

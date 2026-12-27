@@ -345,13 +345,13 @@ impl CommandIndex {
     }
 }
 struct CommandDefinition {
-    layout: Vec<Argument>,
+    layout: Vec<i64>,
     returns: std::collections::HashSet<i64>,
     range: (i64, i64),
 }
 #[derive(Default)]
 struct CommandCall {
-    layout: Option<Vec<Argument>>,
+    layout: Option<Vec<i64>>,
     returns: std::collections::HashSet<i64>,
     returns_value: bool,
 }
@@ -375,7 +375,7 @@ struct HintCommand {
     name: SourceText,
     ret_form: Option<i64>,
     returns_value: bool,
-    layout: Option<Vec<Argument>>,
+    layout: Option<Vec<i64>>,
 }
 #[derive(Default)]
 struct DecompileHints {
@@ -393,7 +393,7 @@ struct DecompilerState {
     analysis: Arc<SceneAnalysis>,
     annotations: Arc<Annotations>,
     preserve_string_pool: bool,
-    string_pool_carrier: std::cell::Cell<bool>,
+    command_carrier_offset: Option<i64>,
     for_loops: HashMap<usize, ForLoop>,
     target_counts: std::cell::OnceCell<HashMap<i64, usize>>,
     label_lines: Vec<usize>,
@@ -782,33 +782,12 @@ fn command_source(
     }
     source_concat(&parts)
 }
-fn format_argument_layout(rt: &Runtime, layout: &[Argument]) -> SourceText {
-    let mut frames = vec![(layout, 0, Vec::new())];
-    loop {
-        let (layout, index, parts) = frames.last_mut().unwrap();
-        if *index == layout.len() {
-            let value = source_join(parts, ", ");
-            frames.pop();
-            if let Some((_, _, parts)) = frames.last_mut() {
-                parts.push(source_concat(&[
-                    &rt.native_tables.list_name.chars,
-                    &[91],
-                    &value.chars,
-                    &[93],
-                ]));
-            } else {
-                return value;
-            }
-        } else {
-            let arg = &layout[*index];
-            *index += 1;
-            if arg.form == rt.native_tables.list {
-                frames.push((&arg.sub, 0, Vec::new()));
-            } else {
-                parts.push(declaration_form_source(rt, arg.form, None));
-            }
-        }
-    }
+fn format_argument_layout(rt: &Runtime, layout: &[i64]) -> SourceText {
+    let forms = layout
+        .iter()
+        .map(|&form| declaration_form_source(rt, form, None))
+        .collect::<Vec<_>>();
+    source_join(&forms, ", ")
 }
 fn wrap_source_block(
     head: SourceText,
@@ -1064,7 +1043,7 @@ pub(crate) mod decompiler {
             .iter()
             .enumerate()
         {
-            let name = trim_source(&record_text(info, "name")?);
+            let name = record_text(info, "name")?;
             let name = if name.chars.is_empty() {
                 source(&format!("__prop_{id}"))
             } else {
@@ -1092,15 +1071,27 @@ pub(crate) mod decompiler {
             .iter()
             .map(V::int)
             .collect::<Result<Vec<_>, _>>()?;
-        if !offsets.windows(2).all(|pair| pair[0] <= pair[1]) {
-            for offset in offsets {
-                let Some(command) = instance.analysis.local.get(offset) else {
-                    continue;
-                };
-                let Some(info) = instance.analysis.definitions.get(&command.id) else {
-                    continue;
-                };
-                let params = format_argument_layout(rt, &info.layout);
+        let mut declare = offsets.windows(2).any(|pair| pair[0] > pair[1]);
+        let mut commands = Vec::new();
+        for offset in offsets {
+            let Some(command) = instance.analysis.local.get(offset) else {
+                continue;
+            };
+            let Some(info) = instance.analysis.definitions.get(&command.id) else {
+                continue;
+            };
+            let layout = instance
+                .analysis
+                .calls
+                .get(&command.id)
+                .and_then(|call| call.layout.as_ref())
+                .unwrap_or(&info.layout);
+            declare |= *layout != info.layout;
+            commands.push((command, info, layout));
+        }
+        if declare {
+            for (command, info, layout) in commands {
+                let params = format_argument_layout(rt, layout);
                 let form = pick_return_form(rt, instance, command.id, info.range);
                 out.push(command_source(
                     &rt.native_tables,
@@ -1670,7 +1661,7 @@ impl Runtime {
         instance: &DecompilerState,
         mut lines: Vec<SourceText>,
     ) -> Result<Vec<SourceText>, Failure> {
-        if !instance.preserve_string_pool || !instance.string_pool_carrier.get() {
+        if !instance.preserve_string_pool {
             return Ok(lines);
         }
         let declarations = instance.hints.declarations.get_or_init(|| {
@@ -1682,9 +1673,10 @@ impl Runtime {
             .as_ref()
             .map_err(|error| Failure(format!("cannot restore string pool: {error}")))?;
         let source_text = display_source(&source_join(&lines, "\n"))?;
+        let command_carrier = instance.command_carrier_offset.is_some();
         let pool = self
             .frontend
-            .string_pool(declarations, &source_text)
+            .string_pool(declarations, &source_text, command_carrier)
             .map_err(|error| Failure(format!("cannot restore string pool: {error}")))?;
         let mut counts: HashMap<SourceText, i64> = HashMap::new();
         let mut order = vec![];
@@ -1718,12 +1710,20 @@ impl Runtime {
             .get(index)
             .ok_or_else(|| Failure("invalid string pool carrier line".into()))?
             .chars;
-        if original.get(column..column + 2) != Some(&[48, 93]) {
-            return Err(Failure("invalid string pool carrier".into()));
+        if command_carrier {
+            if original.get(column..column + 2) != Some(&[48, 93]) {
+                return Err(Failure("invalid string pool carrier".into()));
+            }
+            let carrier = source_join(&quoted, " + ");
+            lines[index] =
+                source_concat(&[&original[..column], &carrier.chars, &original[column + 1..]]);
+        } else {
+            let (left, right) = original
+                .split_at_checked(column)
+                .ok_or_else(|| Failure("invalid string pool carrier".into()))?;
+            let carrier = source_join(&quoted, ", ");
+            lines[index] = source_concat(&[left, &[40], &carrier.chars, &[41], right]);
         }
-        let carrier = source_join(&quoted, " + ");
-        lines[index] =
-            source_concat(&[&original[..column], &carrier.chars, &original[column + 1..]]);
         Ok(lines)
     }
 }
@@ -2246,6 +2246,9 @@ struct NativeTables {
     int_list: i64,
     string_list: i64,
     int_ref: i64,
+    string_ref: i64,
+    args: i64,
+    args_ref: i64,
     scalar: [i64; 3],
     receiver: std::collections::HashSet<i64>,
     reference_values: HashMap<i64, i64>,
@@ -2290,6 +2293,7 @@ impl NativeTables {
         let int_list = form("FM_INTLIST")?;
         let string_list = form("FM_STRLIST")?;
         let int_ref = form("FM_INTREF")?;
+        let string_ref = form("FM_STRREF")?;
         let text_map = |name: &str| -> PyResult<HashMap<i64, SourceText>> {
             tables
                 .getattr(name)?
@@ -2377,11 +2381,14 @@ impl NativeTables {
             int_list,
             string_list,
             int_ref,
+            string_ref,
+            args: form("FM___ARGS")?,
+            args_ref: form("FM___ARGSREF")?,
             scalar: [int, string, label],
             receiver: tables.getattr("receiver_forms")?.extract()?,
             reference_values: [
                 (int_ref, int),
-                (form("FM_STRREF")?, string),
+                (string_ref, string),
                 (form("FM_INTLISTREF")?, int_list),
                 (form("FM_STRLISTREF")?, string_list),
             ]
@@ -5773,6 +5780,27 @@ impl DecompileScene {
         }
         Ok(events)
     }
+    fn has_unused_strings(&self) -> bool {
+        let mut used = vec![false; self.strings.len()];
+        for event in self.events.iter() {
+            if event.op == Opcode::Push
+                && event.form == Some(self.tables.string)
+                && let Some(index) = event.value.and_then(|id| usize::try_from(id).ok())
+                && let Some(slot) = used.get_mut(index)
+            {
+                *slot = true;
+            }
+        }
+        let mut unused = self
+            .strings
+            .iter()
+            .zip(used)
+            .filter_map(|(text, used)| (!used).then_some(text));
+        unused
+            .next()
+            .is_some_and(|text| *text != source("dummy") || unused.next().is_some())
+    }
+
     fn annotations_match(&self, local: &CommandIndex) -> bool {
         self.annotations.expressions.len() == self.events.len()
             && local.entries.iter().all(|(_, info)| {
@@ -5900,13 +5928,19 @@ fn make_decompiler(
     hints: Arc<DecompileHints>,
     analysis: Arc<SceneAnalysis>,
 ) -> Result<DecompilerState, Failure> {
+    let preserve_string_pool = scene.has_unused_strings();
+    let command_carrier_offset = if preserve_string_pool {
+        analysis.local.positions.keys().copied().min()
+    } else {
+        None
+    };
     let mut instance = DecompilerState {
         scene: scene.clone(),
         hints,
         analysis,
         annotations: scene.annotations.clone(),
-        preserve_string_pool: false,
-        string_pool_carrier: std::cell::Cell::new(false),
+        preserve_string_pool,
+        command_carrier_offset,
         for_loops: HashMap::new(),
         target_counts: std::cell::OnceCell::new(),
         label_lines: Vec::new(),
@@ -5915,26 +5949,6 @@ fn make_decompiler(
         placed: RefCell::default(),
         for_headers: RefCell::default(),
     };
-    if !instance.analysis.local.entries.is_empty() {
-        let mut used = vec![false; scene.strings.len()];
-        for event in scene.events.iter() {
-            if event.op == Opcode::Push
-                && event.form == Some(rt.native_tables.string)
-                && let Some(index) = event.value.and_then(|id| usize::try_from(id).ok())
-                && let Some(slot) = used.get_mut(index)
-            {
-                *slot = true;
-            }
-        }
-        let mut unused: HashMap<SourceText, i64> = HashMap::new();
-        for (index, text) in scene.strings.iter().enumerate() {
-            if !used[index] {
-                *unused.entry(text.clone()).or_default() += 1;
-            }
-        }
-        *unused.entry(source("dummy")).or_default() -= 1;
-        instance.preserve_string_pool = unused.values().any(|count| *count > 0);
-    }
     if !scene.annotations_match(&instance.analysis.local) {
         let local_names = instance
             .analysis
@@ -8430,8 +8444,18 @@ fn analyze_decompile_scene(
         {
             let id = i64::from(code as u32 & 0xffff);
             let info = calls.entry(id).or_default();
-            if id < scene.pack.counts.1 {
-                choose_argument_layout(&mut info.layout, &event.args, tables.int);
+            let forms = event.args.iter().map(|arg| arg.form);
+            match &mut info.layout {
+                None => info.layout = Some(forms.collect()),
+                Some(layout) if layout.iter().copied().eq(forms.clone()) => {}
+                Some(_) if id < scene.pack.counts.1 => {
+                    choose_argument_layout(
+                        &mut info.layout,
+                        &forms.collect::<Vec<_>>(),
+                        tables.int,
+                    );
+                }
+                Some(layout) => merge_local_args(layout, forms.collect(), tables),
             }
             info.returns.insert(event.ret);
             info.returns_value |= scene
@@ -8459,10 +8483,7 @@ fn analyze_decompile_scene(
                 let layout = parsed
                     .parameters
                     .iter()
-                    .map(|&index| Argument {
-                        form: scene.events[index].form.unwrap_or(0),
-                        sub: vec![],
-                    })
+                    .map(|&index| scene.events[index].form.unwrap_or(0))
                     .collect();
                 definitions.insert(
                     parsed.info.id,
@@ -8486,32 +8507,40 @@ fn analyze_decompile_scene(
 
 #[derive(Default)]
 struct CommandHints {
-    layout: Option<Vec<Argument>>,
+    layout: Option<Vec<i64>>,
     returns_value: bool,
     calls: std::collections::HashSet<i64>,
     definitions: std::collections::HashSet<i64>,
 }
 
-fn choose_argument_layout(
-    current: &mut Option<Vec<Argument>>,
-    incoming: &[Argument],
-    int_form: i64,
-) {
-    if incoming.is_empty() {
-        return;
-    }
-    let specificity = |layout: &[Argument]| {
+fn choose_argument_layout(current: &mut Option<Vec<i64>>, incoming: &[i64], int_form: i64) {
+    let specificity = |layout: &[i64]| {
         (
             layout.len(),
-            layout.iter().filter(|item| item.form != int_form).count(),
+            layout.iter().filter(|&&f| f != int_form).count(),
         )
     };
     if current
         .as_ref()
-        .is_none_or(|old| old.is_empty() || specificity(incoming) >= specificity(old))
+        .is_none_or(|old| specificity(incoming) >= specificity(old))
     {
         *current = Some(incoming.to_vec());
     }
+}
+
+fn merge_local_args(layout: &mut Vec<i64>, incoming: Vec<i64>, tables: &NativeTables) {
+    let prefix = layout
+        .iter()
+        .zip(&incoming)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let refs = [tables.int_ref, tables.string_ref, tables.args_ref];
+    let by_ref = layout[prefix..]
+        .iter()
+        .chain(&incoming[prefix..])
+        .any(|form| refs.contains(form));
+    layout.truncate(prefix);
+    layout.push(if by_ref { tables.args_ref } else { tables.args });
 }
 
 fn native_preferred_form(
@@ -9075,9 +9104,8 @@ impl<'a> SourceParser<'a> {
             .enumerate()
             .map(|(id, index)| decompiler::render_param(self.rt, self.instance, index, id as i64))
             .collect::<Vec<_>>();
-        if self.instance.preserve_string_pool && !self.instance.string_pool_carrier.get() {
+        if self.instance.command_carrier_offset == Some(parsed.body_offset) {
             form = source_concat(&[&form.chars, &source_token!("[0]").chars]);
-            self.instance.string_pool_carrier.set(true);
         }
         let head = command_source(
             &self.rt.native_tables,

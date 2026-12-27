@@ -372,8 +372,17 @@ def _pck_sections(blob, preview=False, input_pck=""):
         else:
             sec(tail_start, n, "U", "unknown data")
     add_gap_sections(secs, used, n)
+    source_ids = _scene_script_id_map(source_entries)
+    section_ids = {}
+    if source_ids:
+        for name in scn_names:
+            section_ids["D", name + ".dat"] = _scene_script_id_get(
+                source_ids, name + ".ss"
+            )
+        for name, *_ in source_entries:
+            section_ids["T", name] = _scene_script_id_get(source_ids, name)
     meta.update(
-        scene_script_ids=_scene_script_id_map(source_entries),
+        section_ids=section_ids,
         original_source_count=len(source_entries),
         original_source_error=source_error,
         original_source_entries=source_entries if not source_error else None,
@@ -509,7 +518,7 @@ def _scene_script_id_map(source_entries):
 
 
 def _scene_script_id_get(mapping, name):
-    if not isinstance(mapping, dict):
+    if not mapping:
         return None
     keys = _scene_script_id_keys(name)
     for key in keys:
@@ -1563,7 +1572,7 @@ def pck(blob: bytes, input_pck: str = "", explicit_angou: str = "") -> int:
             f"note: read_flag stats skipped for {unavailable_scene_files:d} unavailable scene_data item(s)"
         )
     print()
-    print_sections(secs, len(blob), meta.get("scene_script_ids") or {})
+    print_sections(secs, len(blob), meta["section_ids"])
     angou = _pck_angou_content(
         blob,
         input_pck=input_pck,
@@ -1689,14 +1698,6 @@ def compare_pck(
     sid2 = _scene_script_id_map(source_entries2)
     show_ids = bool(sid1 or sid2)
 
-    def _id_sort_key(name):
-        sid = _scene_script_id_get(sid1, name)
-        if sid is None:
-            sid = _scene_script_id_get(sid2, name)
-        if sid is None:
-            return (0, windows_filename_key(name), str(name))
-        return (1, int(sid), windows_filename_key(name), str(name))
-
     exe_el1 = b""
     exe_el2 = b""
     pack_ctx1 = None
@@ -1741,8 +1742,9 @@ def compare_pck(
             inc_names=(m2["inc_prop_names"], m2["inc_cmd_names"]),
         )
 
-    def _iter_section_pairs(left, right, sort_key):
-        for key in sorted(left.keys() | right.keys(), key=sort_key):
+    def _iter_section_pairs(left, right):
+        names = left.keys() | right.keys()
+        for key in sorted(names, key=lambda name: (windows_filename_key(name), name)):
             left_items = left.get(key, [])
             right_items = right.get(key, [])
             for idx in range(max(len(left_items), len(right_items))):
@@ -1752,6 +1754,19 @@ def compare_pck(
                     left_items[idx] if idx < len(left_items) else None,
                     right_items[idx] if idx < len(right_items) else None,
                 )
+
+    def _section_row(name, index, left, right, left_id, right_id):
+        row = [name if index == 0 else f"{name}#{index:d}"]
+        for entry in (left, right):
+            if entry is None:
+                row.extend(("-", "-", 0))
+            else:
+                start, end = entry[:2]
+                row.extend((hx(start), hx(end - 1), end - start))
+        row.append(_scene_script_id_pair(left_id, right_id))
+        if compare_payload:
+            row.append("-")
+        return tuple(row)
 
     same_pack_context = pack_ctx1 == pack_ctx2
     rows = []
@@ -1764,9 +1779,10 @@ def compare_pck(
     }
     payload_jobs = []
     identical_rows = set()
-    for k, i, r1, r2 in _iter_section_pairs(sm1, sm2, _id_sort_key):
-        row_sid1 = _scene_script_id_get(sid1, k)
-        row_sid2 = _scene_script_id_get(sid2, k)
+    for k, i, r1, r2 in _iter_section_pairs(sm1, sm2):
+        source_name = k + ".ss"
+        row_sid1 = _scene_script_id_get(sid1, source_name) if r1 else None
+        row_sid2 = _scene_script_id_get(sid2, source_name) if r2 else None
         same_data = bool(
             r1
             and r2
@@ -1776,14 +1792,6 @@ def compare_pck(
         identical = same_data and row_sid1 == row_sid2 and same_pack_context
         if identical and not compare_payload:
             continue
-        s1z = (r1[1] - r1[0]) if r1 else 0
-        s2z = (r2[1] - r2[0]) if r2 else 0
-        st1 = hx(r1[0]) if r1 else "-"
-        st2 = hx(r2[0]) if r2 else "-"
-        l1x = hx(r1[1] - 1) if r1 else "-"
-        l2x = hx(r2[1] - 1) if r2 else "-"
-        nm = k if i == 0 else f"{k}#{i:d}"
-        sid_text = _scene_script_id_pair(row_sid1, row_sid2)
         if compare_payload:
             if identical:
                 identical_rows.add(len(rows))
@@ -1795,9 +1803,7 @@ def compare_pck(
                     k,
                 )
             )
-            rows.append((nm, st1, l1x, s1z, st2, l2x, s2z, sid_text, "-"))
-        else:
-            rows.append((nm, st1, l1x, s1z, st2, l2x, s2z, sid_text))
+        rows.append(_section_row(k, i, r1, r2, row_sid1, row_sid2))
     if compare_payload and payload_jobs:
         from .parallel import parallel_process_map
 
@@ -1831,22 +1837,12 @@ def compare_pck(
     def _section_rows(left, right, *, sources):
         left = _section_map(left)
         right = _section_map(right)
-        sort_key = _id_sort_key if sources else None
-        for k, i, r1, r2 in _iter_section_pairs(left, right, sort_key):
-            row_sid1 = _scene_script_id_get(sid1, k) if sources else None
-            row_sid2 = _scene_script_id_get(sid2, k) if sources else None
+        for k, i, r1, r2 in _iter_section_pairs(left, right):
+            row_sid1 = _scene_script_id_get(sid1, k) if sources and r1 else None
+            row_sid2 = _scene_script_id_get(sid2, k) if sources and r2 else None
             if r1 and r2 and r1[2] == r2[2] and row_sid1 == row_sid2:
                 continue
-            s1z = len(r1[2]) if r1 else 0
-            s2z = len(r2[2]) if r2 else 0
-            a1 = hx(r1[0]) if r1 else "-"
-            l1x = hx(r1[1] - 1) if r1 else "-"
-            a2 = hx(r2[0]) if r2 else "-"
-            l2x = hx(r2[1] - 1) if r2 else "-"
-            nm = k if i == 0 else f"{k}#{i:d}"
-            sid_text = _scene_script_id_pair(row_sid1, row_sid2)
-            row = (nm, a1, l1x, s1z, a2, l2x, s2z, sid_text)
-            yield (*row, "-") if compare_payload else row
+            yield _section_row(k, i, r1, r2, row_sid1, row_sid2)
 
     inc_rows = list(
         _section_rows(_inc_entries(b1, inc1), _inc_entries(b2, inc2), sources=False)

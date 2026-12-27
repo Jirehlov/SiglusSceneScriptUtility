@@ -2839,7 +2839,7 @@ def definition_locations_for_occurrences(
 
 
 TEXT_DOCUMENT_SYNC_FULL = 1
-LSP_INDEX_CACHE_VERSION = 48
+LSP_INDEX_CACHE_VERSION = 49
 _LSP_INDEX_CACHE_SECONDS = 30 * 24 * 60 * 60
 _LSP_INDEX_CACHE_NAME = re.compile(r"[0-9a-f]{64}\.sqlite3")
 _SCENE_LOCAL_PREFIXES = (

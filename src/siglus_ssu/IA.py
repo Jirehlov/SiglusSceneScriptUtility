@@ -494,9 +494,10 @@ class IncAnalyzer:
                 continue
             if c == "#":
                 if t.startswith("##", i):
-                    after.append("#")
-                    if self.sidecar:
-                        after_source_map.append(source_at(i))
+                    if ifs[d] not in (2, 3):
+                        after.append("#")
+                        if self.sidecar:
+                            after_source_map.append(source_at(i))
                     i += 2
                     continue
                 if t.startswith("#ifdef", i):

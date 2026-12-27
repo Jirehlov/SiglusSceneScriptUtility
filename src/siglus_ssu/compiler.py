@@ -371,7 +371,7 @@ def _compile_cache_state(
     import json
 
     cache_meta = {
-        "schema": 11,
+        "schema": 12,
         "serial": serial,
         "siglus_ssu_version": str(package_version() or ""),
         "charset": enc,
