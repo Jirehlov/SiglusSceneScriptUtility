@@ -335,10 +335,8 @@ _DECIMAL_PREFIX = re.compile(
 )
 
 
-def _wtoi_prefix(s, *, call_location=None):
-    if s is None:
-        return None
-    m = _DECIMAL_PREFIX.match(str(s))
+def _wtoi_prefix(s: str, *, call_location=None):
+    m = _DECIMAL_PREFIX.match(s)
     if not m:
         return None
     try:

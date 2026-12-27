@@ -383,7 +383,7 @@ impl DialogueProject {
         crate::catch_native_panic(|| {
             py.detach(|| {
                 analyze_scene(&self.0, text, |scene| {
-                    let literal = !scene
+                    let mut literal = !scene
                         .unknowns
                         .iter()
                         .any(|name| matches!(name.as_str(), "print" | "namae"))
@@ -400,10 +400,11 @@ impl DialogueProject {
                             ast::AstPayload::Text { string_index } if literal => {
                                 texts.push(scene.strings[string_index].clone());
                             }
-                            ast::AstPayload::DefCommand { command_id, .. }
-                                if command_id < self.0.inc_command_cnt =>
-                            {
-                                commands.push(command_id);
+                            ast::AstPayload::DefCommand { command_id, .. } => {
+                                literal = false;
+                                if command_id < self.0.inc_command_cnt {
+                                    commands.push(command_id);
+                                }
                             }
                             _ => {}
                         }

@@ -325,7 +325,7 @@ def dat_disassembly_bundle(
         if koe_filter:
             parameters["koe_filter"] = koe_filter
         if literal_dialogues:
-            if is_native_available():
+            if is_native_available() and not meta["cmd_label_list"]:
                 result = disassemble_scn_bytes_native(
                     {**parameters, "str_list": [], "string_count": len(str_idx)},
                     annotation_budget,

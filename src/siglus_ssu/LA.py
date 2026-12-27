@@ -91,7 +91,7 @@ KEYWORDS = {
 
 
 def la_analize(pcad, *, skip_invalid=False):
-    s = pcad["scn_text"] + ("\0" * 256)
+    s = pcad["scn_text"] + "\0\0"
     sidecar = bool(pcad.get("sidecar")) or isinstance(pcad.get("scn_source_map"), list)
     cur_line = 1
     atom_list = []

@@ -3,7 +3,7 @@ import operator
 import os
 import re
 from bisect import bisect_left, bisect_right
-from collections import Counter, OrderedDict, defaultdict, deque, namedtuple
+from collections import OrderedDict, defaultdict, deque, namedtuple
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
 from itertools import chain, product
@@ -13,6 +13,7 @@ from . import const as C
 from . import dat
 from . import pck
 from . import sound
+from .word_count import MAX_EXPANDED_TEXT
 from .disam import KOE_NO_LINE, KOE_TRACE_SITE
 from .common import (
     I32_PAIR_STRUCT,
@@ -841,9 +842,13 @@ def _compare_template_offsets(opcode, left, right):
 
 def _template_text(parts, single_unit_names, *, read_code_unit=False):
     merged = []
+    length = 0
     for part in parts:
         if not part:
             continue
+        length += len(part) if type(part) is str else 1
+        if length > MAX_EXPANDED_TEXT:
+            return None
         if type(part) is str and merged and type(merged[-1]) is str:
             merged[-1] += part
         else:
@@ -1124,12 +1129,12 @@ def _operate(opcode, args, *, exact_strings=False):
     if len(args) == 2 and type(args[0]) is str:
         left, right = args
         if type(right) is str:
-            if opcode == C.OP_PLUS:
+            if opcode == C.OP_PLUS and len(left) + len(right) <= MAX_EXPANDED_TEXT:
                 return left + right
             if opcode in _NEGATED_COMPARISON:
                 return _compare_strings(opcode, left, right, exact=exact_strings)
         elif type(right) is int and opcode == C.OP_MULTIPLE:
-            if len(left) * right <= 1 << 20:
+            if len(left) * right <= MAX_EXPANDED_TEXT:
                 return left * right
     return None
 
@@ -2475,6 +2480,39 @@ class _ScriptScene:
     def command_starts(self):
         return sorted(self.ranges)
 
+    @cached_property
+    def dialogue_command_cycles(self):
+        forms = C.resolve_form_code(C.FM_INT), C.resolve_form_code(C.FM_STR)
+        commands = {}
+        for start, end in self.ranges.items():
+            if (
+                start not in self.parameters
+                or not all(p.form in forms for p in self.parameters[start])
+                or _has_entry_in_range(self.non_command_entries, start, end)
+                or _has_entry_in_range(self.command_starts, start + 1, end)
+            ):
+                continue
+            first, last = self.index(start), self.index(end)
+            if all(
+                first <= pred < last
+                for i in range(first, last)
+                for pred in self.predecessors[i]
+            ):
+                commands[start] = any(
+                    pred >= i
+                    for i in range(first, last)
+                    for pred in self.predecessors[i]
+                )
+        return commands
+
+    def dialogue_scope(self, sn, pc):
+        pos = bisect_right(self.command_starts, pc)
+        if pos:
+            start = self.command_starts[pos - 1]
+            if pc < self.ranges[start] and start in self.dialogue_command_cycles:
+                return sn, start, self.ranges[start]
+        return None
+
     def index(self, pc):
         return bisect_left(self.pcs, pc)
 
@@ -3082,7 +3120,7 @@ class _ScriptProgram:
             self._dialogue_dependencies = {}
             self._return_tails = {}
             self.forwarded = defaultdict(set)
-            self.forwarded_slots = defaultdict(dict)
+            self.constant_dialogues = {}
             self._commands_by_start = {}
             self.history_entries = {}
             self.name_keys = set()
@@ -3324,27 +3362,20 @@ class _ScriptProgram:
                 break
         return texts
 
-    def remember_dialogue_outputs(self, sn, positions):
+    def separate_command_dialogues(self, sn, uses):
         scene = self.scenes[sn]
         if scene is None:
-            return
-        string_form = C.resolve_form_code(C.FM_STR)
-        starts = scene.command_starts
-        for slot, pc in positions:
-            i = scene.dialogue_sites.get(pc)
-            if i is None or scene.events[i].effect.args[0] is None:
+            return uses
+        direct = []
+        for text, pc in uses:
+            scope = scene.dialogue_scope(sn, pc)
+            if scope is None or pc not in scene.dialogue_sites:
+                direct.append((text, pc))
                 continue
-            pos = bisect_left(starts, pc)
-            if pos == 0:
-                continue
-            start = starts[pos - 1]
-            end = scene.ranges[start]
-            if pc < end and any(
-                p.form == string_form for p in scene.parameters.get(start, ())
-            ):
-                scope = sn, start, end
-                self.forwarded[scope].add(pc)
-                self.forwarded_slots[scope][pc] = slot
+            self.forwarded[scope].add(pc)
+            if text is not None:
+                self.constant_dialogues[sn, pc] = text
+        return direct
 
     def commands_at(self, sn, start):
         by_start = self._commands_by_start.get(sn)
@@ -3354,33 +3385,6 @@ class _ScriptProgram:
                 by_start[pc].append(command)
             self._commands_by_start[sn] = by_start
         return by_start.get(start, ())
-
-    def direct_dialogue_scopes(self):
-        forms = C.resolve_form_code(C.FM_INT), C.resolve_form_code(C.FM_STR)
-        for scope in self.forwarded_slots:
-            sn, start, end = scope
-            scene = self.scenes[sn]
-            if (
-                not self.commands_at(sn, start)
-                or not all(p.form in forms for p in scene.parameters[start])
-                or _has_entry_in_range(scene.non_command_entries, start, end)
-                or _has_entry_in_range(scene.command_starts, start + 1, end)
-            ):
-                continue
-            first, last = scene.index(start), scene.index(end)
-            if all(
-                first <= pred < last
-                for i in range(first, last)
-                for pred in scene.predecessors[i]
-            ):
-                yield (
-                    scope,
-                    all(
-                        pred < i
-                        for i in range(first, last)
-                        for pred in scene.predecessors[i]
-                    ),
-                )
 
     def forwards_empty_dialogue(self, scope, args, collect):
         sn, start, end = scope
@@ -3750,26 +3754,13 @@ class _ScriptProgram:
         if scene is None or not scene.parameters:
             return set()
         scopes = set()
-        starts = scene.command_starts
         for i in scene.reachable - scene.reference_calls:
             ins = scene.events[i]
             effect = ins.effect
-            if (
-                effect.kind != "call"
-                or effect.args[0] not in commands
-                or not any(
-                    _references(arg) or _uses_call_result(arg)
-                    for arg in effect.args[1:]
-                )
-            ):
+            if effect.kind != "call" or effect.args[0] not in commands:
                 continue
-            pos = bisect_right(starts, ins.pc)
-            if not pos:
-                continue
-            start = starts[pos - 1]
-            end = scene.ranges[start]
-            if ins.pc < end and scene.parameters.get(start):
-                scope = (sn, start, end)
+            scope = scene.dialogue_scope(sn, ins.pc)
+            if scope is not None:
                 if scope not in self.forwarded:
                     scopes.add(scope)
                 self.forwarded[scope].add(ins.pc)
@@ -3809,6 +3800,10 @@ class _ScriptProgram:
                             yield text
                 continue
             if effect.kind == "call" and effect.args[0] in commands:
+                if scene.dialogue_scope(sn, ins.pc) is not None:
+                    for scope, _ in self.routine_targets(sn, effect):
+                        completed[scope] += 1
+                    continue
                 calls.append(ins)
                 if any(
                     _references(arg) or _uses_call_result(arg)
@@ -3824,29 +3819,18 @@ class _ScriptProgram:
             values = bound.get(ins.pc)
             if values is None:
                 values = tuple(map(_evaluate, ins.effect.args))
-            if not any(type(arg) is str for arg in values[1:]):
-                continue
             for scope, args in self.routine_targets(sn, _Effect("call", values)):
                 collect = frozenset(self.forwarded.get(scope, ()))
                 if not collect:
                     continue
+                completed[scope] += 1
                 texts = self.project_value(scope, args, collect=collect)
-                if texts is None:
-                    if (
-                        scope not in completed
-                        or "" not in args
-                        or not self.forwards_empty_dialogue(scope, args, collect)
-                    ):
-                        continue
-                elif texts:
-                    unknown = tuple(None if type(arg) is str else arg for arg in args)
-                    independent = self.project_value(scope, unknown, collect=collect)
-                    if independent:
-                        yield from (Counter(texts) - Counter(independent)).elements()
-                        continue
+                if texts is not None:
                     yield from texts
-                if scope in completed:
-                    completed[scope] += 1
+                elif "" not in args or not self.forwards_empty_dialogue(
+                    scope, args, collect
+                ):
+                    yield None
 
     def missing_schedule(self, sn, effect):
         if (
@@ -3981,14 +3965,14 @@ class _ScriptProgram:
                 if control is None or control[0] or control[2]:
                     return None
                 routine = _Routine((), control[1])
-            elif (
-                control is not None
-                and history
-                and not control[2]
-                and (control[1] is None or _HISTORY_ENABLED not in control[1])
+            elif control is not None and (
+                (not control[0] and not control[1])
+                or (
+                    history
+                    and not control[2]
+                    and (control[1] is None or _HISTORY_ENABLED not in control[1])
+                )
             ):
-                routine = _Routine((), control[1])
-            elif control is not None and not control[0] and not control[1]:
                 routine = _Routine((), control[1])
             elif control is not None and control[0] and allow_close:
                 boundary = (
@@ -4567,11 +4551,13 @@ class _ScriptProgram:
                     return None
                 elif collect and kind == "text":
                     if ins.pc in collect:
-                        text = _evaluate(values[0], fields)
-                        if type(text) not in (str, int):
-                            return None
+                        text = self.constant_dialogues.get((sn, ins.pc))
+                        if text is None:
+                            text = _evaluate(values[0], fields)
                         if text != "":
-                            body = (*body, str(text))
+                            if type(text) is int:
+                                text = str(text)
+                            body = (*body, text if type(text) is str else None)
                 elif kind in _CALL_EFFECTS:
                     if self.word_analysis and i in scene.reference_calls:
                         return None
@@ -4597,8 +4583,9 @@ class _ScriptProgram:
                                 active=(*active, scope),
                                 collect=forwarded,
                             )
-                            if texts is None:
+                            if texts is None or len(texts) > steps:
                                 return None
+                            steps -= len(texts)
                             body += texts
                             if i + 1 not in output_flow:
                                 answers.add(body)

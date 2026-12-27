@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import pickle
 import sys
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from itertools import islice
 import siglus_ssu as _runtime
@@ -52,46 +52,45 @@ def _init_process(
     multiplier,
     multiplier_explicit,
     const_profile,
-    state_name,
+    state,
     inherited,
 ):
-    from multiprocessing.shared_memory import SharedMemory
-
     _runtime._configure_output_streams()
     _runtime._LEGACY_FULL = legacy_full
     _runtime._SCENE_STRING_XOR_MULTIPLIER = multiplier
     _runtime._SCENE_STRING_XOR_MULTIPLIER_EXPLICIT = multiplier_explicit
     C.set_profile(const_profile)
-    memory = SharedMemory(state_name)
-    initializer, initargs = pickle.loads(memory.buf)
-    memory.close()
+    if isinstance(state, str):
+        from multiprocessing.shared_memory import SharedMemory
+
+        with closing(SharedMemory(state)) as memory:
+            state = pickle.loads(memory.buf)
+    initializer, initargs = state
     if initializer is not None:
         initializer(*initargs, *inherited)
 
 
-@contextmanager
-def _shared_state(state):
+def _shared_state(data, cleanup):
     from multiprocessing.shared_memory import SharedMemory
 
-    data = pickle.dumps(state)
     memory = SharedMemory(create=True, size=len(data))
-    try:
+    cleanup.callback(memory.unlink)
+    cleanup.callback(memory.close)
+    if sys.platform == "linux":
+        fd = getattr(memory, "_fd", -1)
+        if fd < 0 or not hasattr(os, "pwrite") or os.pwrite(fd, data, 0) != len(data):
+            return None
+    else:
         memory.buf[: len(data)] = data
-        yield memory.name
-    finally:
-        memory.close()
-        memory.unlink()
+    return memory.name
 
 
 @contextmanager
 def process_pool(max_workers: int, initializer=None, initargs=(), inherited=()):
     from concurrent.futures import ProcessPoolExecutor
 
-    _flush_stdio_before_process_pool()
-    with (
-        _shared_state((initializer, initargs)) as state_name,
-        _multiprocessing_main(),
-        ProcessPoolExecutor(
+    def create_pool(state):
+        return ProcessPoolExecutor(
             max_workers=max_workers,
             initializer=_init_process,
             initargs=(
@@ -99,12 +98,27 @@ def process_pool(max_workers: int, initializer=None, initargs=(), inherited=()):
                 _runtime._SCENE_STRING_XOR_MULTIPLIER,
                 _runtime._SCENE_STRING_XOR_MULTIPLIER_EXPLICIT,
                 C.CONST_PROFILE,
-                state_name,
+                state,
                 inherited,
             ),
-        ) as executor,
-    ):
-        yield executor
+        )
+
+    _flush_stdio_before_process_pool()
+    state = initializer, initargs
+    with _multiprocessing_main(), ExitStack() as cleanup:
+        executor = None
+        if initializer is not None:
+            data = pickle.dumps(state)
+            with suppress(ImportError, OSError, MemoryError):
+                name = _shared_state(data, cleanup)
+                if name is not None:
+                    executor = create_pool(name)
+            del data
+        if executor is None:
+            cleanup.close()
+            executor = create_pool(state)
+        with executor:
+            yield executor
 
 
 def _terminate_process_pool(executor) -> None:

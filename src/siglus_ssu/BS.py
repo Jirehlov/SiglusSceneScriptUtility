@@ -1368,11 +1368,9 @@ def compile_one_pipeline(
                 u = (lad or {}).get("unknown_list") or []
                 if 0 <= idx < len(u):
                     unknown_name = str(u[idx])
-            qname = str(ma.last.get("qname") or unknown_name or "")
             if unknown_name:
-                raise RuntimeError(
-                    f"{code}({qname or unknown_name}) at {display_name}:{line}"
-                )
+                qname = ma.last.get("qname") or unknown_name
+                raise RuntimeError(f"{code}({qname}) at {display_name}:{line}")
         raise RuntimeError(fmt_err(code, line))
     if log:
         log_stage("BS", ss_path, ctx)

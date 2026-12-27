@@ -4,6 +4,8 @@ from functools import lru_cache
 
 from . import const as C
 
+MAX_EXPANDED_TEXT = 1 << 20
+
 _CJK_RANGES = (
     (0x3005, 0x3005),
     (0x3007, 0x3007),

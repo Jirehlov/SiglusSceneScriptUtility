@@ -878,23 +878,23 @@ def _count_pck_dialogue_rows(rows, name_keys):
             row.update(_count_pck_dialogue(texts, name_keys))
 
 
-def _pck_resolved_dialogue_texts(uses, program, number):
+def _pck_resolved_dialogue_texts(uses, program, bundle):
+    number = bundle["scene_no"]
+    if uses and bundle["command_ranges"]:
+        uses = program.separate_command_dialogues(number, uses)
     missing = [(i, pc) for i, (text, pc) in enumerate(uses) if text is None]
     texts = [text for text, _ in uses]
     if missing:
         recovered = program.dialogue_values(number, (pc for _, pc in missing))
         for i, pc in missing:
             texts[i] = recovered.get(pc)
-        program.remember_dialogue_outputs(
-            number, ((i, pc) for i, pc in missing if texts[i] is None)
-        )
     return texts
 
 
 def _pck_add_forwarded_dialogues(program, rows, read_scene):
     pending = set(program.forwarded)
-    acyclic = dict(program.direct_dialogue_scopes())
-    expected = dict.fromkeys(acyclic, 0)
+    expected = Counter()
+    cyclic = set()
     unreadable = False
     history = bool(program.history_entries)
     scanned_all = len(program.indexed_scenes) == len(rows)
@@ -903,6 +903,8 @@ def _pck_add_forwarded_dialogues(program, rows, read_scene):
         commands = {}
         for scope in pending:
             number, start, _ = scope
+            if program.scenes[number].dialogue_command_cycles[start]:
+                cyclic.add(scope)
             for command in program.commands_at(number, start):
                 owner = None if command < program.global_commands else number
                 commands[owner, command] = scope
@@ -929,8 +931,7 @@ def _pck_add_forwarded_dialogues(program, rows, read_scene):
             numbers = uses if owner is None else (owner,)
             for number in numbers:
                 count, called = uses[number]
-                if scope in expected:
-                    expected[scope] += count
+                expected[scope] += count
                 if called:
                     matched[number].add(command)
         for number in sorted(matched):
@@ -938,22 +939,18 @@ def _pck_add_forwarded_dialogues(program, rows, read_scene):
             candidates[number].update(calls)
             if calls:
                 pending.update(program.note_forwarded_calls(number, calls))
-    completed = dict.fromkeys(acyclic, 0)
+    completed = Counter()
     for number, commands in candidates.items():
         rows[number]["texts"].extend(
             program.forwarded_dialogues(number, commands, completed)
         )
-    if unreadable:
-        return
-    for scope, count in expected.items():
-        slots = program.forwarded_slots[scope]
+    for scope in program.forwarded:
         if (
-            (not count or acyclic[scope])
-            and completed[scope] == count
-            and program.forwarded[scope] == slots.keys()
+            unreadable
+            or completed[scope] != expected[scope]
+            or (expected[scope] and scope in cyclic)
         ):
-            for slot in slots.values():
-                rows[scope[0]]["texts"][slot] = ""
+            rows[scope[0]]["texts"].append(None)
 
 
 def _pck_cd_word_rows(
@@ -1033,7 +1030,7 @@ def _pck_cd_word_rows(
                     bundle, with_text=True, global_elements=global_elements
                 )
             )
-            texts = _pck_resolved_dialogue_texts(uses, program, item["scene_no"])
+            texts = _pck_resolved_dialogue_texts(uses, program, bundle)
         row["texts"] = texts
         rows.append(row)
     if program is not None:
@@ -1168,7 +1165,7 @@ def _pck_resolve_source_dialogues(files, iad, native_project):
                 if native_pending or Counter(previous) == Counter(
                     value for value, _ in uses
                 ):
-                    texts = _pck_resolved_dialogue_texts(uses, program, number)
+                    texts = _pck_resolved_dialogue_texts(uses, program, bundle)
             if texts is not None:
                 row["texts"] = texts
         elif native_pending:

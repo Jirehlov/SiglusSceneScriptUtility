@@ -228,7 +228,7 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
     read_origins: Option<&[(usize, usize, usize)]>,
     mut token_texts: Option<&mut Vec<(usize, String)>>,
 ) -> Result<LexResult, LexError> {
-    let mut chars = Vec::with_capacity(text.chars().count() + 256);
+    let mut chars = Vec::with_capacity(text.chars().count() + 1);
     let mut start = 0;
     for end in &mut macro_ends {
         chars.extend(text[start..end.offset].chars());
@@ -242,7 +242,7 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
     } else {
         Vec::new()
     };
-    chars.extend(std::iter::repeat_n('\0', 256));
+    chars.push('\0');
     let mut cur_line = 1usize;
     let capacity = (original_len / 4).min(1 << 17);
     let mut atom_list = Vec::with_capacity(capacity);
@@ -298,7 +298,7 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
             codes.close_sumi
         } else if is_zen(ch) {
             let start = i;
-            while i < chars.len() && is_zen(chars[i]) && chars[i] != '【' && chars[i] != '】' {
+            while is_zen(chars[i]) && chars[i] != '【' && chars[i] != '】' {
                 i += 1;
             }
             str_list.push(chars[start..i].iter().collect());
@@ -306,10 +306,9 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
             codes.val_str
         } else if ch == '_' || ch == '$' || ch == '@' || ch.is_ascii_lowercase() {
             let start = i;
-            while i < chars.len()
-                && (chars[i].is_ascii_lowercase()
-                    || chars[i].is_ascii_digit()
-                    || matches!(chars[i], '_' | '$' | '@'))
+            while chars[i].is_ascii_lowercase()
+                || chars[i].is_ascii_digit()
+                || matches!(chars[i], '_' | '$' | '@')
             {
                 i += 1;
             }
@@ -392,9 +391,7 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
         } else if ch == '#' {
             i += 1;
             let start = i;
-            while i < chars.len()
-                && (chars[i] == '_' || chars[i].is_ascii_lowercase() || chars[i].is_ascii_digit())
-            {
+            while chars[i] == '_' || chars[i].is_ascii_lowercase() || chars[i].is_ascii_digit() {
                 i += 1;
             }
             let name: String = chars[start..i].iter().collect();

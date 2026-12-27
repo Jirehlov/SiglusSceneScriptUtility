@@ -11,6 +11,7 @@ from . import SA
 from . import const as C
 from . import dat as DAT
 from . import pck
+from .word_count import MAX_EXPANDED_TEXT
 from .native_ops import lzss_pack, lzss_unpack, xor_cycle_inplace
 from .common import (
     eprint,
@@ -54,9 +55,7 @@ def _csv_escape_text(s: str) -> str:
     return _CSV_SURROGATE_RE.sub(lambda m: f"\\u{ord(m[0]):04X}", s)
 
 
-def _csv_unescape_text(s: str | None) -> str:
-    if s is None:
-        return ""
+def _csv_unescape_text(s: str) -> str:
     if "\\" not in s:
         return s
     out = []
@@ -109,20 +108,7 @@ def _csv_unescape_text(s: str | None) -> str:
 
 
 def _merge_textmap_kind(cur_kind, new_kind):
-    if new_kind not in (
-        TEXTMAP_KIND_DIALOGUE,
-        TEXTMAP_KIND_NAME,
-        TEXTMAP_KIND_OTHER,
-    ):
-        return cur_kind
     if cur_kind in (TEXTMAP_KIND_DIALOGUE, TEXTMAP_KIND_NAME):
-        return cur_kind
-    if cur_kind == TEXTMAP_KIND_OTHER and new_kind in (
-        TEXTMAP_KIND_DIALOGUE,
-        TEXTMAP_KIND_NAME,
-    ):
-        return new_kind
-    if cur_kind == TEXTMAP_KIND_OTHER:
         return cur_kind
     return new_kind
 
@@ -299,6 +285,7 @@ def collect_dialogue_texts(text: str, iad_base):
 
     texts = []
     command_ids = []
+    has_commands = False
     statements_only = "print" not in unknown_list
     pending = [(root or {}).get("sentense_list") if statements_only else root]
     while pending:
@@ -312,6 +299,7 @@ def collect_dialogue_texts(text: str, iad_base):
                 opt = _int_value(atom.get("opt"))
                 texts.append(str_list[opt] if 0 <= opt < len(str_list) else None)
             elif nt == C.NT_S_DEF_CMD:
+                has_commands = True
                 command_id = node["def_cmd"]["cmd_id"]
                 if command_id < iad_base["inc_command_cnt"]:
                     command_ids.append(command_id)
@@ -338,50 +326,52 @@ def collect_dialogue_texts(text: str, iad_base):
     return (
         texts,
         command_ids,
-        "namae" in unknown_list
+        has_commands
+        or "namae" in unknown_list
         or "add_namae" in unknown_list
         and "set_auto_mode_moji_cnt" in unknown_list,
     )
 
 
-class _StringRepeat:
-    __slots__ = ("value", "count")
-
-    def __init__(self, value, count):
-        self.value = value
-        self.count = count
-
-
 def _string_use_fragments(value):
     pending = [value]
-    repeats = []
     while pending:
         part = pending.pop()
         if isinstance(part, tuple):
             left, right = part
             pending.extend((right, left))
-            continue
-        if isinstance(part, _StringRepeat):
-            repeats.append((part.count, []))
-            pending.extend((None, part.value))
-            continue
-        if part is None:
-            if not repeats:
-                continue
-            count, fragments = repeats.pop()
-            part = "".join(fragments) * count
-        if repeats:
-            repeats[-1][1].append(part)
-        else:
+        elif part is not None:
             yield part
 
 
 def _constant_text(value):
-    if value is None:
-        return None
     if isinstance(value, int):
         return str(value)
-    return "".join(_string_use_fragments(value))
+    if not isinstance(value, tuple):
+        return value
+    pending = [value]
+    repeats = []
+    fragments = []
+    length = 0
+    while pending:
+        part = pending.pop()
+        if isinstance(part, tuple):
+            left, right = part
+            if isinstance(right, int):
+                repeats.append((len(fragments), length))
+            pending.extend((right, left))
+        elif isinstance(part, int):
+            start, before = repeats.pop()
+            length = before + (length - before) * part
+            if length > MAX_EXPANDED_TEXT:
+                return None
+            fragments[start:] = ["".join(fragments[start:]) * part]
+        else:
+            length += len(part)
+            if length > MAX_EXPANDED_TEXT:
+                return None
+            fragments.append(part)
+    return "".join(fragments)
 
 
 def _constant_unary(opr, value):
@@ -410,7 +400,7 @@ def _constant_binary(opr, left, right):
                 return ""
             if right == 1:
                 return left
-            return _StringRepeat(left, right)
+            return left, right
     elif opr == C.OP_PLUS:
         return left, right
     return None
