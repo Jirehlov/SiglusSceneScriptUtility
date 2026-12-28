@@ -4,7 +4,7 @@ import os
 import re
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict, defaultdict, deque, namedtuple
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from functools import cached_property, lru_cache
 from itertools import chain, product
 from types import SimpleNamespace
@@ -33,6 +33,8 @@ from .common import (
     looks_like_siglus_dat,
     split_end_of_options,
     is_option_token,
+    read_scn_payload_header,
+    read_struct_list,
 )
 from .path_policy import (
     check_output_inputs,
@@ -109,7 +111,7 @@ def _iter_scene_dat_paths(scene_root: str):
     if not os.path.isdir(scene_root):
         return []
     out = []
-    for base, _dirs, files in walk_read_directory(scene_root):
+    for base, files in walk_read_directory(scene_root):
         for name in files:
             if ascii_lower(name).endswith(".dat"):
                 out.append(os.path.join(base, name))
@@ -118,24 +120,13 @@ def _iter_scene_dat_paths(scene_root: str):
 
 
 def _bundle_relpath(bundle, scene_root: str):
-    bundle = bundle if isinstance(bundle, dict) else {}
-    source = str(bundle.get("koe_source") or "")
+    source = bundle.get("koe_source")
     if source:
         return source.replace("\\", "/")
-    dat_path = str(bundle.get("dat_path") or "")
-    scene_name = str(bundle.get("scene_name") or "")
-    if dat_path:
-        if os.path.isdir(scene_root):
-            try:
-                return os.path.relpath(dat_path, scene_root).replace("\\", "/")
-            except (OSError, ValueError):
-                pass
-        name = os.path.basename(dat_path)
-        if name:
-            return name
-    if scene_name:
-        return scene_name + ".dat"
-    return "<unknown>"
+    dat_path = bundle["dat_path"]
+    if os.path.isdir(scene_root):
+        return os.path.relpath(dat_path, scene_root).replace("\\", "/")
+    return os.path.basename(dat_path)
 
 
 def _iter_scene_bundles(scene_root: str, explicit_angou: str, read_paths):
@@ -159,7 +150,7 @@ def _iter_scene_bundles(scene_root: str, explicit_angou: str, read_paths):
             scene_name = item.get("scene_name")
             scene_no = item.get("scene_no")
             pack_context = item.get("pack_context")
-            display = f"{pck_name}!{rel.replace('\\', '/')}" if rel else pck_name
+            display = f"{pck_name}!{rel.replace('\\', '/')}"
             try:
                 bundle = dat.dat_disassembly_bundle(
                     scene_blob,
@@ -714,6 +705,7 @@ class _Routine:
     effects: tuple
     writes: frozenset | None = frozenset()
     values: tuple = ()
+    unknown_voices: frozenset = dataclass_field(default=frozenset(), compare=False)
 
     def apply(self, facts):
         facts = _discard_facts(facts, self.writes)
@@ -731,6 +723,7 @@ _Dialogue = namedtuple(
     "name body late_name ignore_r possible_cut current history_enabled opened_window",
 )
 _UNKNOWN = _Effect("unknown")
+_UNKNOWN_VOICE = _Effect("standalone", (None,))
 _SELECTED_WINDOW = object()
 _HISTORY_ENABLED = object()
 _MAX_FLOW_STATES = 2048
@@ -1708,6 +1701,24 @@ class _Operands:
             return operand[1]
         return None
 
+    def argument_forms(self, pc):
+        count = I32_STRUCT.unpack_from(self.data, pc + 5)[0]
+        return tuple(
+            form
+            for (form,) in I32_STRUCT.iter_unpack(
+                self.data[pc + 9 : pc + 9 + 4 * count]
+            )
+        )
+
+    def passes_reference(self, pc):
+        return not {self.int_ref, self.str_ref}.isdisjoint(self.argument_forms(pc))
+
+    def statement_root(self, i, floor):
+        start = self.ops.rfind(bytes((C.CD_NL,)), floor, i)
+        if start < 0 or start + 2 >= i or self.ops[start + 1] != C.CD_ELM_POINT:
+            return None
+        return self.pushed_int(start + 2)
+
     def traced_assignment(self, path, form):
         root, member, *indices = path
         if root == self.cur_call:
@@ -2040,13 +2051,14 @@ class _Operands:
             file_name = named.get(
                 "file_name", next((name for name in names if name != ""), "")
             )
-            value = named.get("koe_no")
             if (
-                file_name == ""
+                "koe_no" in named
+                and file_name == ""
                 and named.get("bgm_name", "") == ""
-                and value is not None
-                and not _uses_call_result(value)
             ):
+                value = named["koe_no"]
+                if value is None or _uses_call_result(value):
+                    return _UNKNOWN_VOICE
                 return _Effect("standalone", (value,))
         mode = _WINDOW_MODES.get(member) if owner in (C.FM_GLOBAL, C.FM_MWND) else None
         if q in _QUIET_COMMANDS:
@@ -2214,6 +2226,14 @@ class _ScriptScene:
             self.non_command_entries = sorted(non_command_entries)
             self.bytecode = reader.data, ops, offsets
             self.dialogue_sites = {}
+            literals = (
+                set(map(ascii_lower, reader.strings)) if self.command_names else ()
+            )
+            self.named_commands = {
+                command
+                for name, command in self.command_names.items()
+                if name in literals
+            }
             self.name_keys = {
                 values[0]
                 for _, qualified, code, _, values, named in reader.calls.values()
@@ -2224,7 +2244,7 @@ class _ScriptScene:
                 and type(values[0]) is str
                 and values[0]
             }
-            self.reference_calls = set()
+            self.reference_writes = set()
             self.farcall_forms = {}
             self.object_creates = []
             self.message_timing = []
@@ -2234,6 +2254,7 @@ class _ScriptScene:
             self.name = bundle["scene_name"]
             self.number = bundle["scene_no"]
             self.ref_sites = []
+            unknown_sounds = []
             self.after_close = set()
             self.caption_starts = set()
             self.waited_voices = set()
@@ -2268,6 +2289,12 @@ class _ScriptScene:
                         )
                         sites.append((pc, args[0]))
                 effect = reader.command(i, floor, command)
+                if effect is _UNKNOWN_VOICE:
+                    effect = None
+                    if not dialogue:
+                        previous_pc = self.events[-1].pc if self.events else -1
+                        labelled = any(previous_pc < start <= pc for start in targets)
+                        unknown_sounds.append((len(self.events), labelled))
                 if not dialogue:
                     if (
                         command[1] == "global.__iapp_dummy"
@@ -2298,38 +2325,22 @@ class _ScriptScene:
                     )
                 if effect is None:
                     continue
-                if dialogue and effect.kind in _CALL_EFFECTS:
-                    count = I32_STRUCT.unpack_from(reader.data, pc + 5)[0]
-                    forms = tuple(
-                        form
-                        for (form,) in I32_STRUCT.iter_unpack(
-                            reader.data[pc + 9 : pc + 9 + 4 * count]
-                        )
-                    )
-                    if reader.int_ref in forms or reader.str_ref in forms:
-                        self.reference_calls.add(len(self.events))
-                    if (
-                        effect.kind == "farcall"
-                        and not command[5]
-                        and len(effect.args) == count
-                        and all(
+                if dialogue and (effect.kind in _CALL_EFFECTS or effect is _UNKNOWN):
+                    if reader.passes_reference(pc):
+                        self.reference_writes.add(len(self.events))
+                    if effect.kind == "farcall" and not command[5]:
+                        forms = reader.argument_forms(pc)
+                        if len(effect.args) == len(forms) and all(
                             form in (reader.int_form, reader.str_form) for form in forms
-                        )
-                    ):
-                        self.farcall_forms[pc] = forms[::-1]
+                        ):
+                            self.farcall_forms[pc] = forms[::-1]
                 if (
                     dialogue
                     and effect == _Effect("assign", (None, None))
                     and (command[1] or "").startswith(("intlist.", "strlist."))
+                    and reader.statement_root(i, floor) == C.ELM_GLOBAL_EXCALL
                 ):
-                    start = ops.rfind(bytes((C.CD_NL,)), floor, i)
-                    if (
-                        start >= floor
-                        and start + 2 < i
-                        and ops[start + 1] == C.CD_ELM_POINT
-                        and reader.pushed_int(start + 2) == C.ELM_GLOBAL_EXCALL
-                    ):
-                        self.external_writes.add(len(self.events))
+                    self.external_writes.add(len(self.events))
                 if dialogue and command[1] in ("global.print", "mwnd.print"):
                     self.dialogue_sites[pc] = len(self.events)
                     if effect is _UNKNOWN:
@@ -2377,8 +2388,17 @@ class _ScriptScene:
                     ):
                         continue
                     path = reader.assignment_paths.get(pc)
-                    if dialogue and ref is None and path is not None:
-                        ref = reader.traced_assignment(path, forms[1])
+                    if dialogue and ref is None:
+                        if path is not None:
+                            ref = reader.traced_assignment(path, forms[1])
+                        else:
+                            root = reader.statement_root(i, floor)
+                            if (
+                                root is None
+                                or root == reader.cur_call
+                                or split_element_code(root)[0] == C.ELM_OWNER_CALL_PROP
+                            ):
+                                self.reference_writes.add(len(self.events))
                     effect = _Effect("assign", (ref, value))
                     if C.EARLY_BYTECODE and isinstance(ref, _Parameter):
                         self.local_writes[len(self.events)] = ref.slot
@@ -2431,6 +2451,15 @@ class _ScriptScene:
             self.events.append(
                 _Instruction(pc, None if line == KOE_NO_LINE else line, effect)
             )
+            if (
+                not dialogue
+                and op == C.CD_COMMAND
+                and effect.kind in _CALL_EFFECTS
+                and reader.passes_reference(pc)
+            ):
+                self.events.append(
+                    self.events[-1]._replace(effect=_Effect("assign", (None, None)))
+                )
         self.pcs = tuple(ins.pc for ins in self.events)
         self.call_results = reader.results
         for i in branches:
@@ -2469,6 +2498,17 @@ class _ScriptScene:
                 i += 1
         if dialogue:
             return
+        self.unknown_sounds = 0
+        for i, labelled in unknown_sounds:
+            if labelled:
+                self.unknown_sounds += i in self.reachable
+                continue
+            kind, args = self.events[i - 1].effect.kind, self.events[i - 1].effect.args
+            self.unknown_sounds += (
+                i - 1 in self.reachable
+                and kind not in ("return", "end")
+                and (kind != "branch" or args[1] is not None)
+            )
         self.fact_points = list(range(len(self.events)))
         for i, previous in enumerate(self.predecessors):
             if i not in self.entries and len(previous) == 1:
@@ -2482,12 +2522,12 @@ class _ScriptScene:
 
     @cached_property
     def dialogue_command_cycles(self):
-        forms = C.resolve_form_code(C.FM_INT), C.resolve_form_code(C.FM_STR)
+        references = C.resolve_form_code(C.FM_INTREF), C.resolve_form_code(C.FM_STRREF)
         commands = {}
         for start, end in self.ranges.items():
             if (
                 start not in self.parameters
-                or not all(p.form in forms for p in self.parameters[start])
+                or any(p.form in references for p in self.parameters[start])
                 or _has_entry_in_range(self.non_command_entries, start, end)
                 or _has_entry_in_range(self.command_starts, start + 1, end)
             ):
@@ -2863,6 +2903,15 @@ class _IncomingPaths:
         scene = self.scene
         if header >= stop:
             return None
+        origin = entry = header
+        previous = scene.events[header - 1].effect if header else _UNKNOWN
+        if (
+            previous.kind == "branch"
+            and previous.args[1] is None
+            and header < previous.args[0] <= stop
+            and min(scene.predecessors[header]) >= header
+        ):
+            origin, entry = header - 1, previous.args[0]
         region = {header}
         pending = [stop, *(i for i in scene.predecessors[header] if i >= header)]
         while pending:
@@ -2877,11 +2926,13 @@ class _IncomingPaths:
             ):
                 return None
             region.add(i)
-            pending.extend(scene.predecessors[i])
-        paths, incomplete = self.find(header, transfer, loop_span=(header, stop))
+            pending.extend(
+                j for j in scene.predecessors[i] if i != entry or j != origin
+            )
+        paths, incomplete = self.find(origin, transfer, loop_span=(header, stop))
         if incomplete or not paths:
             return None
-        states = [(header, path) for path in paths]
+        states = [(entry, path) for path in paths]
         visited = set()
         arrivals = set()
         while states:
@@ -2917,7 +2968,7 @@ class _IncomingPaths:
                     return None
                 facts = routine.apply(facts)
             states.append((i + 1, facts))
-        return arrivals
+        return arrivals or None
 
 
 def _dialogue_storage(ref):
@@ -2988,7 +3039,7 @@ def _history_fields(scene, first, stop, fields, *, arrivals=None):
         elif (
             effect.kind in _SCRIPT_CALLS
             and arrivals is None
-            and i not in scene.reference_calls
+            and i not in scene.reference_writes
         ):
             fields = {
                 ref: value
@@ -3035,6 +3086,14 @@ def _assign_dialogue_value(fields, target, value):
         else:
             fields.pop(ref, None)
     return fields
+
+
+def _local_values(fields):
+    return {
+        ref: value
+        for ref, value in fields.items()
+        if isinstance(ref, (_Parameter, _CallResult))
+    }
 
 
 class _DialogueScenes(OrderedDict):
@@ -3121,6 +3180,10 @@ class _ScriptProgram:
             self._return_tails = {}
             self.forwarded = defaultdict(set)
             self.constant_dialogues = {}
+            self.counted_dialogues = set()
+            self.dialogue_callers = defaultdict(set)
+            self.named_commands = set()
+            self._command_name_sizes = set(map(len, self.command_names))
             self._commands_by_start = {}
             self.history_entries = {}
             self.name_keys = set()
@@ -3151,6 +3214,9 @@ class _ScriptProgram:
         self._routine_cache = {}
         self._routine_tails = {}
         self._forward_cache = {}
+        self._unknown_voices = {}
+        self._dynamic_calls = defaultdict(set)
+        self.unresolved_voices = 0
         self._incoming_calls = {}
         self._input_scene = None
         self._incoming_paths = None
@@ -3236,7 +3302,9 @@ class _ScriptProgram:
                     )
         return ()
 
-    def dialogue_values(self, sn, positions=(), *, call_sites=()):
+    def dialogue_values(
+        self, sn, positions=(), *, call_sites=(), scope=None, bindings=()
+    ):
         scene = self.scenes[sn]
         if scene is None:
             return {}
@@ -3244,7 +3312,10 @@ class _ScriptProgram:
             scene.dialogue_sites[pc]: pc
             for pc in positions
             if pc in scene.dialogue_sites
-            and scene.events[scene.dialogue_sites[pc]].effect.args[0] is not None
+            and (
+                scope is not None
+                or scene.events[scene.dialogue_sites[pc]].effect.args[0] is not None
+            )
         }
         if not outputs and not call_sites:
             return {}
@@ -3253,7 +3324,15 @@ class _ScriptProgram:
             for i in outputs
             if isinstance(arg := scene.events[i].effect.args[0], _CallResult)
         }
-        inputs = {i: {} for i in scene.entries}
+        if scope is None:
+            first, last = 0, len(scene.events)
+            inputs = {i: {} for i in scene.entries}
+        else:
+            _, start, end = scope
+            first, last = scene.index(start), scene.index(end)
+            fields = dict(scene.projection_defaults.get(start, ((),))[0])
+            fields.update(zip(scene.parameters[start], bindings))
+            inputs = {first: fields}
         pending = deque(sorted(inputs))
         queued = set(inputs)
         texts = {}
@@ -3262,10 +3341,14 @@ class _ScriptProgram:
             i = pending.popleft()
             queued.remove(i)
             fields = inputs[i].copy()
-            while i < len(scene.events):
+            while i < last:
                 steps -= 1
                 if steps < 0:
-                    return {}
+                    return dict.fromkeys(
+                        chain(
+                            outputs.values(), (scene.events[j].pc for j in call_sites)
+                        )
+                    )
                 ins = scene.events[i]
                 kind, args = ins.effect.kind, ins.effect.args
                 if i in call_sites:
@@ -3284,17 +3367,21 @@ class _ScriptProgram:
                     pc = outputs[i]
                     text = str(value) if type(value) in (int, str) else None
                     texts[pc] = text if texts.get(pc, text) == text else None
+                elif i in scene.reference_writes and kind not in _CALL_EFFECTS:
+                    fields.clear()
                 elif kind == "assign":
-                    if i not in scene.object_writes:
+                    if args[0] is not None:
                         fields = _assign_dialogue_value(
                             fields, args[0], _evaluate(args[1], fields)
                         )
+                    elif i not in scene.object_writes:
+                        fields = _local_values(fields)
                 elif kind in _CALL_EFFECTS and (fields or ins.pc in scene.call_results):
                     result = scene.call_results.get(ins.pc)
                     bound = tuple(_evaluate(arg, fields) for arg in args)
                     targets = (
                         ()
-                        if i in scene.reference_calls
+                        if i in scene.reference_writes
                         else self.routine_targets(sn, _Effect(kind, bound))
                     )
                     control = None
@@ -3316,8 +3403,10 @@ class _ScriptProgram:
                                 printed = self.project_value(
                                     target, params, record=True, printed=True
                                 )
-                    if control is None or control[1] is None:
+                    if i in scene.reference_writes:
                         fields.clear()
+                    elif control is None or control[1] is None:
+                        fields = _local_values(fields)
                     elif control[1]:
                         fields = dict(_discard_facts(tuple(fields.items()), control[1]))
                     if result is not None:
@@ -3331,18 +3420,18 @@ class _ScriptProgram:
                         else:
                             fields.pop(result, None)
                 elif kind == "unknown":
-                    fields.clear()
+                    fields = _local_values(fields)
                 successors = scene.successors(i, fields)
                 if (
                     successors == (i + 1,)
-                    and i + 1 < len(scene.events)
+                    and i + 1 < last
                     and i + 1 not in scene.entries
                     and scene.predecessors[i + 1] == [i]
                 ):
                     i += 1
                     continue
                 for j in successors:
-                    if j >= len(scene.events):
+                    if not first <= j < last:
                         continue
                     previous = inputs.get(j)
                     merged = (
@@ -3386,6 +3475,66 @@ class _ScriptProgram:
             self._commands_by_start[sn] = by_start
         return by_start.get(start, ())
 
+    def called_by_name(self, scope):
+        sn, start, _ = scope
+        return any(
+            command
+            in (
+                self.named_commands
+                if command < self.global_commands
+                else self.scenes[sn].named_commands
+            )
+            for command in self.commands_at(sn, start)
+        )
+
+    def command_dialogues(self, scope, args, *, active=(), nested_results=None):
+        results = self._projections if nested_results is None else nested_results
+        key = scope, args
+        if key in results:
+            return results[key]
+        if scope in active or len(active) >= 12:
+            return (None,)
+        if nested_results is None:
+            nested_results = {}
+        sn = scope[0]
+        collect = frozenset(self.forwarded[scope])
+        texts = self.project_value(scope, args, collect=collect)
+        if texts is None and "" in args:
+            if self.forwards_empty_dialogue(scope, args, collect):
+                texts = ()
+        if texts is None:
+            scene = self.scenes[sn]
+            values = self.dialogue_values(
+                sn,
+                collect,
+                call_sites={
+                    scene.index(pc) for pc in collect if pc not in scene.dialogue_sites
+                },
+                scope=scope,
+                bindings=args,
+            )
+            texts = ()
+            for pc, value in sorted(values.items()):
+                if pc in scene.dialogue_sites:
+                    texts += (self.constant_dialogues.get((sn, pc), value),)
+                    continue
+                if value is None:
+                    effect = scene.events[scene.index(pc)].effect
+                    value = tuple(map(_evaluate, effect.args))
+                for target, params in self.routine_targets(sn, _Effect("call", value)):
+                    nested = self.command_dialogues(
+                        target,
+                        params,
+                        active=(*active, scope),
+                        nested_results=nested_results,
+                    )
+                    texts += nested if len(texts) + len(nested) <= 16384 else (None,)
+        if any(text != "" for text in texts):
+            self.counted_dialogues.add(scope)
+        if len(results) < 8192:
+            results[key] = texts
+        return texts
+
     def forwards_empty_dialogue(self, scope, args, collect):
         sn, start, end = scope
         scene = self.scenes[sn]
@@ -3422,6 +3571,26 @@ class _ScriptProgram:
                 count + 1,
                 called or (pos > 0 and blob[pos - 1] == C.CD_ELM_POINT),
             )
+        if not self.command_names:
+            return
+        header = read_scn_payload_header(blob)
+        strings = read_struct_list(
+            blob, header["str_index_list_ofs"], header["str_index_cnt"], I32_PAIR_STRUCT
+        )
+        for text in dat.decode_xor_utf16le_strings(
+            blob,
+            strings,
+            header["str_list_ofs"],
+            header["scn_ofs"],
+            indices=[
+                i
+                for i, (_, size) in enumerate(strings)
+                if size in self._command_name_sizes
+            ],
+        ):
+            command = self.command_names.get(ascii_lower(text))
+            if command is not None:
+                self.named_commands.add(command)
 
     def note_dialogue_commands(self, sn, blob):
         self.index_dialogue_calls(sn, blob)
@@ -3754,10 +3923,13 @@ class _ScriptProgram:
         if scene is None or not scene.parameters:
             return set()
         scopes = set()
-        for i in scene.reachable - scene.reference_calls:
-            ins = scene.events[i]
+        for i, ins in enumerate(scene.events):
             effect = ins.effect
-            if effect.kind != "call" or effect.args[0] not in commands:
+            if (
+                effect.kind != "call"
+                or effect.args[0] not in commands
+                or i in scene.reference_writes
+            ):
                 continue
             scope = scene.dialogue_scope(sn, ins.pc)
             if scope is not None:
@@ -3772,10 +3944,9 @@ class _ScriptProgram:
             return
         calls = []
         variable_sites = set()
-        for i in sorted(scene.reachable):
-            ins = scene.events[i]
+        for i, ins in enumerate(scene.events):
             effect = ins.effect
-            if i in scene.reference_calls:
+            if i in scene.reference_writes:
                 continue
             if effect.kind == "farcall" and self.history_entries:
                 targets = self.routine_targets(
@@ -3800,9 +3971,11 @@ class _ScriptProgram:
                             yield text
                 continue
             if effect.kind == "call" and effect.args[0] in commands:
-                if scene.dialogue_scope(sn, ins.pc) is not None:
+                caller = scene.dialogue_scope(sn, ins.pc)
+                if caller is not None:
                     for scope, _ in self.routine_targets(sn, effect):
                         completed[scope] += 1
+                        self.dialogue_callers[scope].add(caller)
                     continue
                 calls.append(ins)
                 if any(
@@ -3820,17 +3993,9 @@ class _ScriptProgram:
             if values is None:
                 values = tuple(map(_evaluate, ins.effect.args))
             for scope, args in self.routine_targets(sn, _Effect("call", values)):
-                collect = frozenset(self.forwarded.get(scope, ()))
-                if not collect:
-                    continue
-                completed[scope] += 1
-                texts = self.project_value(scope, args, collect=collect)
-                if texts is not None:
-                    yield from texts
-                elif "" not in args or not self.forwards_empty_dialogue(
-                    scope, args, collect
-                ):
-                    yield None
+                if scope in self.forwarded:
+                    completed[scope] += 1
+                    yield from self.command_dialogues(scope, args)
 
     def missing_schedule(self, sn, effect):
         if (
@@ -4008,7 +4173,12 @@ class _ScriptProgram:
                 values = tuple(
                     value for value in result.values if value in routine.values
                 )
-                result = _Routine(routine.effects, writes, values)
+                result = _Routine(
+                    routine.effects,
+                    writes,
+                    values,
+                    result.unknown_voices | routine.unknown_voices,
+                )
         return result
 
     def incoming_call(self, sn, effect, facts=None):
@@ -4069,6 +4239,7 @@ class _ScriptProgram:
         result = None
         writes = frozenset()
         exit_values = None
+        unknown_voices = set()
         checkpoint = None
         branched = False
         answer = None
@@ -4143,9 +4314,15 @@ class _ScriptProgram:
                     ins.effect.waits_for_voice,
                 )
                 if kind in _CALL_EFFECTS:
+                    if kind == "farcall" and values and type(values[0]) is not str:
+                        self._dynamic_calls[sn, i].update(
+                            (target, self.scenes[target].index(start))
+                            for (target, start, _), _ in self.routine_targets(sn, event)
+                        )
                     routine = self.expand(sn, event, active)
                     if routine is None:
                         break
+                    unknown_voices |= routine.unknown_voices
                     emitted += routine.effects
                     env = routine.apply(env)
                     writes = (
@@ -4159,6 +4336,8 @@ class _ScriptProgram:
                         if writes is not None:
                             writes |= {_HISTORY_ENABLED}
                     if kind in _VOICE_KINDS and _evaluate(values[0]) is None:
+                        if type(event.args[0]) is not int:
+                            unknown_voices.add((sn, i))
                         event = _Effect(
                             kind + "_argument",
                             event.args,
@@ -4172,7 +4351,7 @@ class _ScriptProgram:
                 constants = tuple(
                     pair for pair in exit_values if writes is None or pair[0] in writes
                 )
-                answer = _Routine(result, writes, constants)
+                answer = _Routine(result, writes, constants, frozenset(unknown_voices))
         if checkpoint is not None and len(self._routine_tails) < 8192:
             self._routine_tails[checkpoint] = answer
         return answer
@@ -4330,7 +4509,7 @@ class _ScriptProgram:
                 i = pending.pop()
                 if i in visited:
                     continue
-                if i in scene.reference_calls:
+                if i in scene.reference_writes:
                     break
                 visited.add(i)
                 effect = scene.events[i].effect
@@ -4374,6 +4553,8 @@ class _ScriptProgram:
             or not end
             or scope in active
             or len(active) >= 12
+            or collect
+            and scene.dialogue_command_cycles[pc]
         ):
             return None
         first, last = scene.index(pc), scene.index(end)
@@ -4425,6 +4606,8 @@ class _ScriptProgram:
         allowed = {"hide", "clear", "set_window", "stage_copy"} if record else ()
         scalar_forms = C.resolve_form_code(C.FM_INT), C.resolve_form_code(C.FM_STR)
         while pending:
+            if collect and len(answers) > 1:
+                return None
             i, fields, forward, name, history_name, body = pending.pop()
             while first <= i < last and steps:
                 if collect and i not in output_flow:
@@ -4559,7 +4742,7 @@ class _ScriptProgram:
                                 text = str(text)
                             body = (*body, text if type(text) is str else None)
                 elif kind in _CALL_EFFECTS:
-                    if self.word_analysis and i in scene.reference_calls:
+                    if self.word_analysis and i in scene.reference_writes:
                         return None
                     bound = tuple(_evaluate(value, fields) for value in values)
                     evaluated = _Effect(kind, bound)
@@ -4585,6 +4768,8 @@ class _ScriptProgram:
                             )
                             if texts is None or len(texts) > steps:
                                 return None
+                            if texts:
+                                self.counted_dialogues.add(target)
                             steps -= len(texts)
                             body += texts
                             if i + 1 not in output_flow:
@@ -4610,11 +4795,7 @@ class _ScriptProgram:
                             else:
                                 fields[result] = value
                         if control is None or control[1] is None:
-                            fields = {
-                                ref: value
-                                for ref, value in fields.items()
-                                if isinstance(ref, (_Parameter, _CallResult))
-                            }
+                            fields = _local_values(fields)
                         elif control[1]:
                             fields = dict(
                                 _discard_facts(tuple(fields.items()), control[1])
@@ -5662,6 +5843,7 @@ class _ScriptProgram:
         ), None
 
     def refs(self):
+        unresolved = set()
         for sn, scene in enumerate(self.scenes):
             matched_records = {}
             for i in scene.ref_sites:
@@ -5673,6 +5855,7 @@ class _ScriptProgram:
                 )
                 if i in matched_records:
                     value, options = matched_records.pop(i)
+                    self._unknown_voices[sn, i] = frozenset()
                     yield value, options, callsite
                 elif kind in _VOICE_KINDS:
                     if kind == "voice" and scene.detached_wait(i, ins.effect):
@@ -5683,11 +5866,16 @@ class _ScriptProgram:
                     if known_id:
                         if literal < 0:
                             continue
-                    elif not reachable or not _references(args[0]):
+                    elif not reachable:
+                        continue
+                    elif not _references(args[0]):
+                        unresolved.add((sn, i))
                         continue
                     paths, incomplete = (), False
                     if reachable and (not known_id or kind != "standalone"):
                         paths, incomplete = self.inputs(sn, i)
+                        if not paths and known_id:
+                            paths, incomplete = ((),), True
                     elif known_id and kind == "voice" and scene.starts_message(i):
                         paths, incomplete = ((),), True
                     if known_id:
@@ -5696,7 +5884,9 @@ class _ScriptProgram:
                         bindings = defaultdict(set)
                         for facts in paths:
                             value = _evaluate(args[0], facts)
-                            if type(value) is int and value >= 0:
+                            if type(value) is not int:
+                                unresolved.add((sn, i))
+                            elif value >= 0:
                                 bindings[value].add(facts)
                     for value, matching_paths in bindings.items():
                         options = (
@@ -5727,12 +5917,7 @@ class _ScriptProgram:
                 elif (
                     self.has_forwarded_voice
                     and i in scene.reachable
-                    and any(
-                        type(value) is int
-                        and value >= 0
-                        or isinstance(value, _SYMBOLIC_VALUES)
-                        for value in args[1:]
-                    )
+                    and any(type(value) is not str for value in args[1:])
                 ):
                     following = i + 1
                     for value, options in self.forwarded_refs(sn, i, ins.effect):
@@ -5753,6 +5938,74 @@ class _ScriptProgram:
                         ):
                             matched_records[following] = value, options
                         yield value, options, callsite
+        self.unresolved_voices = self.count_unresolved(unresolved) + sum(
+            scene.unknown_sounds for scene in self.scenes
+        )
+
+    def count_unresolved(self, voices):
+        if not voices:
+            return 0
+        calls = defaultdict(set)
+        for sn, scene in enumerate(self.scenes):
+            for i in scene.reachable:
+                effect = scene.events[i].effect
+                if effect.kind in _CALL_EFFECTS:
+                    for (target, pc, _), _ in self.routine_targets(sn, effect):
+                        calls[target, self.scenes[target].index(pc)].add((sn, i))
+        for call, starts in self._dynamic_calls.items():
+            for start in starts:
+                calls[start].add(call)
+        entries = []
+        rooted = []
+        for sn, scene in enumerate(self.scenes):
+            starts = set(scene.entries)
+            if scene.z_labels and scene.index(scene.z_labels[0]):
+                starts.discard(0)
+            entries.append(starts)
+            found = set()
+            pending = [i for i in starts if (sn, i) not in calls]
+            while pending:
+                i = pending.pop()
+                if i in scene.reachable and i not in found:
+                    found.add(i)
+                    pending.extend(scene.successors(i))
+            rooted.append(found)
+        count = 0
+        for sn, i in voices:
+            start = sn, self.scenes[sn].fact_points[i]
+            following = {start: []}
+            entered = set()
+            supplied = set()
+            pending = [start]
+            while pending:
+                site = s, j = pending.pop()
+                if j in rooted[s]:
+                    count += 1
+                    break
+                if j in entries[s]:
+                    entered.add(site)
+                previous = [(s, before) for before in self.scenes[s].predecessors[j]]
+                for call in calls.get(site, ()):
+                    unknown = self._unknown_voices.get(call)
+                    if unknown is None or (sn, i) in unknown:
+                        previous.append(call)
+                    else:
+                        supplied.add(site)
+                for s, j in previous:
+                    before = s, self.scenes[s].fact_points[j]
+                    if before not in following:
+                        following[before] = []
+                        pending.append(before)
+                    following[before].append(site)
+            else:
+                pending = list(supplied)
+                while pending:
+                    for site in following[pending.pop()]:
+                        if site not in supplied:
+                            supplied.add(site)
+                            pending.append(site)
+                count += not supplied or not entered <= supplied
+        return count
 
     def can_forward(self, scope):
         if scope in self._forward_cache:
@@ -5805,13 +6058,16 @@ class _ScriptProgram:
         variants = defaultdict(set)
         for facts in paths:
             args = tuple(_evaluate(value, facts) for value in effect.args)
-            if any(type(value) is int and value >= 0 for value in args[1:]):
-                variants[args].add(facts)
+            variants[args].add(facts)
         refs = defaultdict(set)
+        unknown_voices = set()
         for args, paths in variants.items():
             routine = self.expand(sn, _Effect(effect.kind, args), allow_close=True)
             if routine is None:
+                unknown_voices = None
                 continue
+            if unknown_voices is not None:
+                unknown_voices |= routine.unknown_voices
             events = routine.effects
             after_paths = {routine.apply(facts) for facts in paths}
             for j, event in enumerate(events):
@@ -5847,6 +6103,7 @@ class _ScriptProgram:
                 ):
                     pairs = {record}
                 refs[koe_no].update(pairs)
+        self._unknown_voices[sn, i] = unknown_voices
         yield from refs.items()
 
 
@@ -5869,7 +6126,8 @@ def _scan_calls(scene_root: str, explicit_angou: str, read_paths):
         )
         context = bundle["pack_context"]
         scenes.append(_ScriptScene(bundle, blob, scene_root))
-    return list(_ScriptProgram(scenes, context).refs()), len(scenes)
+    program = _ScriptProgram(scenes, context)
+    return list(program.refs()), program.unresolved_voices, len(scenes)
 
 
 def _multi_text_koe_nos(call_refs):
@@ -6074,7 +6332,9 @@ def main(argv):
         csv_path = os.path.join(out_dir, "koe_master.csv")
         read_paths.update(ovk_tables)
         try:
-            call_refs, scene_files = _scan_calls(scene_root, explicit_angou, read_paths)
+            call_refs, unresolved_voices, scene_files = _scan_calls(
+                scene_root, explicit_angou, read_paths
+            )
             check_output_inputs([csv_path], read_paths)
         except (OSError, ValueError) as exc:
             eprint(str(exc))
@@ -6223,6 +6483,7 @@ def main(argv):
                 "Scene files": scene_files,
                 "Scene callsites": len(call_refs),
                 "Scene missing": missing_calls,
+                "Scene unresolved": unresolved_voices,
                 "KOE total": len(entries),
                 "KOE referenced": referenced,
                 "KOE unreferenced": unreferenced,

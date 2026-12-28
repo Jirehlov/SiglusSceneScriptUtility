@@ -370,7 +370,7 @@ impl<'a> SemanticAnalyzer<'a> {
                         }),
                 )
             }
-            _ => return self.fail("TNMSERR_MA_ELEMENT_UNKNOWN", node.line, None),
+            _ => unreachable!(),
         };
         let first_name = first_name.unwrap_or_default();
         for parent in [

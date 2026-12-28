@@ -644,17 +644,15 @@ def _apply_dat_map(str_list, rows, filename: str = ""):
         try:
             idx = parse_integer(raw_index)
         except ValueError:
-            eprint(
-                f"textmap: {filename}: invalid index {raw_index!r}", errors="replace"
-            )
+            eprint(f"textmap: {filename}: invalid index {raw_index!r}")
             errors += 1
             continue
         if idx < 0 or idx >= len(str_list):
-            eprint(f"textmap: {filename}: index {idx} out of range", errors="replace")
+            eprint(f"textmap: {filename}: index {idx} out of range")
             errors += 1
             continue
         if idx in seen:
-            eprint(f"textmap: {filename}: duplicate index {idx}", errors="replace")
+            eprint(f"textmap: {filename}: duplicate index {idx}")
             errors += 1
             continue
         seen.add(idx)
@@ -665,7 +663,6 @@ def _apply_dat_map(str_list, rows, filename: str = ""):
         if str_list[idx] != original:
             eprint(
                 f"textmap: {filename}: skip index {idx:d} (text mismatch: '{str_list[idx]}' vs '{original}')",
-                errors="replace",
             )
             errors += 1
             continue
@@ -740,7 +737,7 @@ def _process_dat(
     try:
         dat_path = resolve_read_path(dat_path, kind="file")
     except (FileNotFoundError, NotADirectoryError):
-        eprint(f"textmap: file not found: {dat_path}", errors="replace")
+        eprint(f"textmap: file not found: {dat_path}")
         return 1
     fname = os.path.basename(dat_path)
     csv_path = dat_path + ".csv"
@@ -751,7 +748,7 @@ def _process_dat(
         with open_read(dat_path) as f:
             blob = f.read()
     except Exception:
-        eprint(f"textmap: failed to read: {dat_path}", errors="replace")
+        eprint(f"textmap: failed to read: {dat_path}")
         return 1
     parsed = None
     enc = None
@@ -775,7 +772,7 @@ def _process_dat(
             and not looks_like_siglus_dat(blob)
         ):
             return None
-        eprint(f"textmap: {fname}: not a scene .dat", errors="replace")
+        eprint(f"textmap: {fname}: not a scene .dat")
         return 1
     str_list, out_scn = parsed
     if not apply_mode:
@@ -786,7 +783,7 @@ def _process_dat(
                 try:
                     include_contexts[directory] = _include_context(directory)
                 except (OSError, ValueError, RuntimeError) as exc:
-                    eprint(f"textmap: {directory}: {exc}", errors="replace")
+                    eprint(f"textmap: {directory}: {exc}")
                     include_contexts[directory] = None
             if context := include_contexts[directory]:
                 kind_map = _collect_dat_string_kinds(_plain_blob, dat_path, context)
@@ -794,18 +791,17 @@ def _process_dat(
             eprint(
                 f"textmap: {fname}: incomplete disassembly or inconsistent read flags; "
                 "check the profile and matching .inc files. CSV was not created.",
-                errors="replace",
             )
             return 1
         try:
             _write_dat_map(csv_path, str_list, kind_map)
         except FileExistsError:
             if not os.path.isfile(csv_path):
-                eprint(f"textmap: output is not a file: {csv_path}", errors="replace")
+                eprint(f"textmap: output is not a file: {csv_path}")
                 return 1
             print(f"textmap: kept existing map: {csv_path}")
         except OSError as exc:
-            eprint(f"textmap: {fname}: export failed: {exc}", errors="replace")
+            eprint(f"textmap: {fname}: export failed: {exc}")
             return 1
         else:
             print(csv_path)
@@ -813,35 +809,34 @@ def _process_dat(
     try:
         csv_path = resolve_read_path(csv_path, kind="file")
     except (FileNotFoundError, NotADirectoryError):
-        eprint(f"textmap: map file not found: {csv_path}", errors="replace")
+        eprint(f"textmap: map file not found: {csv_path}")
         return 1
     try:
         rows = _read_map(csv_path)
     except (OSError, UnicodeError, csv.Error) as exc:
-        eprint(f"textmap: {fname}: map read failed: {exc}", errors="replace")
+        eprint(f"textmap: {fname}: map read failed: {exc}")
         return 1
     updated_list, count, errors = _apply_dat_map(list(str_list), rows, filename=fname)
     if errors:
         eprint(
             f"textmap: {fname}: {errors} mapping errors; .dat was not modified",
-            errors="replace",
         )
         return 1
     if count == 0:
-        eprint(f"textmap: {fname}: no changes to apply", errors="replace")
+        eprint(f"textmap: {fname}: no changes to apply")
         return 0
     try:
         out_scn["str_list"] = updated_list
         out_bytes_plain = BS.build_scn_dat(out_scn)
     except Exception:
-        eprint(f"textmap: {fname}: rebuild failed", errors="replace")
+        eprint(f"textmap: {fname}: rebuild failed")
         return 1
     out_bytes = _encode_scn_dat(out_bytes_plain, enc, used_exe_el)
     try:
         with open_atomic_output(dat_path, expected=blob) as f:
             f.write(out_bytes)
     except OSError as exc:
-        eprint(f"textmap: {fname}: write failed: {exc}", errors="replace")
+        eprint(f"textmap: {fname}: write failed: {exc}")
         return 1
     print(f"textmap: applied {count} changes")
     return 0
@@ -854,7 +849,7 @@ def main(argv):
     try:
         argv, explicit_angou = consume_angou_option(argv)
     except ValueError as exc:
-        eprint(str(exc), errors="replace")
+        eprint(str(exc))
         return 2
     argv, positional_args = split_end_of_options(argv)
     apply_mode = False
@@ -863,7 +858,7 @@ def main(argv):
         if arg == "--apply":
             apply_mode = True
         elif arg.startswith("-"):
-            eprint(f"textmap: unknown option: {arg}", errors="replace")
+            eprint(f"textmap: unknown option: {arg}")
             _hint_help()
             return 2
         else:
@@ -871,18 +866,18 @@ def main(argv):
     if positional_args is not None:
         args.extend(positional_args)
     if len(args) != 1:
-        eprint("textmap: expected exactly 1 path argument", errors="replace")
+        eprint("textmap: expected exactly 1 path argument")
         _hint_help()
         return 2
     try:
         dat_path = resolve_read_path(args[0])
     except (FileNotFoundError, NotADirectoryError):
-        eprint(f"textmap: path not found: {args[0]}", errors="replace")
+        eprint(f"textmap: path not found: {args[0]}")
         return 1
     if os.path.isdir(dat_path):
         dat_files = iter_files_by_ext(dat_path, [".dat"])
         if not dat_files:
-            eprint(f"textmap: no .dat files found in: {dat_path}", errors="replace")
+            eprint(f"textmap: no .dat files found in: {dat_path}")
             return 1
         try:
             exe_el_candidates = list(
@@ -892,7 +887,7 @@ def main(argv):
                 )
             )
         except ValueError as exc:
-            eprint(str(exc), errors="replace")
+            eprint(str(exc))
             return 2
         base_keys = {source["exe_el"] for source in exe_el_candidates}
         local_sources = {dat_path: ()}
@@ -911,7 +906,7 @@ def main(argv):
                         if source["exe_el"] not in base_keys
                     ]
                 except (OSError, ValueError) as exc:
-                    eprint(f"textmap: {directory}: {exc}", errors="replace")
+                    eprint(f"textmap: {directory}: {exc}")
                     local_sources[directory] = ()
             yield from local_sources[directory]
 
@@ -929,13 +924,11 @@ def main(argv):
                 processed += 1
                 errors += bool(rc)
         if not processed:
-            eprint(
-                f"textmap: no scene .dat files found in: {dat_path}", errors="replace"
-            )
+            eprint(f"textmap: no scene .dat files found in: {dat_path}")
             return 1
         return 1 if errors else 0
     if os.path.splitext(dat_path)[1].lower() != ".dat":
-        eprint("textmap: unsupported file type (expected .dat)", errors="replace")
+        eprint("textmap: unsupported file type (expected .dat)")
         return 1
     base_dir = os.path.dirname(os.path.abspath(dat_path)) or "."
     try:
@@ -946,7 +939,7 @@ def main(argv):
             )
         )
     except ValueError as exc:
-        eprint(str(exc), errors="replace")
+        eprint(str(exc))
         return 2
     return _process_dat(
         dat_path,

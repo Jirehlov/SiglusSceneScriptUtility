@@ -36,7 +36,6 @@ COMPLETION_KIND_TYPE_PARAMETER = 25
 SYMBOL_KIND_FUNCTION = 12
 SYMBOL_KIND_VARIABLE = 13
 SYMBOL_KIND_CONSTANT = 14
-SYMBOL_KIND_STRING = 15
 SYMBOL_KIND_KEY = 20
 KEYWORD_DOCS: dict[str, str] = {
     "command": "Defines a user command. Syntax: `command name([property ...]) [: form] { ... }`. The default return type is `int`.",
@@ -219,9 +218,6 @@ class AnalysisResult:
         default=None, init=False, repr=False, compare=False
     )
     _source_tokens_by_line: dict[int, list[SourceToken]] | None = field(
-        default=None, init=False, repr=False, compare=False
-    )
-    _replacement_tokens_by_line: dict[int, list[SourceToken]] | None = field(
         default=None, init=False, repr=False, compare=False
     )
     read_flag_mapping_id: str | None = field(default=None, repr=False, compare=False)
@@ -544,24 +540,6 @@ def _append_definition(
     defs.setdefault(ascii_lower(record.name), []).append(record)
 
 
-def _format_form(form: Any) -> str:
-    from . import const as C
-
-    if isinstance(form, str):
-        return form
-    try:
-        fv = int(form)
-    except (TypeError, ValueError):
-        return str(form)
-    for name, code in C._FORM_CODE.items():
-        try:
-            if int(code) == fv:
-                return str(name)
-        except (TypeError, ValueError):
-            continue
-    return str(form)
-
-
 def _render_arg_list(arg_list: list[dict[str, Any]] | None) -> str:
     from . import const as C
 
@@ -569,7 +547,7 @@ def _render_arg_list(arg_list: list[dict[str, Any]] | None) -> str:
         return "()"
     parts: list[str] = []
     for i, arg in enumerate(arg_list):
-        form = _format_form(arg.get("form", C.FM_INT))
+        form = arg.get("form", C.FM_INT)
         name = str(arg.get("name", "") or "")
         label = name or f"arg{i}"
         seg = f"{label}: {form}"
@@ -636,7 +614,7 @@ def _enrich_project_definitions(
             if record.kind == "property":
                 info = prop_map.get(record.name)
                 if info:
-                    form = _format_form(info.get("form", C.FM_INT))
+                    form = info.get("form", C.FM_INT)
                     size = int(info.get("size", 0) or 0)
                     record.detail = f"#property {record.name}: {form}"
                     if size:
@@ -645,7 +623,7 @@ def _enrich_project_definitions(
             elif record.kind == "command":
                 info = cmd_map.get(record.name)
                 if info:
-                    form = _format_form(info.get("form", C.FM_INT))
+                    form = info.get("form", C.FM_INT)
                     arg_list = (
                         (info.get("arg_list") or {}).get("arg_list")
                         if isinstance(info.get("arg_list"), dict)
@@ -1102,20 +1080,6 @@ def _compiler_token_at_position(
             return None
         word, start, end, kind = item
         return SourceToken(word, line, start, end, kind)
-    if result._replacement_tokens_by_line is None:
-        by_line: dict[int, list[SourceToken]] = {}
-        for item in result.replace_uses:
-            token = _source_token_from_replace_use(item)
-            if (
-                token is not None
-                and token.source_id == 0
-                and _source_token_matches_text(result.text, token)
-            ):
-                by_line.setdefault(token.line, []).append(token)
-        result._replacement_tokens_by_line = by_line
-    for token in result._replacement_tokens_by_line.get(line, ()):
-        if token.start_char <= character <= token.end_char:
-            return None
     boundary = None
     for token in _compiler_source_tokens_by_line(result).get(line, ()):
         if token.start_char <= character < token.end_char:
@@ -1254,7 +1218,7 @@ def _collect_scene_symbols(
                         "def_exist": False,
                     }
                 )
-            form = _format_form(node.get("form_code", C.FM_INT))
+            form = node.get("form_code", C.FM_INT)
             signature = f"{name}{_render_arg_list(args)} -> {form}"
             add_local(
                 record_for_atom(
@@ -1279,7 +1243,7 @@ def _collect_scene_symbols(
                         pname,
                         pname_atom,
                         "property",
-                        f"property {pname}: {_format_form(item.get('form_code', C.FM_INT))}",
+                        f"property {pname}: {item.get('form_code', C.FM_INT)}",
                         scope=f"command {name}",
                     )
                 )
@@ -1297,7 +1261,7 @@ def _collect_scene_symbols(
                     name,
                     name_atom,
                     "property",
-                    f"property {name}: {_format_form(node.get('form_code', C.FM_INT))}",
+                    f"property {name}: {node.get('form_code', C.FM_INT)}",
                     scope=scope,
                 )
             )
@@ -1588,7 +1552,7 @@ def _native_definition_record(
 def _native_scan_document_result(
     native_project: Any, path: str, text: str, mode: _ScanMode, read_flags: bool = False
 ) -> dict[str, Any] | None:
-    if native_project is None or not path.lower().endswith(".ss") or "\r" in text:
+    if native_project is None or not path.lower().endswith(".ss"):
         return None
     from .native_ops import native_accel
     from .path_policy import windows_filename_key
@@ -1801,26 +1765,18 @@ def _definition_symbol_id(record: DefinitionRecord) -> str:
         local = record.scope in ("scene-local", C.FM_SCENE)
         kind = ("local_" if local else "") + record.kind
         return _binding_symbol_id(record.path, kind, record.name)
-    if record.kind in ("label", "z_label"):
-        return _label_symbol_id(record.path, record.name)
-    if record.kind in ("macro", "define", "replace"):
-        if ascii_lower(record.scope) == "scene-local" and str(record.path):
-            return _local_macro_symbol_id(record.kind, record.path, record.name)
-        return _macro_symbol_id(record.kind, record.name)
-    return ""
+    if ascii_lower(record.scope) == "scene-local" and str(record.path):
+        return _local_macro_symbol_id(record.kind, record.path, record.name)
+    return _macro_symbol_id(record.kind, record.name)
 
 
 def _definition_renamable(record: DefinitionRecord) -> bool:
-    return (
-        bool(record.name)
-        and (
-            record.kind in ("command", "property")
-            or (
-                record.scope != "scene-local"
-                and record.kind in ("macro", "define", "replace")
-            )
+    return bool(record.name) and (
+        record.kind in ("command", "property")
+        or (
+            record.scope != "scene-local"
+            and record.kind in ("macro", "define", "replace")
         )
-        and not _definition_symbol_id(record).startswith("element:")
     )
 
 
@@ -2426,9 +2382,7 @@ def _symbol_kind(record: DefinitionRecord) -> int:
         return SYMBOL_KIND_VARIABLE
     if record.kind in ("label", "z_label"):
         return SYMBOL_KIND_KEY
-    if record.kind in ("macro", "define", "replace"):
-        return SYMBOL_KIND_CONSTANT
-    return SYMBOL_KIND_STRING
+    return SYMBOL_KIND_CONSTANT
 
 
 def document_symbols_to_lsp(
@@ -2466,7 +2420,7 @@ def _builtin_records(_profile: int) -> dict[str, list[DefinitionRecord]]:
     out: dict[str, list[DefinitionRecord]] = {}
     for parent, info in system_element_definitions():
         name = info["name"]
-        form = _format_form(info["form"])
+        form = info["form"]
         kind = "command" if info["type"] == C.ET_COMMAND else "property"
         signature = ""
         if kind == "command":
@@ -4209,6 +4163,12 @@ class SSLanguageServer:
         keys = dict.fromkeys(key for _, key in self.open_document_locations.values())
         return (self.documents[key] for key in keys)
 
+    def refresh_disk_text(self, doc: DocumentState) -> None:
+        state = _file_state(doc.path)
+        if doc.file_state != state:
+            doc.file_state = state
+            doc.disk_text = _read_text(doc.path) if state is not None else ""
+
     def overlays_for_dir(
         self, directory: str, suffix: str | None = None
     ) -> dict[str, str]:
@@ -4220,9 +4180,10 @@ class SSLanguageServer:
             path = os.path.abspath(doc.path)
             if suffix is not None and not path.lower().endswith(suffix):
                 continue
-            if same_read_path(os.path.dirname(path), directory) and (
-                doc.overlay_active or doc.file_state != _file_state(path)
-            ):
+            if not same_read_path(os.path.dirname(path), directory):
+                continue
+            self.refresh_disk_text(doc)
+            if doc.overlay_active:
                 out[path] = doc.text
         return out
 
@@ -4306,8 +4267,6 @@ class SSLanguageServer:
             disk_signatures.get(path) != (source, state)
             for path, source, state in project_signature
         ):
-            return None
-        if inputs["inc"].keys() != lookup_inputs["inc"].keys():
             return None
         payload = data.get("link")
         if not isinstance(payload, dict):
@@ -4974,13 +4933,11 @@ class SSLanguageServer:
 
     @_defer_index_gc()
     def link_diagnostics_for_directory(
-        self, directory: str, *, project_entry: ProjectCacheEntry | None = None
+        self, directory: str, *, project_entry: ProjectCacheEntry
     ) -> DirectoryLinkDiagnosticsEntry:
         from .path_policy import windows_filename_key
 
         directory = os.path.abspath(directory or ".")
-        if project_entry is None:
-            project_entry = self.project_for_directory(directory)
         inc_paths = [item[0] for item in project_entry.signature]
         scene_paths = self.scene_paths(directory)
         paths = inc_paths + scene_paths
@@ -5725,7 +5682,6 @@ class SSLanguageServer:
                 }
             )
         old_signature = self.document_source_signature(doc)
-        had_overlay = doc.overlay_active
         del self.open_document_locations[uri]
         del doc.open_uris[uri]
         if doc.opened:
@@ -5735,10 +5691,7 @@ class SSLanguageServer:
             doc.version = None
             if key.startswith("file:"):
                 doc.uri = Path(doc.path).as_uri()
-            state = _file_state(doc.path)
-            if had_overlay or doc.file_state != state:
-                doc.file_state = state
-                doc.disk_text = _read_text(doc.path) if state is not None else ""
+            self.refresh_disk_text(doc)
             doc.text = doc.disk_text
         self.refresh_document(doc, old_signature)
 

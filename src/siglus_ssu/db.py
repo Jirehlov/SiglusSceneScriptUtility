@@ -102,7 +102,7 @@ def _extract_padding_pattern_from_dbs(blob: bytes):
 
 
 def main(argv):
-    mode, argv, rc = parse_main_argv(argv, hint_help)
+    mode, argv, rc = parse_main_argv(argv)
     if rc is not None:
         return rc
     argv, positional_args = split_end_of_options(argv)
@@ -191,7 +191,7 @@ def main(argv):
         return _compare_two(argv[0], argv[1])
     if mode == "x":
         inp, out_root, src_is_dir, rc = prepare_batch_paths(
-            argv, hint_help, "error: expected 2 arguments", create_output=False
+            argv, "error: expected 2 arguments", create_output=False
         )
         if rc is not None:
             return rc

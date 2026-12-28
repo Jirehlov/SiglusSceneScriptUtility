@@ -244,9 +244,10 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
     };
     chars.push('\0');
     let mut cur_line = 1usize;
+    let mut quoted_lines = 0usize;
     let capacity = (original_len / 4).min(1 << 17);
     let mut atom_list = Vec::with_capacity(capacity);
-    let mapped = !macro_ends.is_empty();
+    let mut mapped = !macro_ends.is_empty();
     let mut expanded_lines = Vec::with_capacity(if mapped { capacity } else { 0 });
     let mut ends = macro_ends.into_iter().peekable();
     let mut delta = 0;
@@ -288,7 +289,7 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
         let mut opt = 0;
         let mut subopt = 0;
         let token_start = i;
-        let line = source_line(i, cur_line);
+        let line = source_line(i, cur_line + quoted_lines);
         let ch = chars[i];
         let atom_type = if ch == '【' {
             i += 1;
@@ -431,6 +432,17 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
             i += len;
             kind
         };
+        if matches!(ch, '\'' | '"') {
+            let lines = chars[token_start..i]
+                .iter()
+                .filter(|part| **part == '\n')
+                .count();
+            if lines > 0 && !mapped {
+                expanded_lines.extend(atom_list.iter().map(|atom: &Atom| atom.line));
+                mapped = true;
+            }
+            quoted_lines += lines;
+        }
         if mapped {
             expanded_lines.push(cur_line);
         }
@@ -467,7 +479,7 @@ pub fn lex_scene_text<const WITH_SPANS: bool>(
     }
     atom_list.push(Atom {
         id: atom_list.len() as i32,
-        line: source_line(i, cur_line),
+        line: source_line(i, cur_line + quoted_lines),
         atom_type: codes.eof,
         opt: 0,
         subopt: 0,

@@ -202,10 +202,7 @@ _GOTO_LABEL_REF_RE = re.compile(
     r"[ \t]*(?:#(?:l|z)[0-9]+\t)?goto[ \t]+(#l[0-9]+)[ \t]*"
 )
 _SYNTH_LINE_LABEL_RE = re.compile(
-    rf"^([{C.UNICODE_WHITESPACE}]*)(#__(?:gap_l|cdnl_gap_)[0-9]+)(?:\t(.*))?$"
-)
-_PLAIN_GOTO_LABEL_RE = re.compile(
-    rf"[{C.UNICODE_WHITESPACE}]*goto[{C.UNICODE_WHITESPACE}]+(#l[0-9]+)[{C.UNICODE_WHITESPACE}]*"
+    rf"^([{C.UNICODE_WHITESPACE}]*)(#__gap_l[0-9]+)(?:\t(.*))?$"
 )
 _EXPRESSION_LABEL_RE = re.compile(
     rf"([LZ])(?<![{C.UNICODE_WORD_RANGES}][LZ])([0-9]+)(?![{C.UNICODE_WORD_RANGES}])"
@@ -348,7 +345,10 @@ def _merge_same_target_lines(lines):
     for idx in range(len(lines) - 1, -1, -1):
         next_targets[idx] = next_target
         target = _line_target(lines[idx])
-        if target is not None:
+        if target is not None and (
+            next_target is None
+            or not _line_text(lines[idx]).lstrip(C.UNICODE_WHITESPACE).startswith("}")
+        ):
             next_target = int(target)
     parts = []
     previous_target = None
@@ -383,7 +383,11 @@ def _merge_same_target_lines(lines):
                     and next_target is not None
                     and next_target >= previous_target
                     and (target is None or target <= previous_target)
-                    and (not is_label or label_has_brace)
+                    and (
+                        not is_label
+                        or label_has_brace
+                        or next_target == previous_target
+                    )
                 )
             )
         )
@@ -516,47 +520,6 @@ def _rewrite_refs(text, mapping):
     return "".join(parts)
 
 
-def _normalize_ss_quoted_literal_source(text):
-    s = str(text or "")
-    if len(s) < 2 or s[0] != '"' or s[-1] != '"':
-        return s
-    inner = s[1:-1]
-    out = []
-    i = 0
-    while i < len(inner):
-        ch = inner[i]
-        if ch == "\\":
-            if i + 1 >= len(inner):
-                out.append("\\\\")
-                i += 1
-                continue
-            nxt = inner[i + 1]
-            if nxt in '\\"n':
-                out.append("\\" + nxt)
-                i += 2
-                continue
-            out.append("\\\\")
-            i += 1
-            continue
-        if ch == '"':
-            out.append('\\"')
-            i += 1
-            continue
-        if ch == "\r":
-            if i + 1 < len(inner) and inner[i + 1] == "\n":
-                i += 1
-            out.append("\\n")
-            i += 1
-            continue
-        if ch == "\n":
-            out.append("\\n")
-            i += 1
-            continue
-        out.append(ch)
-        i += 1
-    return '"' + "".join(out) + '"'
-
-
 @functools.lru_cache(maxsize=65536)
 def _expr_to_source(expr):
     s = str(expr or "")
@@ -587,7 +550,7 @@ def _expr_to_source(expr):
                 k += 1
                 break
             k += 1
-        out.append(_normalize_ss_quoted_literal_source(s[j:k]))
+        out.append(s[j:k])
         i = k
     return "".join(out)
 
@@ -897,7 +860,6 @@ class _Decompiler:
         self.next_goto_true_index = self._build_next_op_index("CD_GOTO_TRUE")
         self.for_loops = self._index_for_loops()
         self.target_ref_counts = {}
-        self.conditional_target_ref_counts = {}
         for idx, target in enumerate(self.event_targets):
             if target is None:
                 continue
@@ -905,10 +867,6 @@ class _Decompiler:
             if op not in ("CD_GOTO", "CD_GOTO_FALSE", "CD_GOTO_TRUE"):
                 continue
             self.target_ref_counts[target] = self.target_ref_counts.get(target, 0) + 1
-            if op != "CD_GOTO":
-                self.conditional_target_ref_counts[target] = (
-                    self.conditional_target_ref_counts.get(target, 0) + 1
-                )
         self.scene_inc_lines = self._build_scene_inc_lines()
         self.suppressed_label_offsets = set()
         self.placed_labels = set()
@@ -1026,7 +984,6 @@ class _Decompiler:
             element_info=element_info,
             item_expr=new_expression_item_formatter(
                 str_list=self.str_list,
-                string_literal=quote_ss_text,
                 format_form=_form_name,
             ),
             append_member_expr=_append_member_expr,
@@ -2023,74 +1980,6 @@ class _Decompiler:
             for line in lines
         ]
 
-    def _collapse_explicit_l_goto_trampolines(self, lines):
-        out = []
-        ref_counts = {}
-        for line in lines:
-            text = _line_text(line)
-            if "#l" not in text:
-                continue
-            for _, _, ref in _label_spans(text):
-                ref_counts[ref] = int(ref_counts.get(ref, 0) or 0) + 1
-        idx = 0
-        while idx < len(lines):
-            line = lines[idx]
-            text = _line_text(line)
-            target = _line_target(line)
-            m = _LINE_LABEL_RE.match(text)
-            if m and target is not None and idx + 1 < len(lines):
-                indent, label, tail = m.groups()
-                tail = str(tail or "")
-                tramp = _PLAIN_GOTO_LABEL_RE.fullmatch(tail)
-                if label.startswith("#l") and tramp:
-                    alias = str(tramp.group(1) or "")
-                    j = idx + 1
-                    while j < len(lines) and not _line_text(lines[j]).strip(
-                        C.UNICODE_WHITESPACE
-                    ):
-                        j += 1
-                    next_text = _line_text(lines[j]) if j < len(lines) else ""
-                    next_target = _line_target(lines[j]) if j < len(lines) else None
-                    next_m = _LINE_LABEL_RE.match(next_text)
-                    tail_text = ""
-                    end_idx = None
-                    if (
-                        next_m
-                        and next_target is not None
-                        and str(next_m.group(2) or "") == alias
-                        and int(next_target) == int(target)
-                    ):
-                        k = j
-                        while k < len(lines):
-                            cluster_text = _line_text(lines[k])
-                            cluster_target = _line_target(lines[k])
-                            cluster_m = _LINE_LABEL_RE.match(cluster_text)
-                            if (
-                                cluster_target is None
-                                or int(cluster_target) != int(target)
-                                or not cluster_m
-                            ):
-                                break
-                            if k == j and str(cluster_m.group(2) or "") != alias:
-                                break
-                            if not tail_text and str(cluster_m.group(3) or ""):
-                                tail_text = str(cluster_m.group(3) or "")
-                            k += 1
-                        if tail_text:
-                            end_idx = k
-                    if tail_text and int(ref_counts.get(alias, 0) or 0) == 1:
-                        out.append(
-                            _line_item(
-                                indent + label + "\t" + tail_text,
-                                target,
-                            )
-                        )
-                        idx = int(end_idx or (j + 1))
-                        continue
-            out.append(_line_item(text, target))
-            idx += 1
-        return out
-
     def _move_referenced_l_to_standalone_slot_after_z(self, lines):
         refs = _line_label_refs(lines)
         out = []
@@ -3076,8 +2965,6 @@ class _Decompiler:
             default_label_id = self.events[final_goto_idx]["label_id"]
             if self.target_ref_counts.get(default_or_out, 0) != 1:
                 return None
-            if self.conditional_target_ref_counts.get(default_or_out, 0) != 0:
-                return None
             default_labels = [
                 lab
                 for lab in self._event_labels(self.events[default_idx])
@@ -3128,31 +3015,32 @@ class _Decompiler:
                 "body": cs.get("body") or [],
                 "start_line": cs.get("start_line"),
                 "sort_line": cs.get("sort_line"),
-                "order": idx,
             }
-            for idx, cs in enumerate(case_blocks)
+            for cs in case_blocks
         ]
         if default_lines is not None:
-            switch_items.append(
-                {
-                    "kind": "default",
-                    "body": default_lines,
-                    "start_line": self._first_target_line(default_lines),
-                    "sort_line": self._first_target_line(
-                        default_lines,
-                        self.event_lines[default_idx],
-                    ),
-                    "order": len(switch_items),
-                }
+
+            def span(item):
+                first = item["sort_line"]
+                first = 1 << 30 if first is None else int(first)
+                targets = map(_line_target, item["body"])
+                last = max((t for t in targets if t is not None), default=first)
+                return first, last
+
+            default = {
+                "kind": "default",
+                "body": default_lines,
+                "start_line": self._first_target_line(default_lines),
+                "sort_line": self._first_target_line(
+                    default_lines, self.event_lines[default_idx]
+                ),
+            }
+            default_span = span(default)
+            position = next(
+                (i for i, item in enumerate(switch_items) if span(item) > default_span),
+                len(switch_items),
             )
-        switch_items.sort(
-            key=lambda item: (
-                1 << 30
-                if item.get("sort_line") is None
-                else int(item.get("sort_line") or 0),
-                int(item.get("order") or 0),
-            )
-        )
+            switch_items.insert(position, default)
         for item in switch_items:
             head = (
                 f"    case({self._expr(item.get('value') or '', ctx)})"
@@ -3275,7 +3163,6 @@ class _Decompiler:
         body_lines = self._drop_redundant_same_target_l_before_z(body_lines)
         body_lines = self._rewrite_explicit_l_refs_to_explicit_z(body_lines)
         body_lines = self._rewrite_l_refs_to_existing_label_heads(body_lines)
-        body_lines = self._collapse_explicit_l_goto_trampolines(body_lines)
         body_lines, late_keep_labels = self._split_standalone_l_labels(
             body_lines, standalone, unreferenced=False
         )

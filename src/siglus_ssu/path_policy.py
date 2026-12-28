@@ -1,3 +1,4 @@
+import errno
 import os
 import stat
 import sys
@@ -249,13 +250,13 @@ def validate_input_paths(paths, *, seen=None, warn_only=False, allow_same_file=F
 def resolve_read_path(path, kind=None):
     original = os.fspath(path)
     if not original:
-        raise FileNotFoundError(original)
+        raise FileNotFoundError(errno.ENOENT, "empty path", original)
     absolute = os.path.abspath(original)
     path_stat = os.stat(absolute)
     if kind == "file" and not stat.S_ISREG(path_stat.st_mode):
-        raise FileNotFoundError(original)
+        raise FileNotFoundError(errno.ENOENT, "not a regular file", original)
     if kind == "dir" and not stat.S_ISDIR(path_stat.st_mode):
-        raise NotADirectoryError(original)
+        raise NotADirectoryError(errno.ENOTDIR, "not a directory", original)
     return absolute
 
 
@@ -268,17 +269,17 @@ def open_read(path, mode="rb", **kwargs):
 def read_file_stat(path):
     original = os.fspath(path)
     if not original:
-        raise FileNotFoundError(original)
+        raise FileNotFoundError(errno.ENOENT, "empty path", original)
     path_stat = os.stat(original)
     if not stat.S_ISREG(path_stat.st_mode):
-        raise FileNotFoundError(original)
+        raise FileNotFoundError(errno.ENOENT, "not a regular file", original)
     return path_stat
 
 
 def read_directory(path):
     original = os.fspath(path)
     if not original:
-        raise FileNotFoundError(original)
+        raise FileNotFoundError(errno.ENOENT, "empty path", original)
     directory = os.path.abspath(original)
     with os.scandir(directory) as entries:
         return directory, list(entries)
@@ -298,7 +299,7 @@ def walk_read_directory(path):
                 dirs.append(entry)
             elif entry.is_file():
                 files.append(entry.name)
-        yield directory, [entry.name for entry in dirs], files
+        yield directory, files
         children = [
             entry.path
             for entry in dirs

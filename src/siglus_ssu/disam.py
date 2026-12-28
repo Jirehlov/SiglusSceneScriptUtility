@@ -12,7 +12,6 @@ from .common import (
     new_call_scope,
     new_expression_state,
     new_scene_element_resolver,
-    quote_ss_text,
     scn_expression_tables,
 )
 
@@ -124,7 +123,6 @@ def disassemble_scn_bytes(
         ),
         item_expr=new_expression_item_formatter(
             str_list=str_list or [],
-            string_literal=quote_ss_text,
             format_form=fmt_form,
         ),
         render_expressions=render_text,

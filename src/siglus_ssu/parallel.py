@@ -267,7 +267,6 @@ def _compile_one_process(
         worker_ctx = {
             "tmp_path": tmp_path,
             "utf8": utf8,
-            "debug_charset": "utf-8" if utf8 else "cp932",
             "debug_outputs": debug_outputs,
             "check": check,
             "stats": {"full_compile_stats": full_compile_stats},

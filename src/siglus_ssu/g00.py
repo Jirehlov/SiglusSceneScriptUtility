@@ -56,8 +56,6 @@ _SIMPLE_EXT = {0: ".png", 1: ".png", 3: ".jpeg"}
 _SIMPLE_COMP = {0: "LZSS32", 1: "LZSS"}
 _TYPE2_SOURCE_CACHE_BYTES = 64 * 1024 * 1024
 _TYPE2_MAX_IMPLICIT_SLOTS = 65_536
-if len(C.G00_XOR_T) != 256:
-    raise SystemExit(f"bad G00_XOR_T: {len(C.G00_XOR_T)}")
 
 
 def need_pil():

@@ -158,7 +158,7 @@ siglus-ssu --string-xor-multiplier 0 -c src_dir translated.pck
 - **写入安全与非硬链接文件系统行为**：输出前会校验目标路径禁止覆写任何输入文件；写出文件采用临时文件原子替换（或分阶段提交与失败回滚）。在 Linux / macOS 不支持硬链接的文件系统上，禁止覆盖目标文件时会通过复制暂存文件写入新文件；若在复制中途强制终止进程，目标位置可能残留不完整文件。
 - **就地更新校验与遗留锁目录处理**：就地应用翻译（`-m --apply`）、修改存档（`-a --readall`/`--apply`）、就地补丁（`-p --inplace`）或就地更新 G00（`-g --c --refer`）会在替换前校验原文件未发生外部改动。若相关进程被异常中断，目录中可能遗留以下锁目录；请先**确认无对应操作正在运行**，再手动删除对应锁目录：
   - `.siglus-update.lockdir`：通用就地更新文件所在目录；
-  - `.siglus-publish.lockdir`：编译输出分阶段发布目录；
+  - `.siglus-publish.lockdir`：编译输出和 OVK 提取（`-s --x`）的分阶段发布目录；
   - `_compile.lockdir`：`-c --tmp` 增量编译缓存目录；
   - `.siglus-g00.lockdir`：`-g --c --refer` 更新目标输出目录。
 - **并行工作线程**：默认及 `--max-workers` 并行线程数限制见 [5.1 编译模式](#51-编译模式-c----compile)。
@@ -306,7 +306,7 @@ siglus-ssu -c --test-shuffle [seed0] [--set-shuffle SEED] [--csv <seed_csv>] [--
 | :--- | :--- |
 | `<input_dir>` | 非 `--gei` / `--dat-repack` 模式下至少需包含 1 个带场景名的 `.ss`，可选放置 `.inc`、`Gameexe.ini`、`暗号.dat`（优先查找 `.siglus-ssu-keys/暗号.dat`）与 `key.txt`。 |
 | `<output_pck\|output_dir>` | 若为已存在目录或路径以 `/`、`\` 结尾，则在其中生成 `Scene.pck`；其他路径按精确输出文件名写出。输出路径不能为空且不可指向输入文件。 |
-| `--check` | 检查所选 `.ss` / `.inc` 源码、全局 `#command` 链接（要求每个已声明的全局命令在目录内**恰有 1 处实现**）以及存在时的 `Gameexe.ini`；仅在内存中生成场景字节码，不写出任何文件或缓存。仅接收 `<input_dir>`；不可与 `--tmp`、`--debug`、`--dat-repack`、`--gei`、`--test-shuffle`、`--csv` 同用。 |
+| `--check` | 检查所选 `.ss` / `.inc` 源码、全局 `#command` 链接（要求每个已声明的全局命令在目录内**恰有 1 处实现**）以及存在时的 `Gameexe.ini`；仅在内存中生成场景字节码，不写出任何文件或缓存。仅接收 `<input_dir>`；不可与 `--tmp`、`--debug`、`--dat-repack`、`--gei`、`--test-shuffle`、`--csv`、`--no-os`、`--no-lzss` 同用。 |
 | `--debug` | 保留临时目录 `tmp_YYYYMMDD_HHMMSS_*`，其中包含 `_source_hashes.json`，写入加密的 `Gameexe.dat` 时还会生成 `EXE_ANGOU.h`。编译场景时保留 `inc/*.txt`、`ca/*.txt` 和 `bs/*.dat`，启用场景压缩时还保留 `bs/*.lzss`。使用 `--gei` 时只记录所选 INI 的哈希值，未找到 INI 时不创建调试目录。不可与 `--tmp` 同用。 |
 | `--charset ENC` | 强制所有文本输入使用指定编码（Python 文本编码 ASCII 名）；`shift-jis` 等别名统一映射为 Windows CP932。未指定时逐文件自动识别 UTF-8（含 BOM 与 CJK 启发式）、CP932 及带 BOM 的 UTF-16 / UTF-32；BOM、换行与 DOS EOF 规范化见 [7.1 节](#71-源文件编码与预处理流程)。 |
 | `--allow-invalid` | 使用所选或 BOM 检测出的编码解码时将非法字节替换为 `U+FFFD`。在未指定 `--charset` 且无 UTF-16/32 BOM 的自动模式下，**仅当严格 UTF-8 与 CP932 均解码失败时**才回退为带替换的 UTF-8。 |
@@ -320,7 +320,7 @@ siglus-ssu -c --test-shuffle [seed0] [--set-shuffle SEED] [--csv <seed_csv>] [--
 | `--tmp <tmp_dir>` | 复用目录进行增量编译（通过 [第 2 节](#路径大小写策略写入安全与锁目录) 所述 `_compile.lockdir` 加锁，不可并发共享）。版本号、串/并行模式、编码设置、`--allow-invalid`、`--string-xor-multiplier`、常量表或 `.inc` 文件变更时，会重新编译所有场景。编译器在检查缓存时删除 `_source_hashes.json`，在链接成功后、发布输出前重新写入。如果编译在这两步之间失败或中断，下次构建会重新编译所有场景。串行构建从首个变化的场景起重编后续场景以保持乱序链。未变化的原始源码仍可复用 OS 段中已压缩加密的源码块。不可与 `--check`、`--debug`、`--dat-repack`、`--no-angou`、`--no-lzss`、`--set-shuffle`、`--test-shuffle`、`--csv`、`--gei` 或全局 `--const-profile` 同用。 |
 | `--test-shuffle [seed0]` | 从 `seed0`（默认 `0`；省略 `seed0` 时若有 `--set-shuffle` 则用其值作起点）向上限 `0xFFFFFFFF` 最多检索 `2^31` 个候选种子（仅最高位不同的 32 位种子排列相同），寻找使每个编译场景的字符串索引顺序与 `<test_dir>` 中全部参考 `.dat` 一致的连续种子链（按固定大小写映射匹配场景名，见 [第 2 节](#路径大小写策略写入安全与锁目录)）。需提供 3 个位置路径参数 `<input_dir> <output_pck\|output_dir> <test_dir>`；未找到匹配链时不发布 PCK 和 CSV。不可与 `--check`、`--tmp`、`--gei`、`--dat-repack` 同用。 |
 | `--csv <seed_csv>` | 配合 `--test-shuffle` 使用，与链接后的 `.pck` 一并写入各对象起止种子 CSV（列：`object,initial_seed,initial_seed_hex,final_seed,final_seed_hex,matched`；保留路径空白；目标为目录时写入 `test_shuffle_seeds.csv`）。不可与 `--tmp` 同用。 |
-| `--gei` | 仅编译 `Gameexe.ini` 生成 `<output_dir>/Gameexe.dat`。输入为不含 `Gameexe.ini` 的目录时发出警告并跳过生成。常规编译中 `Gameexe.ini` 同样可选（缺失则跳过，空文件警告后仍编译）。不可与 `--check`、`--tmp`、`--test-shuffle`、`--dat-repack` 同用。 |
+| `--gei` | 仅编译 `Gameexe.ini` 生成 `<output_dir>/Gameexe.dat`。输入为不含 `Gameexe.ini` 的目录时发出警告并跳过生成。常规编译中 `Gameexe.ini` 同样可选（缺失则跳过，空文件警告后仍编译）。不可与 `--check`、`--tmp`、`--test-shuffle`、`--dat-repack`、`--no-os`、`--no-lzss`、`--serial`、`--max-workers`、`--set-shuffle` 同用。 |
 
 #### 统计输出与注意事项
 
@@ -377,7 +377,7 @@ siglus-ssu -x --gei <Gameexe.dat|input_dir> [output_dir] [--angou VALUE]
 
 - **反编译与重编**　`--decompile` 保留全局和场景局部属性名中的全角空格。为保留未使用的字符串，生成的源码可能在命令返回类型的方括号中写入字符串表达式，或在属性名后写入字符串实参，例如 `a("memo")[1]`。这些字符串不会在运行时求值，删除后会改变字符串池，导致 `--payload` 对比出现差异。
 - 若局部命令的编号顺序与定义顺序不一致，或调用所需的参数与实现不同，`--decompile` 会按编号顺序补写场景局部 `#command` 声明。参数类型从调用中推断，未被调用的命令沿用实现的形参。
-- **时间戳子目录与冲突处理**：提取 `.pck` 总是打印并在 `output_dir` 下创建 `output_YYYYMMDD_HHMMSS_nnnnnnnnn` 子目录，遇到重名自动添加数字后缀，并报告目标文件系统无法表示的文件名。编辑其中的内嵌源码后可直接把该目录传给 `-c`。
+- **时间戳子目录与冲突处理**：提取 `.pck` 总是在 `output_dir` 下新建 `output_YYYYMMDD_HHMMSS_nnnnnnnnn` 子目录并打印其路径。同名文件会加上数字后缀，目标文件系统无法表示的文件名会被报告。编辑其中的内嵌源码后可直接把该目录传给 `-c`。
 - **无法解密时的处理**：若找不到有效密钥解开加密场景，解包器会提取可用的内嵌源码并将加密场景保留为 `<scene>.enc`；不带 `--disam`/`--decompile` 时返回 `0`，若请求了需要明文场景的反汇编或反编译，则在保存可用文件后返回 `1`。
 
 #### 示例
@@ -477,7 +477,7 @@ siglus-ssu -a --gei <Gameexe.dat> [Gameexe.dat_2] [--angou VALUE]
 - **词/数字连续串计数**：**谚文（Hangul）**、其他非东亚文字母与数字按连续词/数字串计 `1`。词内撇号、连字符、下划线连接同一词串；数字间的 `.`、`,`、`/`、`:` 及对应全角符号在两侧均为十进制数字时连接同一数字串。
 - **忽略符号**：标点、空白、组合标记、Emoji、键帽序列（`[0-9#*]` + 可选 `U+FE0F` + `U+20E3`）等均不计入。
 - **`print` 表达式**支持字符串拼接（`+`）和重复（`*`）。重复次数可以是整数常量，也可以用一元正负号、加减乘计算。单个表达式展开结果最多为 1,048,576 个 Unicode 码位。超限时跳过该表达式，保留其余可确定的台词。整数形式的 `print(...)` 无论数值如何都计 `1` 个单元。
-- **自定义台词命令**按可静态确定的调用位置计数。命令中的固定台词和由参数生成的台词都归入调用方场景，经过多层命令转发时只计一次。能确认没有调用者或仅输出空串的命令计 `0`。
+- **自定义台词命令**按可静态确定的调用位置计数。命令中的固定台词和由参数生成的台词都归入调用方场景，经过多层命令转发时只计一次。如果命令含有循环，或输出哪些台词取决于运行时的值，则其中每处台词输出各计一次，包括所有分支和循环体，但不含调用时的常量参数已排除的分支。以字符串指定名称启动的命令（如 `set_button_call("name")`）在定义它的场景中计一次，除非已计入的命令或调用输出过其中任何一处台词。只要有字符串与命令名相同（ASCII 不区分大小写），就视为以这种方式启动；场景内定义的命令只看同一场景中的字符串。能确认没有调用者或仅输出空串的命令计 `0`。带有 `intref` 或 `strref` 参数的命令，以及内部含有 `gosub` 目标的命令，不按调用次数统计，其中的台词在定义它的场景中计一次。
 - **统计不完整**时，相应行标为 `partial`。程序跳过无法确定的内容和可识别的运行时姓名占位符（如 `％Ａ０`），保留周围固定文本。解析失败或不可用的行数值留空，终端显示 `N/A`。只要存在不完整、失败或不可用的行，程序就会在写出已有结果后返回 `1`。
 - **内嵌源码**读取到 DOS EOF 为止。缺少 OS 段时显示 `ss_status=not_embedded`，若全部 `.dat` 统计成功则返回 `0`。已声明的 OS 段无法读取或损坏时显示 `ss_status=unavailable` 并返回 `1`。
 
@@ -624,7 +624,7 @@ siglus-ssu -k [--stats-only] --single KOE_NO <voice_dir> <output_dir>
   unreferenced/KOE(000000002).ogg
 ```
 
-- **角色目录归类**：仅当某 `koe_no` 在脚本证据中能唯一确定同一个说话角色名时放入对应角色目录（目录名对不安全字符作百分号转义，CSV 保留原文本并将孤立代理项写成 `\udXXX`，仅大小写差异按输出文件系统规则处理）；未知或存在冲突归入 `%EMPTY/`；未被引用的条目提取到 `unreferenced/`。统计摘要的语音总时长仅计入已引用条目（无法读取时长的计入 `Duration failed` 但不阻断 CSV 输出）；场景扫描或 OVK 索引出错会中止写出；CSV 禁止覆盖密钥读取文件。文本中出现孤立代理项时会输出警告，通常说明 `--const-profile` 或 `--string-xor-multiplier` 不对。
+- **角色目录归类**：仅当某 `koe_no` 在脚本证据中能唯一确定同一个说话角色名时放入对应角色目录（目录名对不安全字符作百分号转义，CSV 保留原文本并将孤立代理项写成 `\udXXX`，仅大小写差异按输出文件系统规则处理）；未知或存在冲突归入 `%EMPTY/`；未被引用的条目提取到 `unreferenced/`。摘要中的 `Scene unresolved` 是至少有一个可能的语音编号无法确定的语音调用数，因此 `unreferenced/` 中可能含有脚本实际会播放的语音。统计摘要的语音总时长仅计入已引用条目（无法读取时长的计入 `Duration failed` 但不阻断 CSV 输出）；场景扫描或 OVK 索引出错会中止写出；CSV 禁止覆盖密钥读取文件。文本中出现孤立代理项时会输出警告，通常说明 `--const-profile` 或 `--string-xor-multiplier` 不对。
 - **CSV 列定义**（均按全局 `koe_no` 排序）：
   - `koe_no`：`scene_no * 100000 + entry_no`
   - `character`：静态分析确定出的角色名（无确定值时为空）
@@ -754,7 +754,7 @@ siglus-ssu -g --c --type 2 work/sprite.type2.json rebuilt/sprite.g00
 #### 语法
 
 ```bash
-siglus-ssu -s --x <input_dir|input_file> <output_dir> [--trim <Gameexe.dat|Gameexe.ini>] [--angou VALUE]
+siglus-ssu -s --x <input_dir|input_file> <output_dir> [--trim <Gameexe.dat|Gameexe.ini> [--angou VALUE]]
 siglus-ssu -s --a <input_file.(nwa|ovk|owp)> [input_file_2.ovk]
 siglus-ssu -s --c <input_ogg|input_dir> <output_dir>
 siglus-ssu -s --play <input_file.(nwa|owp)|input_dir> [Gameexe.dat|Gameexe.ini] [--angou VALUE]
@@ -765,6 +765,7 @@ siglus-ssu -s --play <input_file.(nwa|owp)|input_dir> [Gameexe.dat|Gameexe.ini] 
 - **`--x`**：提取 `.nwa`（`pack_mod` -1 与 0..5，16 位单/双声道 PCM）、`.owp` 与 `.ovk`。按固定大小写映射（见 [第 2 节](#路径大小写策略写入安全与锁目录)）检查扩展名；目录输入**递归**并保留子目录结构；默认覆盖已存在输出（除非与本轮其他输出或输入冲突；解码、裁剪或非完整 NWA 块失败时保留旧目标）；OVK 提取先完整读取再发布并在失败时回滚。
 - 提取、裁剪和播放 NWA 时，采样率必须大于 0，PCM 数据必须由完整的采样帧组成。校验失败时保留已有的 WAV 文件。
 - **`--trim <Gameexe.dat|Gameexe.ini>`**：仅将匹配的 `.nwa` / `.owp` 裁剪至 `repeat`–`end` 循环区间（`.owp` 需 `ffmpeg`，`.nwa` 无需；不影响 `.ovk`；循环区无采样时失败并保留旧文件）。
+- **`--angou VALUE`**：加密 `Gameexe.dat` 的密钥来源，仅可用于 `--play` 或 `--x --trim`。
 - **`--a`**：分析单个 `.nwa`/`.ovk`/`.owp`，或对比两个 `.ovk` 归档。按条目号和同号条目的出现次序（`OCC`，每个编号从 1 起算）配对，对比大小、采样数与解码后载荷的 SHA-256。两个文件名均能确定场景号时，还会对比全局语音编号 `KOE_NO`。场景号已知但条目号超出 `0`–`99999` 时，工具会发出警告，将该条目的 `KOE_NO` 显示为 `-`，并继续对比。
 - **`--c`**：目录输入**递归**并保留子目录。创建或提取 `.ovk`/`.owp` 均要求完整无误的 Ogg 流：
   - **OVK 提取命名**：多条目且条目号严格递增输出 `<basename>_<entry_no>.ogg`；单条目、含重复或乱序条目号输出 `<basename>.ovk.<position>.<entry_no>.ogg`（`position` 从 1 起，如 `z0502.ovk.102.593.ogg`）。
@@ -1071,7 +1072,7 @@ inc-arg     ::= form-name ["(" default-literal ")"]
 
 #### 文本替换与宏展开规则
 
-- **声明体正文采集**：Include 去注释阶段将单引号按字符串级保护处理（支持 `\\`、`\"`、`\n` 转义，不强制单字符长度）。随后采集声明正文时跳过名称后的前导空白（` `、`\t`、`\n`），不区分引号一直采集至下一个未转义的 `#` 或文件末尾（在正文体中写 `##` 以产生字面 `#`，包括引号内），将换行替换为空格并裁去末尾空格与制表符；正文内的条件编译指令按前述规则即时求值。未选中的分支内，`##` 不会输出 `#`。
+- **声明体正文采集**：Include 去注释阶段将单引号按字符串级保护处理（支持 `\\`、`\"`、`\n` 转义，不强制单字符长度）。随后采集 `#replace`、`#define`、`#define_s`、`#macro`、`#expand` 的正文时，跳过名称后的前导空白（` `、`\t`、`\n`），不区分引号一直采集至下一个未转义的 `#` 或文件末尾（在正文体中写 `##` 以产生字面 `#`，包括引号内），将换行替换为空格并裁去末尾空格与制表符；正文内的条件编译指令按前述规则即时求值。未选中的分支内，`##` 不会输出 `#`。`#property` 与 `#command` 声明到下一个 `#` 为止，其中不支持 `##` 转义，也不能写条件编译指令；`str` 默认值中的 `#` 须通过替换得到，例如 `#define HSH ##`。
 - **匹配与优先级**：替换在**词法切分之前直接按字符流匹配**（包括双引号字符串内部）。`#replace` 插入替换文本后直接跳过插入段继续向后扫描（**不重扫**插入结果）；`#define` 与 `#define_s` 插入文本后从插入起点**重新扫描**。同一张前缀树始终选择最长的匹配名；当普通定义与宏参数同时匹配前缀时，**字典序更大者胜出，长度与名字完全相同时宏参数胜出**。
 - **宏形参与调用**：无参宏定义时不得加空 `()`（即省略形参列表）；有参宏末尾省略且具备非空默认值的参数使用默认值，默认值正文不可包含 `\t` 或 `\n` 且于首个 `)` 终止。调用宏时实参列表紧接在宏名后的括号内，单独写 `@name` 或 `@name()` 均表示传入 0 个实参；分隔实参使用括号深度 0 且位于引号外的 `,`，不允许空实参（如 `@m(a,,b)`）或过多实参。
 - **宏展开顺序与重名参数**：调用宏时先分别展开传入实参或默认参数文本，再以参数替换集展开宏正文体；若宏定义中出现同名重复参数，则所有同名参数绑定均取其**第一个**形参的值，其余位置仍参与调用实参数量与默认值的解析校验；宏体展开完毕后扫描指针跳过本次展开结果继续向后。

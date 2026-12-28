@@ -74,7 +74,6 @@ def copy_ia_data(base):
         "global_commands": base["commands"],
         "property_cnt": base["property_cnt"],
         "command_cnt": base["command_cnt"],
-        "inc_property_cnt": base["inc_property_cnt"],
         "inc_command_cnt": base["inc_command_cnt"],
     }
 
@@ -400,7 +399,7 @@ def scene_include_names(directory):
 def build_ia_data(ctx):
     sp = ctx.get("scn_path") or ""
     inc_list = ctx.get("inc_list") or []
-    enc = ctx.get("debug_charset") or ("utf-8" if ctx.get("utf8") else "cp932")
+    enc = "utf-8" if ctx.get("utf8") else "cp932"
     if not inc_list and sp:
         inc_list = scene_include_names(sp)
         ctx["inc_list"] = inc_list
@@ -1293,7 +1292,7 @@ def compile_one_pipeline(
     def fmt_err(code, line):
         return f"{code} at {display_name}:{int(line or 0)}"
 
-    enc = ctx.get("debug_charset") or ("utf-8" if ctx.get("utf8") else "cp932")
+    enc = "utf-8" if ctx.get("utf8") else "cp932"
     scn = read_compile_source(ctx, ss_path)
     base = ia_data if ia_data is not None else ctx.get("ia_data")
     if base is None:
@@ -1354,23 +1353,9 @@ def compile_one_pipeline(
         record_stage_time(ctx, "MA", time.time() - t)
     if not ok:
         code = ma.last.get("type") or "UNK_ERROR"
-        atom = ma.last.get("atom") or {}
-        line = int(atom.get("line", 0) or 0)
+        line = (ma.last.get("atom") or {}).get("line", 0)
         if code == "TNMSERR_MA_ELEMENT_UNKNOWN":
-            unknown_name = None
-            try:
-                atom_type = int(atom.get("type", -1))
-                idx = int(atom.get("opt", -1))
-            except (TypeError, ValueError):
-                atom_type = -1
-                idx = -1
-            if atom_type == int(C.LA_T.get("UNKNOWN", -999)):
-                u = (lad or {}).get("unknown_list") or []
-                if 0 <= idx < len(u):
-                    unknown_name = str(u[idx])
-            if unknown_name:
-                qname = ma.last.get("qname") or unknown_name
-                raise RuntimeError(f"{code}({qname}) at {display_name}:{line}")
+            code += f"({ma.last['qname']})"
         raise RuntimeError(fmt_err(code, line))
     if log:
         log_stage("BS", ss_path, ctx)

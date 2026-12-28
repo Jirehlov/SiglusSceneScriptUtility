@@ -5,12 +5,9 @@ from .native_ops import xor_cycle_inplace, lzss_unpack
 
 
 def looks_like_cgm(blob):
-    if not isinstance(blob, (bytes, bytearray, memoryview)):
+    if len(blob) < 16:
         return False
-    b = bytes(blob)
-    if len(b) < 16:
-        return False
-    h = b[:16].split(b"\x00", 1)[0]
+    h = blob[:16].split(b"\x00", 1)[0]
     return h in (b"CGTABLE", b"CGTABLE2")
 
 
@@ -28,23 +25,19 @@ def decode_cgm(blob):
         "record_size": 0,
         "entries": [],
     }
-    if not isinstance(blob, (bytes, bytearray, memoryview)):
-        r["errors"].append("invalid blob")
-        return r
-    b = bytes(blob)
-    if len(b) < 32:
+    if len(blob) < 32:
         r["errors"].append("too small")
         return r
-    hb = b[:16].split(b"\x00", 1)[0]
+    hb = blob[:16].split(b"\x00", 1)[0]
     if hb not in (b"CGTABLE", b"CGTABLE2"):
         r["errors"].append("bad head")
         return r
     r["head"] = hb.decode("ascii", errors="replace")
-    r["cnt"], r["auto_flag"], r0, r1 = struct.unpack_from("<4i", b, 16)
+    r["cnt"], r["auto_flag"], r0, r1 = struct.unpack_from("<4i", blob, 16)
     r["rev"] = (r0, r1)
     rec = 36 if hb == b"CGTABLE" else 60
     r["record_size"] = rec
-    body = bytearray(b[32:])
+    body = bytearray(blob[32:])
     r["packed_size"] = len(body)
     if body:
         xor_cycle_inplace(body, C.TPC, 0)

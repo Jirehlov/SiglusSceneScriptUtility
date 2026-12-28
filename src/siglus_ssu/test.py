@@ -68,23 +68,11 @@ def _capture(callable_obj, *args, **kwargs):
     except Exception as exc:
         err.write(str(exc) + "\n")
         return 1, out.getvalue(), err.getvalue()
-    try:
-        rc = int(rc or 0)
-    except Exception:
-        rc = 1
     return rc, out.getvalue(), err.getvalue()
 
 
 def _record_timing(timings, stage: str, started: float) -> None:
     elapsed = max(0.0, time.perf_counter() - started)
-    timings.append((stage, elapsed))
-
-
-def _append_timing(timings, stage: str, elapsed: float) -> None:
-    try:
-        elapsed = max(0.0, float(elapsed))
-    except Exception:
-        elapsed = 0.0
     timings.append((stage, elapsed))
 
 
@@ -117,35 +105,21 @@ def _payload_stdout(stdout_text: str) -> str:
         if "scene_data payload:" in line:
             summary.append(line)
             continue
-        if "PAYLOAD" in line and "START1" in line:
-            header = line
-            header_parts = header.split()
-            try:
-                payload_index = header_parts.index("PAYLOAD")
-            except ValueError:
-                payload_index = -1
-            in_table = True
-            continue
-        if in_table and line.startswith("----------"):
-            divider = line
-            continue
         if not in_table:
+            columns = line.split()
+            if line.startswith("START1") and "PAYLOAD" in columns:
+                header = line
+                payload_index = columns.index("PAYLOAD")
+                in_table = True
             continue
-        if payload_index < 0:
+        if line.startswith("----------"):
+            divider = line
             continue
         parts = line.split(None, payload_index + 1)
         if len(parts) <= payload_index:
             continue
         payload = str(parts[payload_index]).strip(C.UNICODE_WHITESPACE)
-        if payload in {
-            "text_only",
-            "real_diff",
-            "diff",
-            "-",
-            "--",
-            "unavailable",
-            "INCOMPLETE",
-        }:
+        if payload in {"text_only", "real_diff", "-", "INCOMPLETE"}:
             rows.append(line)
     lines = []
     if rows:
@@ -597,15 +571,16 @@ def _test_one(
                     read_paths=read_paths,
                 )
             if decompile:
-                _append_timing(
-                    timings,
-                    "decompile",
-                    sum(float(a.get("decompile_elapsed", 0.0)) for a in attempts),
+                timings.append(
+                    (
+                        "decompile",
+                        sum(a.get("decompile_elapsed", 0.0) for a in attempts),
+                    )
                 )
-            _append_timing(timings, "compile", sum(a["elapsed"] for a in attempts))
+            timings.append(("compile", sum(a["elapsed"] for a in attempts)))
             payload_elapsed = sum(a.get("payload_elapsed", 0.0) for a in attempts)
             if payload_elapsed > 0.0:
-                _append_timing(timings, "payload", payload_elapsed)
+                timings.append(("payload", payload_elapsed))
             attempt_text = _format_compile_attempts(attempts)
             if selected_attempt is None:
                 stage = attempts[0].get("stage", "compile")

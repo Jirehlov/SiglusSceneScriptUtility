@@ -66,12 +66,9 @@ def _default_out_path(in_exe: str, tag: str, upper: bool = True) -> str:
     stem, ext = os.path.splitext(bn)
     if not ext:
         ext = ".exe"
-    t = re.sub(r"[^0-9A-Za-z_\-]+", "", str(tag or ""))
-    if not t:
-        t = "LANG"
     if upper:
-        t = t.upper()
-    return os.path.join(d, f"{stem}_{t}{ext}")
+        tag = tag.upper()
+    return os.path.join(d, f"{stem}_{tag}{ext}")
 
 
 def _read_cstr(blob: bytes, off: int):

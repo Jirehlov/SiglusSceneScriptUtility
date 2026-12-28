@@ -425,15 +425,6 @@ fn utf16le(text: &str) -> Vec<u8> {
     out
 }
 
-fn source_path(base: &Path, name: &str) -> PathBuf {
-    let path = Path::new(name);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    }
-}
-
 fn line_error(prefix: &str, line: usize, message: &str) -> String {
     format!("{prefix} line({line}): {message}")
 }
@@ -1162,7 +1153,7 @@ fn build_global_ia<const FULL_STATS: bool>(
     let base = Path::new(&config.input_dir);
     let mut scratch_list = Vec::new();
     for name in &config.context.inc_list {
-        let path = source_path(base, name);
+        let path = base.join(name);
         let display_name = path
             .file_name()
             .and_then(|value| value.to_str())
@@ -1296,20 +1287,12 @@ fn prepare_scene<const FULL_STATS: bool>(
     }
     let root = syntax_result.map_err(|_| {
         let error = syntax.last.as_ref();
-        let mut line = error.map(|value| value.atom.line).unwrap_or_default();
-        if line == 0 {
-            line = lex
-                .atom_list
-                .last()
-                .map(|atom| atom.line)
-                .unwrap_or_default();
-        }
         scene_error(
             error
                 .map(|value| value.kind.as_str())
                 .unwrap_or("UNK_ERROR"),
             display_name,
-            line,
+            error.map(|value| value.atom.line).unwrap_or_default(),
         )
     })?;
     if let Some(log) = log.as_mut() {
@@ -1570,7 +1553,7 @@ fn compile_project_inner<const FULL_STATS: bool>(
             key: lower_file_name(name),
             display_name: scene_compile_display_name(config, name, compile_workers),
             status_display_name: scene_display_name(config, name),
-            path: source_path(input_dir, name),
+            path: input_dir.join(name),
         })
         .collect::<Vec<_>>();
     let mut compiled = HashMap::with_capacity(compile_targets.len());

@@ -687,7 +687,7 @@ def lzss32_unpack(src: bytes) -> bytes:
 
 
 def xor_cycle_inplace(b, code, st=0):
-    if _USE_NATIVE and not _runtime._LEGACY_FULL and isinstance(b, bytearray):
+    if _USE_NATIVE and not _runtime._LEGACY_FULL:
         native_accel.xor_cycle_inplace(b, bytes(code), st)
     else:
         _py_xor_cycle_inplace(b, code, st)
@@ -701,13 +701,12 @@ def smd5_digest(data: bytes) -> bytes:
 
 def tile_copy(d, s, bx, by, t, tx, ty, repx, repy, rev, lim):
     if _USE_NATIVE and not _runtime._LEGACY_FULL:
-        d_arr = bytearray(d) if isinstance(d, memoryview) else d
+        d_arr = bytearray(d)
         s_bytes = bytes(s) if isinstance(s, memoryview) else s
         native_accel.tile_copy(
             d_arr, s_bytes, bx, by, bytes(t), tx, ty, repx, repy, bool(rev), lim
         )
-        if isinstance(d, memoryview):
-            d[:] = d_arr
+        d[:] = d_arr
     else:
         _py_tile_copy(d, s, bx, by, t, tx, ty, repx, repy, rev, lim)
 

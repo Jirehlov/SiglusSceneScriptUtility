@@ -366,9 +366,12 @@ def _parse_bgm_table(gameexe_ini_text: str):
 def _load_gameexe_ini_text(gameexe_path: str, explicit_angou: str, read_paths) -> str:
     blob = read_bytes(gameexe_path)
     if not blob.startswith(b"\0\0\0\0"):
-        txt, _, _ = decode_text_auto(
-            blob, stop_at_dos_eof=True, normalize_line_endings=False
-        )
+        try:
+            txt, _, _ = decode_text_auto(
+                blob, stop_at_dos_eof=True, normalize_line_endings=False
+            )
+        except UnicodeError as exc:
+            raise RuntimeError(f"{gameexe_path}: {exc}") from exc
         analyzer = GEI.IniFileAnalizer()
         ok, txt = analyzer.analize(txt)
         if not ok:
@@ -454,7 +457,11 @@ def _ffmpeg_trim_ogg_bytes(
             err = (p.stderr or b"").decode("utf-8", "backslashreplace").strip()
             raise RuntimeError("ffmpeg trim failed: " + (err or "unknown error"))
         trimmed = read_bytes(target.name)
-        if sound.ogg_sample_info(trimmed)[1] <= 0:
+        try:
+            samples = sound.ogg_sample_info(trimmed)[1]
+        except EOFError:
+            samples = 0
+        if samples <= 0:
             raise RuntimeError("ffmpeg trim produced no audio samples")
         return trimmed
 
@@ -1018,9 +1025,6 @@ class _PlayerScreen:
         size = shutil.get_terminal_size(fallback=(120, 30))
         return max(int(size.columns), 40), max(int(size.lines), 12)
 
-    def _compose_lines(self, lines) -> str:
-        return "\x1b[K\r\n".join(lines) + "\x1b[K"
-
     def _playlist_window(self, total: int, rows: int) -> tuple[int, int]:
         start = _clamp_playlist_offset(total, self.list_offset, rows)
         end = min(start + rows, total)
@@ -1205,8 +1209,8 @@ class _PlayerScreen:
         size = (width, height)
         frame = (
             ("\x1b[2J\x1b[H" if size != self._last_size else "\x1b[H")
-            + self._compose_lines(lines)
-            + "\x1b[J"
+            + "\x1b[K"
+            + "\r\n\x1b[K".join(lines)
             + f"\x1b[{height};{prompt_col}H"
         )
         if frame == self._last_frame:
@@ -1377,12 +1381,13 @@ def main(argv) -> int:
     except ValueError as exc:
         eprint(str(exc))
         return 2
-    mode, argv, rc = parse_main_argv(
-        argv, _hint_help, flags=("--x", "--a", "--c", "--play")
-    )
+    mode, argv, rc = parse_main_argv(argv, flags=("--x", "--a", "--c", "--play"))
     if rc is not None:
         return rc
     argv, positional_args = split_end_of_options(argv)
+    if explicit_angou and mode != "play" and (mode != "x" or "--trim" not in argv):
+        eprint("error: --angou is only valid with --play or --x --trim")
+        return 2
     if mode == "a":
         if "--trim" in argv:
             eprint("error: --trim is only valid with --x")
@@ -1423,7 +1428,7 @@ def main(argv) -> int:
         if positional_args is not None:
             argv.extend(positional_args)
         inp, out_root, src_is_dir, rc = prepare_batch_paths(
-            argv, _hint_help, "error: expected <input> <output_dir> for --c"
+            argv, "error: expected <input> <output_dir> for --c"
         )
         if rc is not None:
             return rc
@@ -1560,7 +1565,7 @@ def main(argv) -> int:
             _hint_help()
             return 2
         i = argv.index("--trim")
-        if i + 1 >= len(argv) or is_option_token(argv[i + 1]):
+        if i + 1 >= len(argv) or not argv[i + 1] or is_option_token(argv[i + 1]):
             eprint("error: --trim expects a path")
             _hint_help()
             return 2
@@ -1575,7 +1580,6 @@ def main(argv) -> int:
         argv.extend(positional_args)
     inp, out_root, src_is_dir, rc = prepare_batch_paths(
         argv,
-        _hint_help,
         "error: expected <input> <output_dir> for --x",
         create_output=False,
     )

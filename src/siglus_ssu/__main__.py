@@ -58,7 +58,7 @@ def _usage():
         f"  {p} -c --test-shuffle [seed0] [--csv <seed_csv>] <input_dir> <output_pck|output_dir> <test_dir>\n"
         f"  {p} -c --gei [--debug] [--charset ENC] [--allow-invalid] [--no-angou] <input_dir|Gameexe.ini> <output_dir>\n"
         f"  {p} -c --check <input_dir>\n"
-        "    --check         Check sources and global command linking without writing outputs\n"
+        "    --check         Check sources and global command linking without writing outputs (not with --tmp/--debug/--dat-repack/--gei/--test-shuffle/--csv/--no-os/--no-lzss)\n"
         "    --debug         Keep temp files for inspection (not with --tmp)\n"
         "    --charset ENC   Force source charset (ASCII Python codec name)\n"
         "    --allow-invalid Replace invalid source bytes with U+FFFD when decoding\n"
@@ -72,7 +72,7 @@ def _usage():
         "    --tmp           Use specific temp directory (not with --debug/--dat-repack/--no-angou/--no-lzss/--set-shuffle/--test-shuffle/--csv/--gei/--const-profile)\n"
         "    --test-shuffle  Find a continuous MSVCRand seed chain matching all reference scenes (not with --tmp/--gei)\n"
         "    --csv           With --test-shuffle, write per-object initial/final seeds to CSV (not with --tmp)\n"
-        "    --gei           Only generate Gameexe.dat when Gameexe.ini exists; missing input is warned and skipped (not with --tmp/--test-shuffle)\n"
+        "    --gei           Only generate Gameexe.dat when Gameexe.ini exists; missing input is warned and skipped (not with --check/--tmp/--test-shuffle/--dat-repack/--no-os/--no-lzss/--serial/--max-workers/--set-shuffle)\n"
         "\n"
         "Extract mode:\n"
         f"  {p} -x <input_pck> [output_dir] [--angou VALUE]\n"
@@ -133,7 +133,7 @@ def _usage():
         "    type2: use name_cut###.png to target a cut when multiple cuts exist\n"
         "\n"
         "Sound mode:\n"
-        f"  {p} -s --x <input_dir|input_file> <output_dir> [--trim <Gameexe.dat|Gameexe.ini>] [--angou VALUE]\n"
+        f"  {p} -s --x <input_dir|input_file> <output_dir> [--trim <Gameexe.dat|Gameexe.ini> [--angou VALUE]]\n"
         f"  {p} -s --a <input_file.(nwa|ovk|owp)> [input_file_2.ovk]\n"
         f"  {p} -s --c <input_ogg|input_dir> <output_dir>\n"
         f"  {p} -s --play <input_file.(nwa|owp)|input_dir> [path_to_Gameexe.dat|Gameexe.ini] [--angou VALUE]\n"
@@ -402,9 +402,6 @@ def main():
         from . import const as C
 
         C.set_profile(const_profile)
-    except FileNotFoundError as exc:
-        sys.stderr.write(f"{_prog()}: {exc}\n")
-        return 2
     except Exception as exc:
         sys.stderr.write(f"{_prog()}: failed to load const.py: {exc}\n")
         return 1

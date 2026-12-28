@@ -182,10 +182,10 @@ class SA:
         ok, p, statements = yield (s.sa_statement_list, p, C.LA_T["CLOSE_BRACE"])
         if not ok:
             return s.error(f"{prefix}_ILLEGAL_BLOCK", keyword["atom"]), p, None
-        ok, p, closing = s.sa_atom(p, C.LA_T["CLOSE_BRACE"])
+        ok, p, _ = s.sa_atom(p, C.LA_T["CLOSE_BRACE"])
         if not ok:
             return s.error(f"{prefix}_NO_CLOSE_BRACE", opening["atom"]), p, None
-        return 1, p, {"open_b": opening, "close_b": closing, "block": statements}
+        return 1, p, statements
 
     @iterative_method
     def sa_parenthesized_expression(s, p, keyword, kind, field="COND"):
@@ -196,11 +196,11 @@ class SA:
         ok, p, value = yield (s.sa_exp, p, 0)
         if not ok:
             return s.error(f"{prefix}_ILLEGAL_{field}", keyword["atom"]), p, None
-        ok, p, closing = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
+        ok, p, _ = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
         if not ok:
             anchor = opening if kind == "IF" else keyword
             return s.error(f"{prefix}_NO_CLOSE_PAREN", anchor["atom"]), p, None
-        return 1, p, (opening, value, closing)
+        return 1, p, value
 
     @iterative_method
     def sa_sentence(s, i):
@@ -307,27 +307,23 @@ class SA:
         return 1, p, n
 
     @iterative_method
-    def _def_cmd_common(s, i, p, kw):
+    def _def_cmd_common(s, i, p):
         err = s.last
         ok, p, nm = s.sa_atom(p, C.LA_T["UNKNOWN"])
         if not ok:
             return s.error("TNMSERR_SA_DEF_CMD_ILLEGAL_NAME", s._a(p)), i, None
         n = N(
             s._a(i).get("line", 0),
-            command=kw,
             name=nm,
-            open_p=None,
-            close_p=None,
             prop_list=[],
             form=None,
             block=None,
             cmd_id=0,
             form_code=C.FM_INT,
         )
-        ok, p, op = s.sa_atom(p, C.LA_T["OPEN_PAREN"])
+        ok, p, _ = s.sa_atom(p, C.LA_T["OPEN_PAREN"])
         if ok:
-            n["open_p"] = op
-            ok, p, cp = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
+            ok, p, _ = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
             if not ok:
                 while 1:
                     ok, p, dp = s.sa_def_prop(p)
@@ -338,13 +334,12 @@ class SA:
                             None,
                         )
                     n["prop_list"].append(dp)
-                    ok, p, cp = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
+                    ok, p, _ = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
                     if ok:
                         break
                     if s._a(p).get("type") != C.LA_T["COMMA"]:
                         return s.error("TNMSERR_SA_DEF_CMD_NO_COMMA", s._a(p)), i, None
                     p += 1
-            n["close_p"] = cp
         ok, p, _ = s.sa_atom(p, C.LA_T["COLON"])
         if ok:
             ok, p, f = s.sa_form(p)
@@ -408,7 +403,6 @@ class SA:
                     "code": C.create_elm_code(C.ELM_OWNER_USER_CMD, 0, int(cid)),
                     "name": name,
                     "form": n["form_code"],
-                    "size": 0,
                     "arg_map": am,
                     "origin": "user",
                 },
@@ -453,10 +447,10 @@ class SA:
     @iterative_method
     def sa_def_cmd(s, i):
         p = i
-        ok, p, kw = s.sa_atom(p, C.LA_T["COMMAND"])
+        ok, p, _ = s.sa_atom(p, C.LA_T["COMMAND"])
         if not ok:
             return 0, i, None
-        return (yield (s._def_cmd_common, i, p, kw))
+        return (yield (s._def_cmd_common, i, p))
 
     @iterative_method
     def sa_goto(s, i):
@@ -510,19 +504,17 @@ class SA:
         ok, p, rt = s.sa_atom(p, C.LA_T["RETURN"])
         if not ok:
             return 0, i, None
-        n = N(s._a(i).get("line", 0), Return=rt, open_p=None, close_p=None, exp=None)
+        n = N(s._a(i).get("line", 0), exp=None)
         n["node_type"] = C.NT_RETURN_WITHOUT_ARG
-        ok, p, op = s.sa_atom(p, C.LA_T["OPEN_PAREN"])
+        ok, p, _ = s.sa_atom(p, C.LA_T["OPEN_PAREN"])
         if ok:
-            n["open_p"] = op
             ok, p, x = s.sa_exp(p, 0)
             if not ok:
                 return s.error("TNMSERR_SA_RETURN_ILLEGAL_EXP", rt["atom"]), i, None
             n["exp"] = x
-            ok, p, cp = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
+            ok, p, _ = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
             if not ok:
                 return s.error("TNMSERR_SA_RETURN_NO_CLOSE_PAREN", rt["atom"]), i, None
-            n["close_p"] = cp
             n["node_type"] = C.NT_RETURN_WITH_ARG
         s.last = err
         return 1, p, n
@@ -540,24 +532,20 @@ class SA:
             elif kind not in (C.LA_T["ELSEIF"], C.LA_T["ELSE"]):
                 break
             _, p, keyword = s.sa_atom(p, kind)
-            opening = condition = closing = None
+            condition = None
             if kind != C.LA_T["ELSE"]:
-                ok, p, parsed = yield (s.sa_parenthesized_expression, p, keyword, "IF")
+                ok, p, condition = yield (
+                    s.sa_parenthesized_expression,
+                    p,
+                    keyword,
+                    "IF",
+                )
                 if not ok:
                     return 0, i, None
-                opening, condition, closing = parsed
             ok, p, body = yield (s.sa_control_block, p, keyword, "IF")
             if not ok:
                 return 0, i, None
-            subs.append(
-                {
-                    "If": keyword,
-                    "open_p": opening,
-                    "close_p": closing,
-                    "cond": condition,
-                    **body,
-                }
-            )
+            subs.append({"If": keyword, "cond": condition, "block": body})
             if kind == C.LA_T["ELSE"]:
                 break
         s.last = err
@@ -573,46 +561,36 @@ class SA:
         n = N(
             s._a(i).get("line", 0),
             For=w,
-            open_p=None,
-            close_p=None,
             cond=None,
-            comma=[None, None],
-            open_b=None,
-            close_b=None,
             init=[],
             loop=[],
             block=[],
         )
-        ok, p, op = s.sa_atom(p, C.LA_T["OPEN_PAREN"])
+        ok, p, _ = s.sa_atom(p, C.LA_T["OPEN_PAREN"])
         if not ok:
             return s.error("TNMSERR_SA_FOR_NO_OPEN_PAREN", w["atom"]), i, None
-        n["open_p"] = op
         ok, p, n["init"] = yield (s.sa_statement_list, p, C.LA_T["COMMA"])
         if not ok:
             return s.error("TNMSERR_SA_FOR_ILLEGAL_INIT", w["atom"]), i, None
-        ok, p, c0 = s.sa_atom(p, C.LA_T["COMMA"])
+        ok, p, _ = s.sa_atom(p, C.LA_T["COMMA"])
         if not ok:
             return s.error("TNMSERR_SA_FOR_NO_INIT_COMMA", w["atom"]), i, None
-        n["comma"][0] = c0
         ok, p, c = yield (s.sa_exp, p, 0)
         if not ok:
             return s.error("TNMSERR_SA_FOR_ILLEGAL_COND", w["atom"]), i, None
         n["cond"] = c
-        ok, p, c1 = s.sa_atom(p, C.LA_T["COMMA"])
+        ok, p, _ = s.sa_atom(p, C.LA_T["COMMA"])
         if not ok:
             return s.error("TNMSERR_SA_FOR_NO_COND_COMMA", w["atom"]), i, None
-        n["comma"][1] = c1
         ok, p, n["loop"] = yield (s.sa_statement_list, p, C.LA_T["CLOSE_PAREN"])
         if not ok:
             return s.error("TNMSERR_SA_FOR_ILLEGAL_LOOP", w["atom"]), i, None
-        ok, p, cp = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
+        ok, p, _ = s.sa_atom(p, C.LA_T["CLOSE_PAREN"])
         if not ok:
             return s.error("TNMSERR_SA_FOR_NO_CLOSE_PAREN", w["atom"]), i, None
-        n["close_p"] = cp
-        ok, p, body = yield (s.sa_control_block, p, w, "FOR")
+        ok, p, n["block"] = yield (s.sa_control_block, p, w, "FOR")
         if not ok:
             return 0, i, None
-        n.update(body)
         s.last = err
         return 1, p, n
 
@@ -623,26 +601,14 @@ class SA:
         ok, p, w = s.sa_atom(p, C.LA_T["WHILE"])
         if not ok:
             return 0, i, None
-        ok, p, parsed = yield (s.sa_parenthesized_expression, p, w, "WHILE")
+        ok, p, cond = yield (s.sa_parenthesized_expression, p, w, "WHILE")
         if not ok:
             return 0, i, None
-        opening, cond, closing = parsed
         ok, p, body = yield (s.sa_control_block, p, w, "WHILE")
         if not ok:
             return 0, i, None
         s.last = err
-        return (
-            1,
-            p,
-            N(
-                s._a(i).get("line", 0),
-                While=w,
-                open_p=opening,
-                close_p=closing,
-                cond=cond,
-                **body,
-            ),
-        )
+        return 1, p, N(s._a(i).get("line", 0), While=w, cond=cond, block=body)
 
     def sa_continue(s, i):
         p = i
@@ -672,22 +638,16 @@ class SA:
         n = N(
             s._a(i).get("line", 0),
             Switch=w,
-            open_p=None,
-            close_p=None,
             cond=None,
-            open_b=None,
-            close_b=None,
             case=[],
             Default=None,
         )
-        ok, p, parsed = yield (s.sa_parenthesized_expression, p, w, "SWITCH")
+        ok, p, n["cond"] = yield (s.sa_parenthesized_expression, p, w, "SWITCH")
         if not ok:
             return 0, i, None
-        n["open_p"], n["cond"], n["close_p"] = parsed
         ok, p, ob = s.sa_atom(p, C.LA_T["OPEN_BRACE"])
         if not ok:
             return s.error("TNMSERR_SA_SWITCH_NO_OPEN_BRACE", w["atom"]), i, None
-        n["open_b"] = ob
         while s._a(p).get("type") not in (C.LA_T["NONE"], C.LA_T["CLOSE_BRACE"]):
             ok, p, cs = yield (s.sa_case, p)
             if ok:
@@ -707,10 +667,9 @@ class SA:
                 n["Default"] = df
                 continue
             return s.error("TNMSERR_SA_SWITCH_ILLEGAL_CASE", w["atom"]), i, None
-        ok, p, cb = s.sa_atom(p, C.LA_T["CLOSE_BRACE"])
+        ok, p, _ = s.sa_atom(p, C.LA_T["CLOSE_BRACE"])
         if not ok:
             return s.error("TNMSERR_SA_SWITCH_NO_CLOSE_BRACE", ob["atom"]), i, None
-        n["close_b"] = cb
         s.last = err
         return 1, p, n
 
@@ -721,10 +680,9 @@ class SA:
         ok, p, cs = s.sa_atom(p, C.LA_T["CASE"])
         if not ok:
             return 0, i, None
-        ok, p, parsed = yield (s.sa_parenthesized_expression, p, cs, "CASE", "VALUE")
+        ok, p, value = yield (s.sa_parenthesized_expression, p, cs, "CASE", "VALUE")
         if not ok:
             return 0, i, None
-        opening, value, closing = parsed
         ok, p, body = yield (
             s.sa_statement_list,
             p,
@@ -735,18 +693,7 @@ class SA:
         if not ok:
             return 0, i, None
         s.last = err
-        return (
-            1,
-            p,
-            N(
-                s._a(i).get("line", 0),
-                Case=cs,
-                open_p=opening,
-                value=value,
-                close_p=closing,
-                block=body,
-            ),
-        )
+        return 1, p, N(s._a(i).get("line", 0), Case=cs, value=value, block=body)
 
     @iterative_method
     def sa_default(s, i):
@@ -800,7 +747,7 @@ class SA:
         ok, p, op = s.sa_atom(p, C.LA_T["OPEN_BRACKET"])
         if not ok:
             return 0, i, None
-        n = N(s._a(i).get("line", 0), open_b=op, close_b=None, exp=[], comma=[])
+        n = N(s._a(i).get("line", 0), open_b=op, close_b=None, exp=[])
         ok, p, x = yield (s.sa_exp, p, 0)
         if not ok:
             return s.error("TNMSERR_SA_EXP_ILLEGAL", s._a(p)), i, None
@@ -810,10 +757,9 @@ class SA:
             if ok:
                 n["close_b"] = cb
                 break
-            ok, p, c = s.sa_atom(p, C.LA_T["COMMA"])
+            ok, p, _ = s.sa_atom(p, C.LA_T["COMMA"])
             if not ok:
                 return s.error("TNMSERR_SA_EXP_LIST_NO_CLOSE_BRACKET", s._a(p)), i, None
-            n["comma"].append(c)
             ok, p, x = yield (s.sa_exp, p, 0)
             if not ok:
                 return s.error("TNMSERR_SA_EXP_ILLEGAL", s._a(p)), i, None
@@ -964,10 +910,8 @@ class SA:
             return s.error("TNMSERR_SA_DEF_PROP_ILLEGAL_FORM", f["atom"]), i, None
         n = N(
             s._a(i).get("line", 0),
-            form=f,
             form_code=fc,
             open_b=None,
-            close_b=None,
             index=None,
         )
         ok, p, ob = s.sa_atom(p, C.LA_T["OPEN_BRACKET"])
@@ -977,14 +921,13 @@ class SA:
             if not ok:
                 return 0, i, None
             n["index"] = x
-            ok, p, cb = s.sa_atom(p, C.LA_T["CLOSE_BRACKET"])
+            ok, p, _ = s.sa_atom(p, C.LA_T["CLOSE_BRACKET"])
             if not ok:
                 return (
                     s.error("TNMSERR_SA_DEF_PROP_NO_CLOSE_BRACKET", ob["atom"]),
                     i,
                     None,
                 )
-            n["close_b"] = cb
         s.last = err
         return 1, p, n
 
@@ -1083,7 +1026,6 @@ class SA:
         al = N(
             s._a(p).get("line", 0),
             arg=[],
-            comma=[],
             open_p=None,
             close_p=None,
             named_arg_cnt=0,
@@ -1111,10 +1053,9 @@ class SA:
             if ok:
                 al["close_p"] = cp
                 break
-            ok, p, c = s.sa_atom(p, C.LA_T["COMMA"])
+            ok, p, _ = s.sa_atom(p, C.LA_T["COMMA"])
             if not ok:
                 return s.error("TNMSERR_SA_ARG_LIST_NO_CLOSE_PAREN", s._a(p)), i, None
-            al["comma"].append(c)
         al["named_arg_cnt"] = len(named_args)
         al["arg"].extend(named_args)
         s.last = err
@@ -1142,7 +1083,6 @@ class SA:
             N(
                 s._a(i).get("line", 0),
                 name=None,
-                equal=None,
                 exp=x,
                 name_id=0,
                 node_type=C.NT_ARG_NO_NAME,
@@ -1156,7 +1096,7 @@ class SA:
         ok, p, nm = s.sa_atom(p, C.LA_T["UNKNOWN"])
         if not ok:
             return 0, i, None
-        ok, p, eq = s.sa_atom(p, C.LA_T["ASSIGN"])
+        ok, p, _ = s.sa_atom(p, C.LA_T["ASSIGN"])
         if not ok:
             return 0, i, None
         ok, p, x = yield (s.sa_exp, p, 0)
@@ -1169,7 +1109,6 @@ class SA:
             N(
                 s._a(i).get("line", 0),
                 name=nm,
-                equal=eq,
                 exp=x,
                 name_id=0,
                 node_type=C.NT_ARG_WITH_NAME,

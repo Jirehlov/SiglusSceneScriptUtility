@@ -94,6 +94,7 @@ def la_analize(pcad, *, skip_invalid=False):
     s = pcad["scn_text"] + "\0\0"
     sidecar = bool(pcad.get("sidecar")) or isinstance(pcad.get("scn_source_map"), list)
     cur_line = 1
+    quoted_lines = 0
     atom_list = []
     str_list = []
     label_list = []
@@ -122,7 +123,7 @@ def la_analize(pcad, *, skip_invalid=False):
         while macro_end and pos >= macro_end[0]:
             line_delta = macro_end[1]
             macro_end = next(macro_ends, None)
-        line = cur_line + line_delta
+        line = cur_line + quoted_lines + line_delta
         return min(line, macro_end[2]) if macro_end else line
 
     def err(line, msg):
@@ -319,6 +320,8 @@ def la_analize(pcad, *, skip_invalid=False):
                     i += 1
                     continue
                 return err(line, "Invalid character: '" + c + "'")
+        if c in "'\"":
+            quoted_lines += s.count("\n", token_start, i)
         atom_list.append(
             {
                 "id": len(atom_list),

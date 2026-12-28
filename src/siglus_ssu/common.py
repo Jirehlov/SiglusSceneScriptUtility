@@ -667,7 +667,6 @@ def system_element_definitions():
             "code": C.create_elm_code(owner, group, int(code)),
             "name": name,
             "form": form,
-            "size": 0,
             "arg_map": args,
             "origin": "sys",
         }
@@ -942,7 +941,7 @@ def delimited_expression(prefix, values, suffix):
     return _expression(*parts)
 
 
-def new_expression_item_formatter(*, str_list, string_literal, format_form):
+def new_expression_item_formatter(*, str_list, format_form):
     fm_int = C.resolve_form_code(C.FM_INT)
     fm_str = C.resolve_form_code(C.FM_STR)
     fm_label = C.resolve_form_code(C.FM_LABEL)
@@ -957,7 +956,7 @@ def new_expression_item_formatter(*, str_list, string_literal, format_form):
             return f"L{value:d}" if value is not None else "label(?)"
         if form == fm_str:
             if value is not None and 0 <= value < len(str_list):
-                return string_literal(str_list[value])
+                return quote_ss_text(str_list[value])
             return f"$str[{value:d}]" if value is not None else '""'
         if form in (fm_int, fm_label):
             return format_integer_literal(value) if value is not None else "0"
@@ -1704,7 +1703,7 @@ def find_siglus_engine_exes(base_dir: str) -> list[str]:
     except (FileNotFoundError, NotADirectoryError):
         return []
     paths = [
-        _safe_abspath(entry.path)
+        entry.path
         for entry in entries
         if (name := windows_filename_key(entry.name)).startswith("siglusengine")
         and name.endswith(".exe")
@@ -1933,13 +1932,6 @@ def read_siglus_engine_exe_el(path: str) -> bytes:
     return siglus_engine_exe_element(b)
 
 
-def _safe_abspath(p: str) -> str:
-    try:
-        return os.path.abspath(str(p or ""))
-    except (OSError, TypeError, ValueError):
-        return str(p or "")
-
-
 def is_named_filename(name: str, target_name: str) -> bool:
     return windows_filename_key(name) == windows_filename_key(target_name)
 
@@ -2132,7 +2124,6 @@ def read_compile_source(ctx: dict, path: str) -> str:
         return source_texts[name]
     return decode_text_auto(
         read_bytes(path),
-        force_charset=ctx.get("charset_force") or "",
         stop_at_dos_eof=True,
     )[0]
 
@@ -2475,10 +2466,7 @@ def parse_i32_header(dat: bytes, fields, size: int) -> dict:
 def read_scn_header(blob):
     if not isinstance(blob, (bytes, bytearray)) or len(blob) < C.SCN_HDR_SIZE:
         return {}
-    fields = C.SCN_HDR_FIELDS or []
-    if len(fields) * 4 != C.SCN_HDR_SIZE:
-        return {}
-    return parse_i32_header(blob, fields, C.SCN_HDR_SIZE)
+    return parse_i32_header(blob, C.SCN_HDR_FIELDS, C.SCN_HDR_SIZE)
 
 
 def read_scn_payload_header(blob, *, data_size=None) -> dict:
@@ -2642,7 +2630,7 @@ def iter_directory_key_paths(directory, *, warn_key_errors=False):
                 raise
             sys.stderr.write(f"warning: {exc}\n")
             continue
-        path = _safe_abspath(entry.path)
+        path = entry.path
         if name == "scene.pck":
             hits.append(path)
         else:
@@ -2961,16 +2949,10 @@ def set_stage_time(ctx, stage, elapsed):
     ctx.setdefault("stats", {}).setdefault("stage_time", {})[stage] = elapsed
 
 
-def eprint(msg: str, errors: str = "backslashreplace") -> None:
-    try:
+def eprint(msg: str) -> None:
+    with suppress(Exception):
         sys.stderr.write(msg + "\n")
         sys.stderr.flush()
-    except Exception:
-        try:
-            sys.stderr.buffer.write((msg + "\n").encode("utf-8", errors=errors))
-            sys.stderr.flush()
-        except Exception:
-            pass
 
 
 _U32_LE = struct.Struct("<I")
@@ -3182,7 +3164,7 @@ def iter_files_by_ext(
             path = entry.path
             out.append(path)
         return sorted(validate_input_paths(out))
-    for dirpath, _dirs, filenames in walk_read_directory(root):
+    for dirpath, filenames in walk_read_directory(root):
         for name in filenames:
             if windows_filename_key(os.path.splitext(name)[1]) not in ext_set:
                 continue
@@ -3500,10 +3482,10 @@ def missing_input_file(path: str) -> bool:
     return False
 
 
-def parse_main_argv(argv, help_fn, flags=("--x", "--a", "--c")):
+def parse_main_argv(argv, flags=("--x", "--a", "--c")):
     args = list(argv)
     if not args:
-        help_fn()
+        hint_help()
         return None, args, 2
     mode, args = parse_mode_flag(args, flags=flags)
     if mode is None:
@@ -3511,12 +3493,10 @@ def parse_main_argv(argv, help_fn, flags=("--x", "--a", "--c")):
     return mode, args, None
 
 
-def prepare_batch_paths(
-    argv, help_fn, error_message: str, *, create_output: bool = True
-):
+def prepare_batch_paths(argv, error_message: str, *, create_output: bool = True):
     if len(argv) != 2:
         eprint(error_message)
-        help_fn()
+        hint_help()
         return None, None, None, 2
     inp, out_root = argv
     try:

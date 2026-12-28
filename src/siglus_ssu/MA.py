@@ -192,7 +192,6 @@ class MA:
             return 0
         u = s.plad.get("unknown_list", [])
         name = u[n.get("name", {}).get("atom", {}).get("opt", 0)] if u else ""
-        sz = 0
         e = {
             "type": C.ET_PROPERTY,
             "code": C.create_elm_code(
@@ -200,7 +199,6 @@ class MA:
             ),
             "name": name,
             "form": n.get("form_code", C.FM_INT),
-            "size": sz,
             "arg_map": {},
             "origin": C.FM_CALL,
         }

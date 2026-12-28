@@ -1214,7 +1214,6 @@ pub(crate) mod decompiler {
                 LateLinePass::DropRedundantZ,
                 LateLinePass::ExplicitLToZ,
                 LateLinePass::ExistingHeads,
-                LateLinePass::CollapseTrampolines,
             ] {
                 body = native_late_line_pass(rt, instance, pass, body)?;
             }
@@ -5107,7 +5106,10 @@ fn decode_scene(rt: &Runtime, parameters: &V) -> Result<DisassembledScene, Failu
         if render_early {
             let stack_op = match op {
                 Opcode::Push => !has_commands || event.form != Some(rt.native_tables.string),
-                Opcode::ElmPoint | Opcode::Property | Opcode::Operate1 => true,
+                Opcode::ElmPoint | Opcode::Operate1 => true,
+                Opcode::Property => scn
+                    .get(reader.position)
+                    .is_none_or(|&byte| rt.native_tables.opcodes[byte as usize] != Opcode::Pop),
                 Opcode::Operate2 => scn.get(reader.position).is_none_or(|&byte| {
                     rt.native_tables.opcodes[byte as usize] != Opcode::GotoTrue
                 }),
@@ -6612,7 +6614,6 @@ enum LateLinePass {
     InlineAfterZ,
     ExplicitLToZ,
     ExistingHeads,
-    CollapseTrampolines,
     MoveReferenced,
     DropAfterZ,
 }
@@ -6854,30 +6855,27 @@ fn native_line_postprocess(
                 }
                 if stripped == [125]
                     && let Some(previous) = out.last_mut()
-                {
-                    let label = label_definition(&previous.text);
-                    if !previous.text.chars.is_empty()
-                        && previous.target.is_some()
-                        && next_target
-                            .get_or_insert_with(|| {
-                                remaining.as_slice().iter().find_map(|line| line.target)
-                            })
-                            .is_some_and(|next| next >= previous.target.unwrap())
-                        && line.target <= previous.target
-                    {
-                        if let Some(label) = label {
-                            if label
+                    && !previous.text.chars.is_empty()
+                    && let Some(target) = previous.target
+                    && let Some(next) = *next_target.get_or_insert_with(|| {
+                        let following = remaining.as_slice();
+                        following
+                            .iter()
+                            .filter(|line| !trim_source_chars(&line.text.chars).starts_with(&[125]))
+                            .find_map(|line| line.target)
+                            .or_else(|| following.iter().rev().find_map(|line| line.target))
+                    })
+                    && next >= target
+                    && line.target <= previous.target
+                    && label_definition(&previous.text).is_none_or(|label| {
+                        next == target
+                            || label
                                 .tail
                                 .is_some_and(|start| previous.text.chars[start..].contains(&123))
-                            {
-                                append_source_text(&mut previous.text, &[125]);
-                                continue;
-                            }
-                        } else {
-                            append_source_text(&mut previous.text, &[125]);
-                            continue;
-                        }
-                    }
+                    })
+                {
+                    append_source_text(&mut previous.text, &[125]);
+                    continue;
                 }
                 if !line.text.chars.is_empty()
                     && line.target.is_some()
@@ -7064,22 +7062,18 @@ fn source_label_offset(scene: &DecompileScene, label: &SourceText) -> Option<i64
     }
     offsets.get(id).copied()
 }
-fn synthetic_definition(text: &SourceText) -> Option<(usize, usize, Option<usize>)> {
+fn synthetic_definition(text: &SourceText) -> Option<(usize, usize)> {
     let chars = &text.chars;
     let mut index = 0;
     while chars.get(index).is_some_and(|code| is_space(*code)) {
         index += 1;
     }
     let indent = index;
-    let first = [35, 95, 95, 103, 97, 112, 95, 108];
-    let second = [35, 95, 95, 99, 100, 110, 108, 95, 103, 97, 112, 95];
-    if chars[index..].starts_with(&first) {
-        index += first.len();
-    } else if chars[index..].starts_with(&second) {
-        index += second.len();
-    } else {
+    let prefix = [35, 95, 95, 103, 97, 112, 95, 108];
+    if !chars[index..].starts_with(&prefix) {
         return None;
     }
+    index += prefix.len();
     let start = index;
     while chars.get(index).is_some_and(|code| matches!(code, 48..=57)) {
         index += 1;
@@ -7087,39 +7081,10 @@ fn synthetic_definition(text: &SourceText) -> Option<(usize, usize, Option<usize
     if index == start {
         return None;
     }
-    let end = index;
-    let tail = if index == chars.len() {
-        None
-    } else if chars[index] == 9 {
-        Some(index + 1)
-    } else {
-        return None;
-    };
-    Some((indent, end, tail))
-}
-fn plain_goto_label(chars: &[u32]) -> Option<SourceText> {
-    let chars = trim_source_chars(chars);
-    if !chars.starts_with(&[103, 111, 116, 111]) {
-        return None;
-    }
-    let mut index = 4;
-    let whitespace = index;
-    while chars.get(index).is_some_and(|code| is_space(*code)) {
-        index += 1;
-    }
-    if whitespace == index || chars.get(index..index + 2) != Some(&[35, 108]) {
-        return None;
-    }
-    let start = index;
-    index += 2;
-    let digits = index;
-    while chars.get(index).is_some_and(|code| matches!(code, 48..=57)) {
-        index += 1;
-    }
-    if index == digits || index != chars.len() {
-        return None;
-    }
-    Some(Arc::new(Text::new(chars[start..index].to_vec())))
+    chars
+        .get(index)
+        .is_none_or(|code| *code == 9)
+        .then_some((indent, index))
 }
 fn split_standalone_labels(
     rt: &Runtime,
@@ -7532,7 +7497,7 @@ fn native_late_line_pass(
                 let token = label_definition(&line.text)
                     .map(|label| definition_token(&line.text, label))
                     .or_else(|| {
-                        synthetic_definition(&line.text).map(|(start, end, _)| {
+                        synthetic_definition(&line.text).map(|(start, end)| {
                             Arc::new(Text::new(line.text.chars[start..end].to_vec()))
                         })
                     });
@@ -7559,63 +7524,6 @@ fn native_late_line_pass(
             for line in &mut lines {
                 line.text = rewrite_source_references(rt, &line.text, &mapping)?;
             }
-        }
-        LateLinePass::CollapseTrampolines => {
-            let mut counts = HashMap::new();
-            for line in &lines {
-                if let Some(refs) = label_references(rt, &line.text)? {
-                    for reference in refs.iter() {
-                        *counts.entry(reference.label.clone()).or_insert(0usize) += 1;
-                    }
-                }
-            }
-            if counts.is_empty() {
-                return Ok(lines);
-            }
-            let mut out = Vec::with_capacity(lines.len());
-            let mut index = 0;
-            while index < lines.len() {
-                let line = &lines[index];
-                if let Some(label) = label_definition(&line.text)
-                    .filter(|label| !label.label.z && line.target.is_some())
-                    && let Some(alias) = plain_goto_label(
-                        &line.text.chars[label.tail.unwrap_or(line.text.chars.len())..],
-                    )
-                    && let Some(next) = next_source_statement(&lines, index + 1)
-                    && lines[next].target == line.target
-                    && label_definition(&lines[next].text)
-                        .is_some_and(|label| definition_token(&lines[next].text, label) == alias)
-                {
-                    let mut end = next;
-                    let mut tail = None;
-                    while end < lines.len() {
-                        let Some(cluster) = label_definition(&lines[end].text)
-                            .filter(|_| lines[end].target == line.target)
-                        else {
-                            break;
-                        };
-                        if tail.is_none() && definition_has_tail(&lines[end].text, cluster) {
-                            tail = Some(definition_tail(&lines[end].text, cluster));
-                        }
-                        end += 1;
-                    }
-                    if let Some(tail) = tail.filter(|_| counts.get(&alias) == Some(&1)) {
-                        out.push(SourceLine::new(
-                            source_concat(&[
-                                &line.text.chars[..label.label_end],
-                                &[9],
-                                &tail.chars,
-                            ]),
-                            line.target,
-                        ));
-                        index = end;
-                        continue;
-                    }
-                }
-                out.push(line.clone());
-                index += 1;
-            }
-            lines = out;
         }
         LateLinePass::MoveReferenced | LateLinePass::DropAfterZ => {
             let references = line_references(rt, &lines)?;
@@ -7927,11 +7835,7 @@ fn native_expression_source(
     condition: bool,
 ) -> SourceText {
     let mut cache = rt.memo.borrow_mut();
-    let expression = if expression
-        .chars
-        .iter()
-        .any(|code| matches!(code, 76 | 90 | 92 | 10 | 13))
-    {
+    let expression = if expression.chars.iter().any(|code| matches!(code, 76 | 90)) {
         cache
             .source
             .resolve(expression, 65536, || source_expression(expression))
@@ -9293,7 +9197,13 @@ impl<'a> SourceParser<'a> {
             body: Vec<SourceLine>,
             line: Option<i64>,
             sort_line: Option<i64>,
-            order: usize,
+        }
+        impl Case {
+            fn span(&self) -> (i64, i64) {
+                let first = self.sort_line.unwrap_or(1 << 30);
+                let last = self.body.iter().filter_map(|line| line.target).max();
+                (first, last.unwrap_or(first))
+            }
         }
         let first = self.scene.skip_selection(start + 1, end);
         if self.scene.events[first].op == Opcode::Nl {
@@ -9417,7 +9327,6 @@ impl<'a> SourceParser<'a> {
                 body,
                 line: self.scene.events[index + 1].line,
                 sort_line,
-                order,
             });
         }
         if cases.is_empty() {
@@ -9512,15 +9421,19 @@ impl<'a> SourceParser<'a> {
             body.extend(self.end_labels(tail)?);
             let first_line = body.iter().find_map(|line| line.target);
             let sort_line = first_line.or(self.scene.events[default_index].line);
-            blocks.push(Case {
+            let default = Case {
                 value: None,
                 body,
                 line: first_line,
                 sort_line,
-                order: blocks.len(),
-            });
+            };
+            let span = default.span();
+            let position = blocks
+                .iter()
+                .position(|case| case.span() > span)
+                .unwrap_or(blocks.len());
+            blocks.insert(position, default);
         }
-        blocks.sort_by_key(|case| (case.sort_line.unwrap_or(1 << 30), case.order));
         let expr = native_expression_source(self.rt, &condition, false, true);
         let mut out = vec![SourceLine::new(
             source_concat(&[
@@ -10146,51 +10059,6 @@ fn source_compound(text: &SourceText) -> SourceText {
     }
     text.clone()
 }
-fn source_normalize_quoted(text: &SourceText) -> SourceText {
-    if text.chars.len() < 2 || text.chars.first() != Some(&34) || text.chars.last() != Some(&34) {
-        return text.clone();
-    }
-    let mut out = Vec::with_capacity(text.chars.len());
-    out.push(34);
-    let mut index = 1;
-    let end = text.chars.len() - 1;
-    while index < end {
-        let code = text.chars[index];
-        if code == 92 {
-            if index + 1 >= end {
-                out.extend([92, 92]);
-                index += 1;
-                continue;
-            }
-            let next = text.chars[index + 1];
-            if matches!(next, 92 | 34 | 110) {
-                out.extend([92, next]);
-                index += 2;
-                continue;
-            }
-            out.extend([92, 92]);
-            index += 1;
-            continue;
-        }
-        if code == 34 {
-            out.extend([92, 34]);
-        } else if matches!(code, 10 | 13) {
-            if code == 13 && index + 1 < end && text.chars[index + 1] == 10 {
-                index += 1;
-            }
-            out.extend([92, 110]);
-        } else {
-            out.push(code);
-        }
-        index += 1;
-    }
-    out.push(34);
-    if out == text.chars[..] {
-        text.clone()
-    } else {
-        Arc::new(Text::new(out))
-    }
-}
 fn source_expression(text: &SourceText) -> SourceText {
     let chars = &text.chars;
     let mut out = Vec::with_capacity(chars.len());
@@ -10215,9 +10083,7 @@ fn source_expression(text: &SourceText) -> SourceText {
                 }
                 index += 1;
             }
-            out.extend_from_slice(
-                &source_normalize_quoted(&source_slice(text, start, index)).chars,
-            );
+            out.extend_from_slice(&chars[start..index]);
             continue;
         }
         if matches!(chars[index], 76 | 90) && (index == 0 || !word(chars[index - 1])) {

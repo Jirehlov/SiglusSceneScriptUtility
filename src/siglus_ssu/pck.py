@@ -338,19 +338,15 @@ def _pck_sections(blob, preview=False, input_pck=""):
         "I",
         "scn_data_index_list",
     )
-    if h.get("scn_name_list_ofs", 0) > 0 and sn_end > h.get("scn_name_list_ofs", 0):
-        sec(h.get("scn_name_list_ofs", 0), sn_end, "S", "scn_name_list")
+    sec(h["scn_name_list_ofs"], sn_end, "S", "scn_name_list")
     scn_data_end = h["scn_data_list_ofs"] + max_pair_end(scn_data_idx)
-    if h.get("scn_data_list_ofs", 0) > 0 and scn_data_end > h.get(
-        "scn_data_list_ofs", 0
-    ):
-        sec(h.get("scn_data_list_ofs", 0), scn_data_end, "L", "scn_data_list")
+    sec(h["scn_data_list_ofs"], scn_data_end, "L", "scn_data_list")
     for name, (offset, size) in zip(scn_names, scn_data_idx):
         start = h["scn_data_list_ofs"] + offset
         sec(start, start + size, "D", name + ".dat")
-    tail_start = scn_data_end if scn_data_end > 0 else 0
+    tail_start = scn_data_end
     os_hsz = int(h.get("original_source_header_size", 0) or 0)
-    if os_hsz > 0 and tail_start >= 0 and tail_start + os_hsz <= n:
+    if os_hsz > 0 and tail_start + os_hsz <= n:
         sec(tail_start, tail_start + os_hsz, "O", "original_source_header (encrypted)")
         tail_start += os_hsz
     source_entries = []
@@ -746,7 +742,7 @@ def iter_pck_scene_dat_items(
     for scn_no, (nm, (offset, size)) in enumerate(zip(scn_names, data_entries)):
         if wanted_scene_names is not None and ascii_lower(nm) not in wanted_scene_names:
             continue
-        rel = _safe_relpath(nm + ".dat") or (nm + ".dat")
+        rel = _safe_relpath(nm + ".dat")
         start = data_start + offset
         encoded = scene_data[start : start + size]
         decoded = (
@@ -807,10 +803,7 @@ def _collect_pck_read_flag_stats(
 
 
 def _pck_word_csv_name(input_pck: str) -> str:
-    stem = os.path.splitext(os.path.basename(str(input_pck or "")))[0]
-    if not stem:
-        stem = "Scene"
-    return stem + ".word.csv"
+    return os.path.splitext(os.path.basename(input_pck))[0] + ".word.csv"
 
 
 def _pck_word_csv_path(input_pck: str, output_csv: str = "") -> str:
@@ -899,7 +892,6 @@ def _pck_resolved_dialogue_texts(uses, program, bundle):
 def _pck_add_forwarded_dialogues(program, rows, read_scene):
     pending = set(program.forwarded)
     expected = Counter()
-    cyclic = set()
     unreadable = False
     history = bool(program.history_entries)
     scanned_all = len(program.indexed_scenes) == len(rows)
@@ -908,8 +900,6 @@ def _pck_add_forwarded_dialogues(program, rows, read_scene):
         commands = {}
         for scope in pending:
             number, start, _ = scope
-            if program.scenes[number].dialogue_command_cycles[start]:
-                cyclic.add(scope)
             for command in program.commands_at(number, start):
                 owner = None if command < program.global_commands else number
                 commands[owner, command] = scope
@@ -949,13 +939,27 @@ def _pck_add_forwarded_dialogues(program, rows, read_scene):
         rows[number]["texts"].extend(
             program.forwarded_dialogues(number, commands, completed)
         )
-    for scope in program.forwarded:
-        if (
-            unreadable
-            or completed[scope] != expected[scope]
-            or (expected[scope] and scope in cyclic)
+
+    def count_callers(scope):
+        callers = {scope}
+        found = [scope]
+        while found:
+            added = program.dialogue_callers[found.pop()] - callers
+            callers |= added
+            found.extend(added)
+        return len(callers)
+
+    for scope in sorted(program.forwarded, key=count_callers):
+        number, start, _ = scope
+        texts = rows[number]["texts"]
+        incomplete = unreadable or completed[scope] != expected[scope]
+        if scope not in program.counted_dialogues and (
+            incomplete and not completed[scope] or program.called_by_name(scope)
         ):
-            rows[scope[0]]["texts"].append(None)
+            parameters = program.scenes[number].parameters[start]
+            texts.extend(program.command_dialogues(scope, (None,) * len(parameters)))
+        if incomplete:
+            texts.append(None)
 
 
 def _pck_cd_word_rows(
@@ -1813,7 +1817,6 @@ def compare_pck(
             initializer=_init_payload_compare,
             initargs=(h1, h2, exe_el1, exe_el2, pack_ctx1, pack_ctx2),
         ):
-            payload_cmp = payload_cmp if payload_cmp in payload_cmp_counts else "-"
             if payload_cmp == "same" and row_index in identical_rows:
                 rows[int(row_index)] = None
                 continue
@@ -1965,11 +1968,11 @@ def compare_pck(
             print(
                 "scene_data payload: same=%d text_only=%d real_diff=%d unavailable=%d INCOMPLETE=%d"
                 % (
-                    int(payload_cmp_counts.get("same", 0) or 0),
-                    int(payload_cmp_counts.get("text_only", 0) or 0),
-                    int(payload_cmp_counts.get("real_diff", 0) or 0),
-                    int(payload_cmp_counts.get("-", 0) or 0),
-                    int(payload_cmp_counts.get("INCOMPLETE", 0) or 0),
+                    payload_cmp_counts["same"],
+                    payload_cmp_counts["text_only"],
+                    payload_cmp_counts["real_diff"],
+                    payload_cmp_counts["-"],
+                    payload_cmp_counts["INCOMPLETE"],
                 )
             )
     return 1 if source_failed or payload_cmp_counts["INCOMPLETE"] else 0
@@ -2436,11 +2439,7 @@ def extract_pck(
             with_pack_context=dat_txt or decompile,
             defer_decode=decompile,
         ):
-            nm = str(item.get("scene_name") or "")
-            rel = str(
-                item.get("relpath") or (_safe_relpath(nm + ".dat") or (nm + ".dat"))
-            )
-            out_name = os.path.basename(rel) or rel
+            out_name = os.path.basename(item["relpath"])
             blob = item.get("blob")
             if decompile:
                 with reserve_lock:

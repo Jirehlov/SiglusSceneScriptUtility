@@ -250,14 +250,7 @@ def command_link_errors(names, command_ids):
 
 
 def link_pack(ctx):
-    tmp_path = ctx.get("tmp_path") or ""
-    out_path = ctx.get("out_path") or ""
-    scene_pck = ctx.get("scene_pck") or "Scene.pck"
-    if (not tmp_path) or (not out_path):
-        raise RuntimeError("ctx.tmp_path and ctx.out_path are required")
-    lzss_mode = bool(ctx.get("lzss_mode", True))
-    if ctx.get("easy_link"):
-        lzss_mode = False
+    lzss_mode = ctx["lzss_mode"] and not ctx["easy_link"]
     iad = ctx.get("ia_data")
     if not isinstance(iad, dict):
         if ctx.get("inc_list"):
@@ -311,5 +304,4 @@ def link_pack(ctx):
         original_hsz,
         original_chunks,
     )
-    p = os.path.join(out_path, scene_pck)
-    write_bytes(p, pack)
+    write_bytes(os.path.join(ctx["out_path"], ctx["scene_pck"]), pack)

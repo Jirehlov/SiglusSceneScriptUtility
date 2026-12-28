@@ -51,7 +51,7 @@ def _confirm_overwrite(path):
     eprint("Overwrite? [y/N]")
     try:
         return ascii_lower(input().strip(C.UNICODE_WHITESPACE)) in {"y", "yes"}
-    except (EOFError, OSError, KeyboardInterrupt):
+    except (EOFError, OSError):
         return False
 
 
@@ -138,7 +138,7 @@ def _analyze_one(path):
 
 
 def main(argv):
-    mode, argv, rc = parse_main_argv(argv, hint_help)
+    mode, argv, rc = parse_main_argv(argv)
     if rc is not None:
         return rc
     argv, positional_args = split_end_of_options(argv)
@@ -311,7 +311,7 @@ def main(argv):
     if positional_args is not None:
         argv.extend(positional_args)
     inp, out_root, src_is_dir, rc = prepare_batch_paths(
-        argv, hint_help, "error: expected <input> <output_dir> for --x"
+        argv, "error: expected <input> <output_dir> for --x"
     )
     if rc is not None:
         return rc

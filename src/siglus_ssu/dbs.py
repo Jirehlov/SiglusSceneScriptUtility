@@ -23,20 +23,20 @@ from .common import (
 from .path_policy import open_read
 
 
-def _xor32_inplace(barr, code):
+def _xor32_inplace(barr):
     if not barr:
         return
     n = (len(barr) // 4) * 4
-    code = int(code) & 0xFFFFFFFF
-    if is_native_available() and isinstance(barr, bytearray):
+    code = struct.pack("<I", C.DBS_XOR32_CODE)
+    if is_native_available():
         tail = barr[n:]
-        xor_cycle_inplace(barr, struct.pack("<I", code), 0)
+        xor_cycle_inplace(barr, code, 0)
         barr[n:] = tail
         return
     words = memoryview(barr).cast("B")[:n].cast("I")
-    code = int.from_bytes(struct.pack("<I", code), sys.byteorder)
+    value = int.from_bytes(code, sys.byteorder)
     for i in range(len(words)):
-        words[i] ^= code
+        words[i] ^= value
 
 
 def _dbs_plane_xor_merge(data: bytes) -> bytes | None:
@@ -66,7 +66,7 @@ def dbs_unpack(blob):
         return 0, b""
     m_type = struct.unpack_from("<i", blob, 0)[0]
     packed = bytearray(blob[4:])
-    _xor32_inplace(packed, C.DBS_XOR32_CODE)
+    _xor32_inplace(packed)
     unpack_data = lzss_unpack(bytes(packed))
     if not unpack_data:
         return m_type, b""
@@ -553,5 +553,5 @@ def build_dbs_from_csv(
     packed = bytearray(lzss_pack(merged, suppress_empty_tail_group=True))
     if expected_size == len(header) + len(packed) + 1:
         packed = bytearray(lzss_pack(merged))
-    _xor32_inplace(packed, C.DBS_XOR32_CODE)
+    _xor32_inplace(packed)
     return header + packed

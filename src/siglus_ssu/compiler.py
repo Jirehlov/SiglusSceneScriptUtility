@@ -132,6 +132,10 @@ def _load_compile_keys(
         if key_raw is None:
             key_raw = read_bytes(os.path.join(directory, key_name))
             exe_el = decode_exe_el_key(key_raw)
+        if not exe_el:
+            sys.stderr.write(
+                f"{prog}: warning: ignoring {os.path.join(directory, key_name)}: no 16-byte key found\n"
+            )
         if embed:
             sources.append((key_name, key_raw))
     return None, exe_el, sources
@@ -202,18 +206,14 @@ def source_angou_encrypt(data: bytes, name: str) -> bytes:
 
 
 def _is_int_token(t):
-    if t is None:
-        return False
-    s = str(t).strip()
-    if not s:
-        return False
-    if re.fullmatch(r"0[xX][0-9a-fA-F]+", s):
-        return True
-    return re.fullmatch(r"[0-9]+", s) is not None
+    return (
+        re.fullmatch(r"0[xX][0-9a-fA-F]+|[0-9]+", t.strip(C.UNICODE_WHITESPACE))
+        is not None
+    )
 
 
 def _parse_u32_token(t, opt):
-    s = str(t).strip() if t is not None else ""
+    s = t.strip(C.UNICODE_WHITESPACE)
     if not _is_int_token(s):
         raise ValueError(f"{opt} expects a u32 integer")
     if s.startswith(("0x", "0X")):
@@ -980,11 +980,6 @@ def _native_compile_config(
 
 def _try_native_compile(config, ctx, shuffle_seeds):
     result = compile_project_native(config, check=ctx["check"])
-    if not isinstance(result, dict):
-        sys.stderr.write(
-            "warning: Rust compile backend error: invalid native result; falling back to Python\n"
-        )
-        return None
     if not result.get("handled"):
         reason = str(result.get("reason") or "unknown failure")
         sys.stderr.write(
@@ -1018,9 +1013,7 @@ def main(argv, *, collect_statistics=True, statistics=None):
         )
 
 
-def _parse_compile_args(
-    prog, argv, positional_args, check, test_shuffle, test_seed_index
-):
+def _parse_compile_args(argv, positional_args, check, test_shuffle, test_seed_index):
     defaults = SimpleNamespace(
         check=False,
         tmp_dir="",
@@ -1055,62 +1048,30 @@ def _parse_compile_args(
         def error(self, message):
             raise ValueError(message)
 
-    ap = _ArgParser(prog=prog, add_help=False, allow_abbrev=False)
+    ap = _ArgParser(add_help=False, allow_abbrev=False)
     ap.set_defaults(**vars(defaults))
     ap.add_argument("input_dir")
     if not check:
         ap.add_argument("output_pck")
     if test_shuffle:
         ap.add_argument("test_dir")
-    ap.add_argument("--check", action="store_true")
-    ap.add_argument("--tmp", dest="tmp_dir")
-    ap.add_argument("--charset", help="Force source charset (Python codec name).")
-    ap.add_argument(
+    for option in (
+        "--check",
         "--allow-invalid",
-        action="store_true",
-        help="Replace invalid source bytes with U+FFFD when decoding.",
-    )
-    ap.add_argument(
         "--debug",
-        action="store_true",
-        help="Keep temporary files for debugging purposes.",
-    )
-    ap.add_argument(
         "--no-os",
-        action="store_true",
-        help="Omit the original-source section.",
-    )
-    ap.add_argument(
         "--dat-repack",
-        action="store_true",
-        help="Repack existing .dat files in input_dir (skip .ss compilation).",
-    )
-    ap.add_argument("--no-angou", action="store_true", help="No encrypt/compress.")
-    ap.add_argument(
+        "--no-angou",
         "--no-lzss",
-        action="store_true",
-        help="Disable scene LZSS and omit source chunks (official easy link behavior).",
-    )
-    ap.add_argument(
         "--serial",
-        action="store_true",
-        help="Compile scene scripts sequentially. Packaging can use multiple workers.",
-    )
-    ap.add_argument(
-        "--max-workers",
-        type=parse_integer,
-        help="Maximum parallel workers for compilation (default: auto; parallel only).",
-    )
-    ap.add_argument(
-        "--set-shuffle",
-        dest="set_shuffle",
-        help=(
-            "Enable string-table shuffling and set the initial MSVC-compatible seed. "
-            "Accepts decimal or 0x... (default: 1; implies --serial)."
-        ),
-    )
+        "--gei",
+    ):
+        ap.add_argument(option, action="store_true")
+    ap.add_argument("--tmp", dest="tmp_dir")
+    ap.add_argument("--charset")
+    ap.add_argument("--max-workers", type=parse_integer)
+    ap.add_argument("--set-shuffle")
     ap.add_argument("--csv", dest="csv_path")
-    ap.add_argument("--gei", action="store_true", help="Only generate Gameexe.dat.")
     parse_argv = argv
     if positional_args is not None:
         parse_argv = [*argv, "--", *positional_args]
@@ -1142,7 +1103,15 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
     if check:
         incompatible = [
             option
-            for option in ("--tmp", "--debug", "--dat-repack", "--gei", "--csv")
+            for option in (
+                "--tmp",
+                "--debug",
+                "--dat-repack",
+                "--gei",
+                "--csv",
+                "--no-os",
+                "--no-lzss",
+            )
             if has_option(argv, option)
         ]
         if test_shuffle:
@@ -1152,9 +1121,25 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
                 f"{prog}: error: --check cannot be used with {', '.join(incompatible)}\n"
             )
             return 2
-    if test_shuffle and has_option(argv, "--gei"):
-        sys.stderr.write(f"{prog}: error: --gei cannot be used with --test-shuffle\n")
-        return 2
+    if has_option(argv, "--gei"):
+        incompatible = [
+            option
+            for option in (
+                "--no-os",
+                "--no-lzss",
+                "--serial",
+                "--max-workers",
+                "--set-shuffle",
+            )
+            if has_option(argv, option)
+        ]
+        if test_shuffle:
+            incompatible.append("--test-shuffle")
+        if incompatible:
+            sys.stderr.write(
+                f"{prog}: error: --gei cannot be used with {', '.join(incompatible)}\n"
+            )
+            return 2
     if has_option(argv, "--tmp"):
         bad_tmp = _tmp_incompatible_options(argv, test_shuffle=test_shuffle)
         if bad_tmp:
@@ -1192,7 +1177,7 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
 
     try:
         a, test_seed0 = _parse_compile_args(
-            prog, argv, positional_args, check, test_shuffle, test_seed_index
+            argv, positional_args, check, test_shuffle, test_seed_index
         )
     except ValueError as exc:
         sys.stderr.write(f"{prog}: error: {exc}\n")
@@ -1492,8 +1477,6 @@ def _compile_cli(argv, resources, *, collect_statistics, stats):
         ],
         "source_fingerprints": source_fingerprints,
         "utf8": bool(use_utf8),
-        "charset_force": charset,
-        "debug_charset": "utf-8" if use_utf8 else "cp932",
         "debug_outputs": bool(a.debug),
         "lzss_mode": (not a.no_angou),
         "easy_link": bool(a.no_lzss),
